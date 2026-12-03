@@ -1145,7 +1145,8 @@ TaskResourceSummary resourceSummary(const AutoRigTaskSnapshot& task) {
             if (value.holdsObject<FixedFootPlan>()) operations(value.object<FixedFootPlan>()->report, "grid");
             if (value.holdsObject<CheekPlan>()) operations(value.object<CheekPlan>()->report, "part");
             if (value.holdsObject<RearCapPlan>())
-                for (const auto& operation : value.object<RearCapPlan>()->operations) detect(operation.part);
+                for (const auto& row : value.object<RearCapPlan>()->silhouettes.sourceArrayValue())
+                    detect(evidenceNodeId(row,"part"));
         } else if (port == "report" && artifact.kind == AutoRigValueKind::Json) {
             const auto report = artifact.value().json;
             const auto stages = report.is_object() ? report.sourceObjectRef().if_contains("finish_stages") : nullptr;
@@ -1288,10 +1289,16 @@ std::optional<AutoRigValue> editPlan(const detail::EvidenceNodeIndex& index,
     using namespace ::nijigenerate::autorig::deterministic::native_detail;
     if (source.holdsObject<RearCapPlan>() && current.holdsObject<RearCapPlan>()) {
         auto edited = *current.object<RearCapPlan>();
-        edited.operations.clear();
-        if (evidenceGroups(index, source.object<RearCapPlan>()->operations, current.object<RearCapPlan>()->operations,
-                edited.operations, [](const RearCapOperation& operation) { return std::array{operation.part}; }))
+        const auto sourceRows=source.object<RearCapPlan>()->silhouettes.sourceArrayValue();
+        const auto currentRows=edited.silhouettes.sourceArrayValue();
+        std::vector<Json> rows;
+        if (evidenceGroups(index,sourceRows,currentRows,rows,
+                [](const Json& row){return std::array{evidenceNodeId(row,"part")};})) {
+            core::settings::SettingsJsonArray silhouettes;
+            for (const auto& row : rows) silhouettes.append(row);
+            edited.silhouettes=silhouettes;
             return AutoRigValue::objectValue(std::move(edited));
+        }
     } else if (source.holdsObject<FixedFootPlan>() && current.holdsObject<FixedFootPlan>()) {
         auto edited = *current.object<FixedFootPlan>();
         const auto sourceRows = source.object<FixedFootPlan>()->report.sourceIndexValue("operations").sourceArrayValue();
@@ -1518,7 +1525,8 @@ void AutoRigPanel::renderHandoff(
                 } else if (value.holdsObject<CheekPlan>()) {
                     rows(value.object<CheekPlan>()->report, "operations", "part");
                 } else if (value.holdsObject<RearCapPlan>()) {
-                    for (const auto& operation : value.object<RearCapPlan>()->operations) add(operation.part);
+                    for (const auto& row : value.object<RearCapPlan>()->silhouettes.sourceArrayValue())
+                        add(evidenceNodeId(row,"part"));
                 } else if (value.kind == AutoRigValueKind::Json) {
                     rows(value.json, "carriers", "part");
                     rows(value.json, "targets", "part");

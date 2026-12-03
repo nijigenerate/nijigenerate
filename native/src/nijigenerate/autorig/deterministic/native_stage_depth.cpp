@@ -3,6 +3,9 @@
 #include "detail/evidence.hpp"
 #include "detail/head_draw_order.hpp"
 #include "geometry.hpp"
+#include "controls_projection.hpp"
+#include "detail/face_silhouette.hpp"
+#include "detail/head_surface_ridge.hpp"
 #include "registered.hpp"
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/ext/nodes/exdepthbone_node.hpp>
@@ -219,8 +222,179 @@ Json validateDepthInputs(Json state, Json program, Task task) {
     return state;
 }
 
-Json bakeAngles(Json state, Task task) {
+namespace {
+// Project one cranial volume for the scalp silhouette. A per-scanline
+// warp mistakes the cheek profile for the back of the skull and shears
+// locks which pass through several rows of the shared grid.
+struct RearHairEnvelope {
+    head_surface::Frame axes;
+    Point3 center, radii;
+    double nape;
+
+    std::vector<head_surface::Row> outline, axialProfile;
+    double centerMaterialRelief;
+    compat::Slice<double> depthX,depthY,depthFrame;
+    compat::Slice<Point2> depthField;
+    double depthDet;
+
+    RearHairEnvelope(const Json& data,const Json& carrier) {
+        depthX=ngRigNumbers(indexNative(carrier,"xs"));
+        depthY=ngRigNumbers(indexNative(carrier,"ys"));
+        depthFrame=ngRigNumbers(indexNative(carrier,"parent_to_root"));
+        depthDet=depthFrame[0]*depthFrame[4]-depthFrame[1]*depthFrame[3];
+        enforceNative(std::abs(depthDet)>1e-8,"Rear hair depth frame is singular",__LINE__);
+        for (auto z : ngRigNumbers(indexNative(carrier,"depth_model_units"))) depthField.append(Point2{z,0.});
+        if (const auto rows=data.sourceObjectRef().if_contains("outline_rows"))
+            for (const auto& row : rows->sourceArrayValue()) {
+                const auto values=ngRigNumbers(row);
+                outline.push_back({values[0],{values[1],values[2]}});
+            }
+        axes.tangent=ngRigPoint(indexNative(data,"side"));
+        axes.normal={-axes.tangent[1],axes.tangent[0]};
+        const auto c=ngRigNumbers(indexNative(data,"center")),r=ngRigNumbers(indexNative(data,"radii"));
+        center={c[0],c[1],c[2]};
+        radii={r[0],r[1],r[2]};
+        nape=ngRigNumber(indexNative(data,"nape_y"));
+        if (const auto profile=data.sourceObjectRef().if_contains("axial_profile"))
+            for (const auto& row : profile->sourceArrayValue()) {
+                const auto v=ngRigNumbers(row);
+                axialProfile.push_back({v[0],{v[1],v[2]}});
+            }
+        const auto pole=axes.model(center);
+        const auto local=controls_detail::gridLocal({pole[0],pole[1]},depthFrame,depthDet);
+        centerMaterialRelief=std::clamp(controls_detail::gridSample(depthField,depthX,depthY,local)[0]-
+            center[2],-radii[2],radii[2]);
+
+    }
+
+    compat::Slice<float> offsets(const Json& target,const compat::Slice<Point2>& baked,
+        const compat::Slice<double>& projection) const {
+        const auto f=ngRigNumbers(indexNative(target,"parent_to_root"));
+        const double det=f[0]*f[4]-f[1]*f[3];
+        enforceNative(std::abs(det)>1e-8,"Rear hair grid frame is singular",__LINE__);
+        const auto xs=ngRigNumbers(indexNative(target,"xs")),ys=ngRigNumbers(indexNative(target,"ys"));
+        const std::span<const double> matrix(projection.data(),projection.size());
+        const auto project=[&](Point3 p){ return axes.local(head_surface::project(axes.model(p),matrix)); };
+        const auto origin=project(center);
+        const auto normal=project({center[0],center[1],center[2]+1.});
+        // A projected ellipsoid is an ellipse with shape matrix A*A^T,
+        // where the columns of A are the projected 3D semiaxes. Its positive
+        // square root transports the painted contour without reflection.
+        double xx=0.,xy=0.,yy=0.;
+        for (std::size_t i=0;i<3;++i) {
+            auto axis=center;
+            axis[i]+=radii[i];
+            const auto p=project(axis);
+            const double dx=p[0]-origin[0],dy=p[1]-origin[1];
+            xx+=dx*dx; xy+=dx*dy; yy+=dy*dy;
+        }
+        const double area=std::sqrt(std::max(0.,xx*yy-xy*xy));
+        const double trace=std::sqrt(xx+yy+2.*area);
+        compat::Slice<float> values;
+        for (auto y : ys) for (auto x : xs) {
+            const Point2 world{f[0]*x+f[1]*y+f[2],f[3]*x+f[4]*y+f[5]};
+            const auto p=axes.local(world);
+            const double u=(p[0]-center[0])/radii[0],v=(std::min(p[1],nape)-center[1])/radii[1];
+            const double dx=origin[0]+((xx+area)*u+xy*v)/trace-p[0];
+            const double dy=origin[1]+(xy*u+(yy+area)*v)/trace-std::min(p[1],nape);
+            // Keep the outline on its projected support. Inside that outline
+            // the registered strand depths produce real yaw/pitch parallax:
+            // the forward-facing and side portions no longer slide together.
+            double lateral=u;
+            if (!outline.empty()) {
+                const auto edges=head_surface::sample(outline,std::min(p[1],nape));
+                if (edges[1]>edges[0]) lateral=(2.*p[0]-edges[0]-edges[1])/(edges[1]-edges[0]);
+            }
+            const auto meridian=axialProfile.empty() ? Point2{0.,std::max(0.,1.-v*v)} :
+                head_surface::sample(axialProfile,std::min(p[1],nape));
+            // The sagittal center shifts from crown to ear to nape. Depth
+            // within each section goes smoothly to the common temple seam.
+            const double relief=meridian[0]+centerMaterialRelief*meridian[1]*
+                std::max(0.,1.-lateral*lateral);
+            const auto delta=axes.model({dx+(normal[0]-origin[0])*relief,
+                dy+(normal[1]-origin[1])*relief,0.});
+            const auto original=baked[values.size()/2];
+            // Carry the attachment through the nape. Below it, transport
+            // free lengths into their own baked motion over one scalp radius.
+            const double w=head_surface::ease((p[1]-nape)/radii[1]);
+            values.append(static_cast<float>(std::lerp((f[4]*delta[0]-f[1]*delta[1])/det,original[0],w)));
+            values.append(static_cast<float>(std::lerp((f[0]*delta[1]-f[3]*delta[0])/det,original[1],w)));
+        }
+        return values;
+    }
+};
+
+// Every material on the face, including animated facial features, uses this
+// one chart. Visibility of the side of the skull is resolved on the skin.
+struct FaceChart {
+    std::vector<Point3> shell;
+    std::vector<head_surface::EyePatch> eyes;
+    std::map<std::uint32_t,std::vector<Point3>> gridSurface;
+
+    explicit FaceChart(const Json& surface) {
+        if (const auto patches=surface.sourceObjectRef().if_contains("eye_patches")) {
+            for (const auto& item : patches->sourceArrayValue()) {
+                const auto v=ngRigNumbers(item);
+                enforceNative(v.size()==12,"Invalid fitted eye patch",__LINE__);
+                eyes.push_back({{v[0],v[1]},{v[2],v[3]},{v[4],v[5]},
+                    {v[6],v[7],v[8],v[9],v[10],v[11]}});
+            }
+        }
+        for (const auto& v : indexNative(surface,"points").sourceArrayValue()) {
+            const auto p=ngRigNumbers(v);
+            shell.push_back({p[0],p[1],p[2]});
+        }
+        enforceNative(shell.size()==head_surface::rowCount*head_surface_reference::columns,
+            "Fitted facial chart is incomplete",__LINE__);
+        if (!eyes.empty()) {
+            const auto z=ngRigNumbers(indexNative(surface,"eye_base_depths"));
+            enforceNative(z.size()==shell.size(),"Invalid base surface for fitted eyes",__LINE__);
+            for (std::size_t i=0;i<z.size();++i) shell[i][2]=z[i];
+        }
+    }
+
+    compat::Slice<float> offsets(const Json& target,const compat::Slice<double>& projection) {
+        const auto f=ngRigNumbers(indexNative(target,"parent_to_root"));
+        const double det=f[0]*f[4]-f[1]*f[3];
+        enforceNative(std::abs(det)>1e-8,"Face grid frame is singular",__LINE__);
+        auto& points=gridSurface[uuid(indexNative(target,"grid"))];
+        if (points.empty()) {
+            const auto xs=ngRigNumbers(indexNative(target,"xs")),ys=ngRigNumbers(indexNative(target,"ys"));
+            points.reserve(xs.size()*ys.size());
+            for (auto y : ys) for (auto x : xs) {
+                const Point2 rest{f[0]*x+f[1]*y+f[2],f[3]*x+f[4]*y+f[5]};
+                points.push_back({rest[0],rest[1],head_surface::frontDepthAt(shell,rest,eyes)});
+            }
+        }
+        compat::Slice<float> result;
+        for (const auto p : points) {
+            const auto q=head_surface::project(p,{projection.data(),projection.size()});
+            const double x=q[0]-p[0],y=q[1]-p[1];
+            result.append(static_cast<float>((f[4]*x-f[1]*y)/det));
+            result.append(static_cast<float>((f[0]*y-f[3]*x)/det));
+        }
+        return result;
+    }
+};
+
+} // namespace
+
+Json bakeAngles(Json state, Json program, Task task) {
     if (stringGet(state, "kind", "humanoid") != "humanoid") return state;
+    std::optional<FaceChart> face;
+    if (const auto surface=program.sourceObjectRef().if_contains("head_fitted_surface");
+        surface && surface->sourceObjectRef().if_contains("painted_rim")) face.emplace(*surface);
+    std::optional<RearHairEnvelope> rear;
+    std::optional<std::uint32_t> rearGrid;
+    if (const auto data=program.sourceObjectRef().if_contains("rear_hair_surface");
+        data && data->sourceObjectRef().if_contains("radii")) {
+        const auto cap=uuid(indexNative(*data,"part"));
+        for (const auto& target : indexNative(state,"targets").sourceArrayValue())
+            if (uuid(indexNative(target,"part"))==cap) { rearGrid=uuid(indexNative(target,"grid")); break; }
+        if (rearGrid) for (const auto& carrier : indexNative(program,"carriers").sourceArrayValue())
+            if (uuid(indexNative(carrier,"part"))==cap) { rear.emplace(*data,carrier); break; }
+    }
+    bool usedFaceEnvelope=false;
     const std::array<compat::RetainedString, 4> names{
         compat::RetainedString::fromStaticLiteral("Face::Yaw-Pitch"),
         compat::RetainedString::fromStaticLiteral("Face::Roll"),
@@ -320,13 +494,34 @@ Json bakeAngles(Json state, Task task) {
                             return nativeText({"Face bake readback is missing: grid=",nativeNumber(grid->getUUID()).view(),
                                 " key=(",nativeNumber(x).view(),",",nativeNumber(y).view(),")"});
                         },1587);
+                        const auto component=stringGet(target,"reference_component","");
+                        const bool fitFace=bool(face) && component=="face";
+                        const bool fitRear=rear && rearGrid==grid->getUUID();
+                        if ((fitFace || fitRear) &&
+                            (runtimeIndex.x!=parameter->findClosestKeypoint(parameter->defaults).x ||
+                             runtimeIndex.y!=parameter->findClosestKeypoint(parameter->defaults).y)) {
+                            compat::Slice<Point2> baked;
+                            for (auto p : binding->getValue(runtimeIndex).vertexOffsets) baked.append(Point2{p.x,p.y});
+                            const auto fitted=fitFace ? face->offsets(target,projection) : rear->offsets(target,baked,projection);
+                            auto context=editorContext({grid});context->parameters({parameter});
+                            context->keyPoint(index);context->hasExplicitKeyPoint(true);
+                            commandSource([&] {return createNativeObject<commands::model::set_deform_binding::SetDeformBindingCommand>(
+                                compat::RetainedString::fromStaticLiteral("deform"),fitted,true,false);},[&]{return context;});
+                            const auto saved=binding->getValue(runtimeIndex).vertexOffsets;
+                            enforceNative(saved.size()*2==fitted.size(),"Head grid vertex count changed",__LINE__);
+                            for (std::size_t i=0;i<saved.size();++i)
+                                enforceNative(std::abs(saved[i].x-fitted[i*2])<.001 &&
+                                    std::abs(saved[i].y-fitted[i*2+1])<.001,"Head grid missed its fitted key",__LINE__);
+                            usedFaceEnvelope |= fitFace;
+                        }
                         compat::Slice<double> offsets;
                         for (auto offset : binding->getValue(runtimeIndex).vertexOffsets) { offsets.append(offset.x); offsets.append(offset.y); }
                         auto value = parameter->unmapValue({readNativeArray(parameter->axisPoints[0],x,1591),
                             readNativeArray(parameter->axisPoints[1],y,1591)});
-                        headKeys.append(objectEvidence({{stringLiteralEvidence("grid"), target.sourceIndexValue("grid")}, {stringLiteralEvidence("key"), array({x, y})},
+                        auto keyEvidence=objectEvidence({{stringLiteralEvidence("grid"), target.sourceIndexValue("grid")}, {stringLiteralEvidence("key"), array({x, y})},
                             {stringLiteralEvidence("value"), array({value.x, value.y})}, {stringLiteralEvidence("offsets"), numericArray(offsets)},
-                            {stringLiteralEvidence("projection"), numericArray(projection)}}));
+                            {stringLiteralEvidence("projection"), numericArray(projection)}});
+                        headKeys.append(keyEvidence);
                         seen[uuid(target.sourceIndexValue("grid"))]=true;
                     }
             });
@@ -335,7 +530,7 @@ Json bakeAngles(Json state, Task task) {
             auto puppet = project::incActivePuppet();
             auto parameter = parameterByName(puppet, name);
             if (name.view()=="Face::Yaw-Pitch") {
-                assignNative(state,"head_draw_order",head_draw_order::apply(state,headKeys,puppet,parameter));
+                assignNative(state,"head_draw_order",head_draw_order::apply(state,program,headKeys,puppet,parameter));
             }
             if (name.view()=="Face::Roll") {
                 parameter->value=parameter->defaults;
@@ -421,6 +616,7 @@ Json bakeAngles(Json state, Task task) {
             parameter->value = {0, 0}; puppet->update();
         });
     }
+    assignNative(state,"fitted_face_grid",usedFaceEnvelope);
     state.sourceIndexAssignSlot(compat::RetainedString::fromStaticLiteral("native_leg_roll_keys")) = legRollKeys;
     state.sourceIndexAssignSlot(compat::RetainedString::fromStaticLiteral("native_head_keys")) = headKeys;
     state.sourceIndexAssignSlot(compat::RetainedString::fromStaticLiteral("depth_angle_program_sha256")) = core::settings::SettingsString(ngRigDigest(Json(headKeys)));

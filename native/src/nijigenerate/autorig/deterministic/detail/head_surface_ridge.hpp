@@ -66,12 +66,74 @@ inline void smoothLowerGuide(std::vector<Point2>& points) {
     points=std::move(smooth);
 }
 
+// Intersect the projected triangles with scanlines. The visible outline can
+// pass through a triangle far from the ear section, especially under the jaw.
+inline std::optional<Ridge> silhouetteRidge(std::span<const Point2> projected,
+    const std::array<Point2,4>& joints, Point2 upper, Point2 chin, int side,
+    std::optional<Point2> ear) {
+    if (projected.size()!=rowCount*reference::columns) return {};
+    constexpr std::size_t intervals=12;
+    std::array<double,3*intervals+1> rows, extent;
+    extent.fill(-std::numeric_limits<double>::infinity());
+    for (std::size_t i=0;i<3;++i) {
+        if (!(joints[i+1][1]>joints[i][1]+1e-6)) return {};
+        for (std::size_t j=0;j<=intervals;++j)
+            rows[i*intervals+j]=std::lerp(joints[i][1],joints[i+1][1],double(j)/intervals);
+    }
+    const auto edge = [&](Point2 a, Point2 b) {
+        if (a[1]>b[1]) std::swap(a,b);
+        auto it=std::ranges::lower_bound(rows,a[1]-1e-8);
+        for (;it!=rows.end() && *it<=b[1]+1e-8;++it) {
+            const double dy=b[1]-a[1];
+            const double x=dy<1e-8 ? std::max(side*a[0],side*b[0]) :
+                side*std::lerp(a[0],b[0],std::clamp((*it-a[1])/dy,0.,1.));
+            auto& outer=extent[static_cast<std::size_t>(it-rows.begin())];
+            outer=std::max(outer,x);
+        }
+    };
+    for (std::size_t r=0;r<rowCount;++r) for (std::size_t c=0;c<reference::columns;++c) {
+        const auto a=r*reference::columns+c, b=r*reference::columns+(c+1)%reference::columns;
+        edge(projected[a],projected[b]);
+        if (r+1<rowCount) {
+            edge(projected[a],projected[a+reference::columns]);
+            edge(projected[a],projected[b+reference::columns]);
+        }
+    }
+    if (!std::ranges::all_of(extent,[](double x){return std::isfinite(x);})) return {};
+    const Point2 earTarget=ear.value_or(Point2{side*extent[intervals],rows[intervals]});
+    if (!(upper[1]<earTarget[1] && earTarget[1]<chin[1])) return {};
+    // Ease only the difference between the projected shell and the drawn
+    // attachments. Keep the arc continuous through the ear for both signs of yaw.
+    const std::array target{upper,earTarget,chin};
+    constexpr std::array<std::size_t,3> pin{0,intervals,intervals*3};
+    Ridge ridge;
+    ridge.originalJaw=joints[2];
+    for (std::size_t i=0;i<rows.size();++i) {
+        const auto k=i<=intervals ? 0u : 1u;
+        const auto a=pin[k], b=pin[k+1];
+        const double t=(rows[i]-rows[a])/(rows[b]-rows[a]);
+        const double shift=std::lerp(target[k][0]-side*extent[a],target[k+1][0]-side*extent[b],ease(t));
+        const Point2 point{side*extent[i]+shift,std::lerp(target[k][1],target[k+1][1],t)};
+        ridge.curve.append(point);
+        if (i%intervals==0) {
+            ridge.stations[i/intervals]=ridge.curve.length();
+            ridge.anchors[i/intervals]=point;
+        }
+    }
+    ridge.curve.fit();
+    return ridge;
+}
+
 inline std::optional<Ridge> projectedRidge(std::span<const Point3> mesh,
     std::array<Point3,4> joints, std::span<const Point3> lowerSection,
     std::span<const Point2> rawProjection, std::span<const double> projection, int side,
     Point2 posedUpper, Point2 posedChin, double tolerance,
     std::optional<Point2> paintedEar = {}) {
     if (mesh.size()!=rowCount*reference::columns || projection.size()!=8) return {};
+    std::array<Point2,4> projectedJoints;
+    std::ranges::transform(joints,projectedJoints.begin(),[&](Point3 p){return project(p,projection);});
+    if (auto ridge=silhouetteRidge(rawProjection,projectedJoints,posedUpper,posedChin,side,paintedEar))
+        return ridge;
     const auto q=project(joints[0],projection), e=project(joints[1],projection), j=project(joints[3],projection);
     const double length=posedChin[1]-posedUpper[1];
     if (length<1e-6 || !(q[1]+1e-6<e[1] && e[1]+1e-6<j[1])) return {};

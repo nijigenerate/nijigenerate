@@ -1,4 +1,5 @@
 #include "detail/native_stage.hpp"
+#include "detail/draw_scope.hpp"
 #include "detail/hair_surface.hpp"
 #include "native_grid_scales.hpp"
 #include "registered.hpp"
@@ -12,6 +13,9 @@
 #include <nijigenerate/compat/json_stringify.hpp>
 #include <nodes/composite.hpp>
 #include <nodes/grid_deformer.hpp>
+#include <map>
+#include <numeric>
+#include <set>
 namespace nijigenerate::autorig::deterministic::native_detail {
 using namespace evidence::detail;
 using JsonArray = core::settings::SettingsJsonArray;
@@ -113,6 +117,60 @@ Json scopeOf(NodeRef node) {
     NativeVector<std::uint32_t> ids;
     for(auto p=node->parentPtr();p;p=p->parentPtr())if(p->typeId().find("Composite")!=std::string::npos)ids.insert(ids.begin(),p->getUUID());
     JsonArray out;for(auto id:ids)out.append(id);return out;
+}
+
+void orderPinnaFronts(const PuppetRef& puppet,const Json& state,const Json& program) {
+    const auto* fronts=program.sourceObjectRef().if_contains("pinna_front_parts");
+    if (!fronts || fronts->sourceArrayValue().empty()) return;
+    const auto cap=uuid(indexNative(indexNative(program,"rear_hair_surface"),"part"));
+    std::set<std::uint32_t> ears;
+    for (const auto& id : fronts->sourceArrayValue()) ears.insert(uuid(id));
+    std::map<std::uint32_t,std::uint32_t> receivers;
+    const auto materials=indexNative(state,"materials").sourceArrayValue();
+    for (const auto& m : materials)
+        if (const auto* receiver=m.sourceObjectRef().if_contains("receiver"))
+            receivers[uuid(indexNative(m,"uuid"))]=uuid(*receiver);
+
+    std::vector<std::vector<NodeRef>> forward,back,paths;
+    for (const auto& m : materials) {
+        const auto id=uuid(indexNative(m,"uuid"));
+        auto part=puppet->findNodeById(id);
+        if (!part) continue;
+        const auto& path=paths.emplace_back(drawPath(part));
+        auto receiver=id;
+        for (std::size_t i=0;i<receivers.size() && receivers.contains(receiver);++i)
+            receiver=receivers.at(receiver);
+        if (ears.contains(receiver)) forward.push_back(path);
+        if (receiver==cap) back.push_back(path);
+    }
+    struct Move {NodeRef node; std::vector<NodeRef> scope; float boundary;};
+    std::vector<Move> moves;
+    for (const auto& f : forward) for (const auto& b : back) {
+        const auto [ear,hair]=std::mismatch(f.begin(),f.end(),b.begin(),b.end());
+        if (ear==f.end() || hair==b.end()) continue;
+        const float boundary=(*hair)->zSortNoOffset();
+        if ((*ear)->zSortNoOffset()<boundary) continue;
+        auto move=std::ranges::find(moves,*ear,&Move::node);
+        if (move==moves.end()) moves.push_back({*ear,{f.begin(),ear},boundary});
+        else move->boundary=std::min(move->boundary,boundary);
+    }
+    // Insert into the gap directly in front of the scalp. Processing the
+    // nearer layers first preserves left/right and clipping-layer order.
+    std::stable_sort(moves.begin(),moves.end(),[](const Move& a,const Move& b) {
+        return a.node->zSortNoOffset()<b.node->zSortNoOffset();
+    });
+    for (const auto& move : moves) {
+        float nearest=-INFINITY;
+        for (const auto& path : paths) {
+            if (path.size()<=move.scope.size() || !std::ranges::equal(move.scope,
+                std::span(path).first(move.scope.size()))) continue;
+            const float z=path[move.scope.size()]->zSortNoOffset();
+            if (z<move.boundary) nearest=std::max(nearest,z);
+        }
+        const float wanted=std::isfinite(nearest) ? std::midpoint(nearest,move.boundary) : move.boundary-1.f;
+        property<ZSortCommand>(move.node,[&] {return move.node->relZSort()+(wanted-move.node->zSortNoOffset());});
+        enforceNative(move.node->zSortNoOffset()<move.boundary,"Ear front must draw over the scalp",__LINE__);
+    }
 }
 template<class Values> Json valuesJson(const Values& values) {JsonArray out;for(auto v:values)out.append(v);return out;}
 }
@@ -306,6 +364,10 @@ Json buildRig(Json state,Json program,Task task) {
                         auto unit=puppet->findNodeById(uuid(unitId));enforceNative(bool(unit),"Semantic render unit disappeared",1010);movePreservingFrame(unit,grid);
                     }
                 }
+                if (program.sourceObjectRef().if_contains("head_fitted_surface") &&
+                    stringGet(carrier,"reference_component","")=="face")
+                    if (auto faceGrid=std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(grid);
+                        !faceGrid->dynamic) faceGrid->switchDynamic(true);
                 assignNative(target,"grid",grid->getUUID());
                 assignNative(target,"grid_dynamic",std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(grid)->dynamic);
             }
@@ -339,7 +401,9 @@ Json buildRig(Json state,Json program,Task task) {
             }
             for(auto unit:units)movePreservingFrame(unit,origin);
         }
+        orderPinnaFronts(puppet,state,program);
         for(auto& target:targets) {auto part=puppet->findNodeById(uuid(indexNative(target,"part")));
+            assignNative(target,"absolute_zsort",static_cast<double>(part->zSortNoOffset()));
             assignNative(target,"relative_zsort",part->relZSort());assignNative(target,"composite_scope",scopeOf(part));}
         if(humanoid) {
             NativeIntegerMap<std::uint32_t,framework::Text> assigned;JsonArray sourceGrids;

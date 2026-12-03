@@ -140,14 +140,12 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
         else if(stage=="build-native-rig")state=buildRig(state,program,task);
         else if(stage=="weld-shoulders")state=weldShoulders(state,task);
         else if(stage=="validate-depth-inputs")state=validateDepthInputs(state,program,task);
-        else if(stage=="bake-depth-angles")state=bakeAngles(state,task);
+        else if(stage=="bake-depth-angles")state=bakeAngles(state,program,task);
         else if(stage=="apply-rig-controls")state=applyControls(state,task);
         else if (footPlan) state = applyFixedFootCorrections(state, footPlan->report, task);
         else if (rearPlan) {
             if (task->targetScope() || task->eligibleTargets()) {
-                RearCapPlan selected{rearPlan->modelDigest, core::settings::SettingsJsonArray{}, {}};
-                for (const auto& operation : rearPlan->operations)
-                    if (task->acceptsTarget(operation.part)) selected.operations.push_back(operation);
+                RearCapPlan selected{rearPlan->modelDigest, core::settings::SettingsJsonArray{}};
                 auto silhouettes = selected.silhouettes.sourceArrayValue();
                 for (const auto& silhouette : rearPlan->silhouettes.sourceArrayValue())
                     if (task->acceptsTarget(uuid(indexNative(silhouette, "part")))) silhouettes.append(silhouette);

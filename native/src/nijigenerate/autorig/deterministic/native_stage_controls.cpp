@@ -129,7 +129,7 @@ Json applyControls(Json state, Task task) {
                 puppet->findNodeById(uuid(indexNative(mask, "part"))));
             auto source = std::dynamic_pointer_cast<nicxlive::core::nodes::Part>(
                 puppet->findNodeById(uuid(indexNative(mask, "source"))));
-            enforceNative(target && source,"Iris clipping target disappeared",1249);
+            enforceNative(target && source,"Facial clipping target disappeared",1249);
             bool exists = false;
             for (const auto& binding : target->masks) if (binding.maskSrc.lock() == source) exists = true;
             if (!exists) commandSource(

@@ -1,6 +1,7 @@
 if(TARGET nijigenerate_autorig_observation AND NOT TARGET nijigenerate_autorig_registered)
     add_library(nijigenerate_autorig_registered STATIC
         src/nijigenerate/autorig/deterministic/registered_geometry.cpp
+        src/nijigenerate/autorig/deterministic/head_surface_relief.cpp
         src/nijigenerate/autorig/deterministic/registered.cpp
         src/nijigenerate/autorig/deterministic/detail/registered.hpp
         src/nijigenerate/autorig/deterministic/detail/head_look_arc.hpp

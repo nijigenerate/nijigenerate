@@ -97,7 +97,34 @@ template<class Visit> void visitTriangles(Visit&& visit) {
 // Sample the fixed facial surface along the front view's depth axis. Grid
 // padding does not belong to the visible face; extend the closest rim depth
 // there instead of sampling the back of the head.
-inline double frontDepthAt(std::span<const Point3> mesh, Point2 p) {
+struct EyePatch {
+    Point2 center{}, horizontal{}, vertical{};
+    std::array<double,6> coefficients{};
+
+    Point2 coordinates(Point2 p) const {
+        const double x=p[0]-center[0], y=p[1]-center[1];
+        return {x*horizontal[0]+y*horizontal[1],x*vertical[0]+y*vertical[1]};
+    }
+    double weight(Point2 uv) const {
+        const double t=std::clamp((1.85-std::hypot(uv[0],uv[1]))/.83,0.,1.);
+        return t*t*t*(10.+t*(-15.+6.*t));
+    }
+    double depth(Point2 uv) const {
+        const double u=uv[0],v=uv[1];
+        const auto [a,b,c,d,e,f]=coefficients;
+        return a+b*u+c*v+d*u*u+e*u*v+f*v*v;
+    }
+};
+
+inline double frontDepthAt(std::span<const Point3> mesh, Point2 p, std::span<const EyePatch> eyes={}) {
+    const auto fittedDepth=[&](Point2 position,double z) {
+        for (const auto& eye : eyes) {
+            const auto uv=eye.coordinates(position);
+            const double w=eye.weight(uv);
+            if (w>0.) z=std::lerp(z,eye.depth(uv),w);
+        }
+        return z;
+    };
     double front = -std::numeric_limits<double>::infinity();
     visitTriangles([&](const Triangle& triangle) {
         if (!triangle.skin) return;
@@ -108,8 +135,9 @@ inline double frontDepthAt(std::span<const Point3> mesh, Point2 p) {
         if (std::abs(det)<1e-10) return;
         const double x=p[0]-a[0], y=p[1]-a[1];
         const double u=(x*vy-y*vx)/det, v=(ux*y-uy*x)/det;
-        if (u>=-1e-8 && v>=-1e-8 && u+v<=1.+1e-8)
-            front=std::max(front,a[2]+u*(b[2]-a[2])+v*(c[2]-a[2]));
+        if (u>=-1e-8 && v>=-1e-8 && u+v<=1.+1e-8) {
+            front=std::max(front,fittedDepth(p,a[2]+u*(b[2]-a[2])+v*(c[2]-a[2])));
+        }
     });
     if (std::isfinite(front)) return front;
 
@@ -124,7 +152,7 @@ inline double frontDepthAt(std::span<const Point3> mesh, Point2 p) {
         const double distance=x*x+y*y;
         if (distance>=closest) return;
         closest=distance;
-        front=std::lerp(a[2],b[2],t);
+        front=fittedDepth({a[0]+t*dx,a[1]+t*dy},std::lerp(a[2],b[2],t));
     };
     constexpr auto first=reference::faceFirst*reference::columns;
     constexpr auto last=reference::faceLast*reference::columns;
@@ -152,6 +180,8 @@ inline double ease(double t) {
 
 struct Fit {
     std::vector<Point3> mesh;
+    std::vector<EyePatch> eyes;
+    std::vector<double> eyeBaseDepths;
     std::array<std::vector<Point3>,2> earLine;
     std::array<std::vector<Point3>,2> lowerEarLine;
     std::array<Point3,2> ear{}, jaw{}, upper{};
@@ -162,6 +192,11 @@ struct Fit {
             for (std::size_t i=0; i<3; ++i) p[i]+=offset[i];
         };
         for (auto& p : mesh) move(p);
+        for (auto& z : eyeBaseDepths) z+=offset[2];
+        for (auto& eye : eyes) {
+            eye.center[0]+=offset[0]; eye.center[1]+=offset[1];
+            eye.coefficients[0]+=offset[2];
+        }
         for (std::size_t i=0; i<2; ++i) {
             for (auto& p : earLine[i]) move(p);
             for (auto& p : lowerEarLine[i]) move(p);
@@ -236,86 +271,73 @@ inline std::vector<Point3> depthSection(std::span<const Point3> mesh, double y, 
     return result;
 }
 
-inline void smoothUnderEyeDepth(std::span<Point3> mesh) {
-    // These rings bound the area from the standard eye plane to the lower cheek.
-    constexpr std::size_t eyePlaneEnd = 30, lowerCheek = 37;
-    constexpr auto rightRim = reference::faceColumns-1;
-    constexpr double middle = rightRim*.5;
-    constexpr double nasalBlend = .185*middle;
-    constexpr std::size_t sideTransition = 5;
-    for (std::size_t column=0; column<=rightRim; ++column) {
-        // Rebuild the full cheek up to the facial rim, with a narrow
-        // transition into the nose's original depth.
-        const double weight=ease(std::abs(double(column)-middle)/nasalBlend);
-        if (weight==0.) continue;
-        const auto at=[&](std::size_t row) -> Point3& { return mesh[row*reference::columns+column]; };
-        const auto& start=at(eyePlaneEnd);
-        const auto& end=at(lowerCheek);
-        const double height=end[1]-start[1];
-        const double startStep=start[1]-at(eyePlaneEnd-1)[1];
-        const double endStep=at(lowerCheek+1)[1]-end[1];
-        if (std::min({height,startStep,endStep})<=1e-6) continue;
-        const double secant=(end[2]-start[2])/height;
-        const auto relativeSlope=[secant](double slope) {
-            return secant==0. ? 0. : std::clamp(slope/secant,0.,3.);
-        };
-        const double startRate=relativeSlope((start[2]-at(eyePlaneEnd-1)[2])/startStep);
-        const double endRate=relativeSlope((at(lowerCheek+1)[2]-end[2])/endStep);
-        // A monotone Hermite segment cannot develop a peak between its ends.
-        const double slopeScale=secant*3./std::max(3.,startRate+endRate);
-        for (auto row=eyePlaneEnd+1; row<lowerCheek; ++row) {
-            auto& point=at(row);
-            const double t=(point[1]-start[1])/height;
-            const double u=1.-t;
-            const double transition=std::lerp(start[2],end[2],t*t*(3.-2.*t))+
-                height*t*u*slopeScale*(u*startRate-t*endRate);
-            const double delta=weight*(transition-point[2]);
-            point[2]+=delta;
-            if (column==0 || column==rightRim) {
-                // Carry the rim change into the adjoining temple surface
-                // so the transition does not create a ridge at the seam.
-                for (std::size_t distance=1; distance<sideTransition; ++distance) {
-                    const auto sideColumn=column==0 ? reference::columns-distance : column+distance;
-                    mesh[row*reference::columns+sideColumn][2]+=
-                        delta*ease(1.-double(distance)/sideTransition);
-                }
-            }
-        }
-    }
-}
+struct FacialFeatures {
+    std::optional<Point2> nose, mouth;
+    double eyeSpacing = 0.;
+    std::vector<std::array<double,4>> eyeBounds;
+};
+
+void fitFacialRelief(Fit& surface, const Frame& frame, const FacialFeatures& features, double mouth);
 
 inline std::optional<Fit> fit(std::span<const Row> painted, const Frame& frame,
-                              double eyeY, double chinDepth, Point3 neck) {
+                              double eyeY, double chinDepth, const FacialFeatures& features = {}) {
     if (painted.size()<3) return {};
-    constexpr double earRow=std::midpoint(reference::leftEar[1],reference::rightEar[1]);
     const double top=painted.front().y, chin=painted.back().y, height=chin-top;
     double width=0.;
     for (const auto& r : painted) width=std::max(width,r.bounds[1]-r.bounds[0]);
     if (width<=1e-6 || height<=1e-6) return {};
-    eyeY=std::clamp(eyeY,top+.32*height,top+.68*height);
-    neck[1]=std::clamp(neck[1],std::max(eyeY+.15*height,top+.74*height),top+.94*height);
-    const double earY=std::lerp(eyeY,neck[1],(earRow-.60)/(reference::nape[1]-.60));
+    eyeY=std::clamp(eyeY,top+.20*height,chin-.20*height);
     std::array<Row,reference::faceLast-reference::faceFirst+1> source{};
+    decltype(source) rimDepth;
     for (std::size_t r=0; r<source.size(); ++r) {
         const auto left=standardPoint(reference::faceFirst+r,0);
         const auto right=standardPoint(reference::faceFirst+r,reference::faceColumns-1);
         source[r]={left[1],{left[0],right[0]}};
+        rimDepth[r]={left[1],{left[2],right[2]}};
     }
-    const std::array sourceY{0.,earRow,reference::nape[1],1.};
-    const std::array targetY{top,earY,neck[1],chin};
-    std::array<double,3> slopes{};
-    for (std::size_t i=0;i<3;++i) slopes[i]=(targetY[i+1]-targetY[i])/(sourceY[i+1]-sourceY[i]);
-    const std::array derivatives{slopes[0],2.*slopes[0]*slopes[1]/(slopes[0]+slopes[1]),
-        2.*slopes[1]*slopes[2]/(slopes[1]+slopes[2]),slopes[2]};
+    // Fit facial heights in anatomical coordinates. Missing features inherit
+    // their fraction of the observed interval between the eyes and chin.
+    const auto belowEye = [&](double y) {
+        return std::lerp(eyeY,chin,(y-reference::eyeY)/(1.-reference::eyeY));
+    };
+    const double gap=.025*height;
+    const auto usable = [&](const std::optional<Point2>& point) {
+        return point && (*point)[1]>eyeY+gap && (*point)[1]<chin-gap;
+    };
+    const double mouth=std::clamp(usable(features.mouth) ? (*features.mouth)[1] : belowEye(reference::mouthY),
+        eyeY+2.*gap,chin-gap);
+    const double nose=std::clamp(usable(features.nose) ? (*features.nose)[1] : belowEye(reference::noseY),
+        eyeY+gap,mouth-gap);
+    const std::array sourceY{0.,reference::eyeY,reference::noseY,reference::mouthY,1.};
+    const std::array targetY{top,eyeY,nose,mouth,chin};
+    std::array<double,4> slopes;
+    std::array<double,5> derivatives;
+    for (std::size_t i=0;i<slopes.size();++i)
+        slopes[i]=(targetY[i+1]-targetY[i])/(sourceY[i+1]-sourceY[i]);
+    derivatives.front()=slopes.front();
+    derivatives.back()=slopes.back();
+    for (std::size_t i=1;i+1<derivatives.size();++i)
+        derivatives[i]=2.*slopes[i-1]*slopes[i]/(slopes[i-1]+slopes[i]);
     const auto mapY = [&](double y) {
-        if (y<=sourceY.front()) return top+y*height;
-        if (y>=sourceY.back()) return chin+(y-1.)*height;
+        if (y<=0.) return top+y*derivatives.front();
+        if (y>=1.) return chin+(y-1.)*derivatives.back();
         const auto i=static_cast<std::size_t>(std::ranges::upper_bound(sourceY,y)-sourceY.begin()-1);
         const double length=sourceY[i+1]-sourceY[i];
         const auto t=(y-sourceY[i])/length;
         return std::lerp(targetY[i],targetY[i+1],t*t*(3.-2.*t))+
             length*t*(1.-t)*((1.-t)*derivatives[i]-t*derivatives[i+1]);
     };
+    const auto eyeBounds=sample(painted,eyeY);
+    const auto refEyes=sample(source,reference::eyeY);
+    const double refEyeU=reference::eyeSpacing/(refEyes[1]-refEyes[0]);
+    const double eyeDelta=features.eyeSpacing>0. ?
+        std::clamp(features.eyeSpacing/std::max(eyeBounds[1]-eyeBounds[0],1e-6)-refEyeU,-.16,.16) : 0.;
+    const auto centerOffset = [&](const std::optional<Point2>& point) {
+        if (!usable(point)) return 0.;
+        const auto bounds=sample(painted,(*point)[1]);
+        return std::clamp((*point)[0]-std::midpoint(bounds[0],bounds[1]),-.12*width,.12*width);
+    };
+    const double noseOffset=centerOffset(features.nose), mouthOffset=centerOffset(features.mouth);
     const auto map = [&](Point3 p) {
         const double y=mapY(p[1]);
         const auto from=sample(source,p[1]), to=sample(painted,y);
@@ -323,19 +345,31 @@ inline std::optional<Fit> fit(std::span<const Row> painted, const Frame& frame,
         const double center=std::midpoint(to[0],to[1]);
         const double u=std::clamp((p[0]-from[0])/std::max(from[1]-from[0],1e-6),0.,1.);
         const double beyond=p[0]-std::lerp(from[0],from[1],u);
-        double x=std::lerp(to[0],to[1],u)+beyond*width*(1.-ease((p[1]-.07)/(earRow-.19)));
-        if (p[1]<0.) x=std::lerp(x,center+(p[0]-sourceCenter)*width,ease(-p[1]/.14));
-        if (p[1]>1.) x=std::lerp(x,neck[0]+p[0]*width,ease((p[1]-1.)/.12));
-        const auto napeWeight=1.-ease(std::hypot((p[1]-reference::nape[1])/.36,
-            (p[2]-reference::nape[2])/.31));
-        const double z=chinDepth+width*p[2]+napeWeight*(neck[2]-chinDepth-width*reference::nape[2]);
-        return Point3{x,y,z};
+        const double lateral=2.*u-1., radius=std::abs(lateral);
+        const double eyeWeight=1.-ease(std::abs(p[1]-reference::eyeY)/.16);
+        const double socketWeight=radius<=refEyeU ? ease(radius/refEyeU) :
+            ease((1.-radius)/(1.-refEyeU));
+        const double eyeShift=.5*(to[1]-to[0])*eyeDelta*std::copysign(socketWeight,lateral)*eyeWeight;
+        const double centerShift=(1.-ease(radius))*(noseOffset*(1.-ease(std::abs(p[1]-reference::noseY)/.12))+
+            mouthOffset*(1.-ease(std::abs(p[1]-reference::mouthY)/.12)));
+        const double faceX=std::lerp(to[0],to[1],u)+beyond*width+eyeShift+centerShift;
+
+        // The frontal chart narrows to a point at the chin. Carry its observed
+        // change around the rim, fading to a width-scaled cranium at depth.
+        const auto rim=sample(rimDepth,p[1]);
+        const double behind=std::lerp(rim[0],rim[1],u)-p[2];
+        const double rear=ease(behind/.42);
+        const double x=std::lerp(faceX,center+(p[0]-sourceCenter)*width,rear);
+        // The neck defines the pivot. Its height must not pull the back of the jaw down.
+        return Point3{x,std::lerp(y,top+p[1]*height,rear),chinDepth+width*p[2]};
     };
     Fit result;
     result.mesh.reserve(rowCount*reference::columns);
     for (std::size_t r=0;r<rowCount;++r)
         for (std::size_t c=0;c<reference::columns;++c) result.mesh.push_back(map(standardPoint(r,c)));
-    smoothUnderEyeDepth(result.mesh);
+    fitFacialRelief(result,frame,features,mouth);
+    // The reference already includes the bilateral cheek curvature; registration
+    // transports that profile along with the drawn face and the neck.
     const std::array referenceE{reference::leftEar,reference::rightEar};
     const std::array referenceM{reference::leftJaw,reference::rightJaw};
     for (std::size_t i=0;i<2;++i) {
@@ -352,7 +386,7 @@ inline std::optional<Fit> fit(std::span<const Row> painted, const Frame& frame,
         const auto q=standardPoint(reference::faceFirst,i==0 ? 0 : reference::faceColumns-1);
         result.upper[i]=frame.model(map(q));
     }
-    result.chin=frame.model(map(standardPoint(reference::faceLast,(reference::faceColumns-1)/2)));
+    result.chin=frame.model(result.mesh[reference::faceLast*reference::columns+(reference::faceColumns-1)/2]);
     result.nape=frame.model(map(reference::nape));
     for (auto& point : result.mesh) point=frame.model(point);
     return result;

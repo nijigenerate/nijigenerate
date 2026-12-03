@@ -1,3 +1,4 @@
+#include <nijigenerate/commands/node/mask_commands.hpp>
 #include "detail/native_stage.hpp"
 #include "native_stage.hpp"
 #include "detail/evidence.hpp"
@@ -52,6 +53,10 @@ Json meshParts(Json state, Json program, Task task,
             };
             gather(gather, project::incActivePuppet()->root);
         }
+        NativeIntegerMap<std::uint32_t,std::uint32_t> shadingReceivers;
+        for (const auto& material : indexNative(state,"materials").sourceArrayValue())
+            if (stringGet(material,"semantic_source","")=="translucent_face_shading")
+                shadingReceivers[uuid(indexNative(material,"uuid"))]=uuid(indexNative(material,"support_part"));
         for (auto carrier : program.sourceIndexValue("carriers").sourceArrayValue()) {
             const auto id = uuid(carrier.sourceIndexValue("part"));
             if (!task->acceptsTarget(id)) continue;
@@ -72,6 +77,13 @@ Json meshParts(Json state, Json program, Task task,
                         framework::AutoRigTaskState::Blocked);
                     continue;
                 }
+            }
+            if (shadingReceivers.contains(id) && part->masks.empty()) {
+                const auto host=std::dynamic_pointer_cast<nicxlive::core::nodes::Drawable>(
+                    project::incActivePuppet()->findNodeById(shadingReceivers[id]));
+                enforceNative(bool(host),"Face shading receiver is unavailable",__LINE__);
+                commandSource([&] { return createNativeObject<commands::node::mask::AddMaskCommand>(
+                    host,nicxlive::core::nodes::MaskingMode::Mask); },[&] { return editorContext({part}); });
             }
             beforeFrames[id] = frame(part->localTransform);
             // Drawing overlapping triangles on a Multiply layer applies the

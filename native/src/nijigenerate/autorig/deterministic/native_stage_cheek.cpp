@@ -126,6 +126,42 @@ Json applyCheekCorrections(Json state, Json report, Task task) {
         auto puppet = project::incActivePuppet(); auto parameter = parameterByName(puppet, "Face::Yaw-Pitch");
         enforceNative(bool(parameter),"Cheek correction parameter is missing",1410);
         const auto skinId = uuid(indexNative(report, "skin"));
+        if (previous && stringGet(report,"mechanism","")=="fitted_face_grid") {
+            // On a repeat bake, retire old AutoRig Part residuals now owned by the
+            // envelope. Check their saved ownership before removing a binding.
+            auto context=editorContext();context->parameters({parameter});
+            auto obsolete=context->activeBindings();
+            for (const auto id : priorBindings.keys()) {
+                if (bound.contains(id)) continue;
+                if ((task->targetScope() || task->eligibleTargets()) && !task->acceptsTarget(id)) continue;
+                auto part=puppet->findNodeById(static_cast<std::uint32_t>(id));
+                if (!part) continue;
+                const auto binding=std::dynamic_pointer_cast<nicxlive::core::param::DeformationParameterBinding>(
+                    parameter->getBinding(part,"deform"));
+                if (!binding) continue;
+                std::size_t matched=0;
+                for (const auto& op : indexNative(*previous,"operations").sourceArrayValue()) {
+                    if (uuid(indexNative(op,"part"))!=id) continue;
+                    const auto xy=ngRigNumbers(indexNative(op,"key"));
+                    const nicxlive::core::param::Vec2u key{static_cast<unsigned>(xy[0]),static_cast<unsigned>(xy[1])};
+                    const auto expected=ngRigNumbers(indexNative(op,"values"));
+                    const auto actual=binding->getValue(key).vertexOffsets;
+                    enforceNative(binding->isSet(key) && actual.size()*2==expected.size(),
+                        "Previous face binding was edited after its bake",__LINE__);
+                    for (std::size_t i=0;i<actual.size();++i)
+                        enforceNative(std::abs(actual[i].x-expected[2*i])<.0003 &&
+                            std::abs(actual[i].y-expected[2*i+1])<.0003,
+                            "Previous face binding was edited after its bake",__LINE__);
+                    ++matched;
+                }
+                enforceNative(matched==binding->getSetCount(),"Previous face binding has additional keys",__LINE__);
+                obsolete.append(binding);
+            }
+            if (!obsolete.empty()) {
+                context->activeBindings(obsolete);
+                commandSource([&]{return createNativeObject<commands::binding::RemoveBindingCommand>();},[&]{return context;});
+            }
+        }
         for (const auto id : coincidentSkin.keys()) {
             auto part = puppet->findNodeById(static_cast<std::uint32_t>(id));
             if (!priorBindings.contains(id) && std::ranges::any_of(puppet->parameters,
@@ -141,7 +177,7 @@ Json applyCheekCorrections(Json state, Json report, Task task) {
                 "Cheek correction would overwrite an existing Part angle binding",1413);
         }
         rootSignature = skeletonDigest(puppet->findNodeById(uuid(indexNative(state, "rigRoot"))));
-        if (!bound.contains(skinId)) return;
+        if (!bound.contains(skinId) && stringGet(report,"mechanism","")!="fitted_face_grid") return;
 
         // Migrate the previous AutoRig wrapper when reapplying the task to an
         // existing result. Move its children through the ordinary editor

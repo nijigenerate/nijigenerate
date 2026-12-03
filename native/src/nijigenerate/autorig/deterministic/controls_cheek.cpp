@@ -2,6 +2,7 @@
 #include "cheek_options.hpp"
 #include "detail/head_template_data.hpp"
 #include "detail/head_surface_ridge.hpp"
+#include "detail/face_silhouette.hpp"
 #include "controls_numeric.hpp"
 #include "controls_skin.hpp"
 #include "controls_projection.hpp"
@@ -588,7 +589,11 @@ static Json compileCheekCorrections(Json state, Json program,
             classifiedFaceSurfaces.append(Json(id));
         if (!targets.contains(id) || id==skin) continue;
         const bool sameGrid = read(targets[id],"grid")==read(skinTarget,"grid");
-        if (role=="face") {
+        const bool faceShading=role=="face_feature" &&
+            contracts::ngRigString(material,compat::RetainedString::fromStaticLiteral("semantic_source"),
+                compat::RetainedString::emptyLiteral()).view()=="translucent_face_shading" &&
+            contracts::ngRigUnsigned(read(material,"support_part"))==skin;
+        if (role=="face" || faceShading) {
             if (measureReference) continue;
             const auto target=targets[id];
             auto grid=loadFaceGrid(target);
@@ -605,7 +610,7 @@ static Json compileCheekCorrections(Json state, Json program,
                 read(material,"source_root_mapping")==read(skinMaterial,"source_root_mapping") &&
                 read(material,"alpha_runs_32")==read(skinMaterial,"alpha_runs_32") &&
                 read(material,"alpha_runs_128")==read(skinMaterial,"alpha_runs_128");
-            if (!identical && !material.sourceObjectRef().if_contains("receiver")) {
+            if (!faceShading && !identical && !material.sourceObjectRef().if_contains("receiver")) {
                 const auto indices=meshIndices(read(read(target,"mapping"),"triangles"));
                 const auto points=contracts::ngRigPoints(read(observation::ngRigAlphaContour(material,context),"points"));
                 std::array<std::map<long,Point2>,2> boundary;
@@ -2254,6 +2259,143 @@ static Json compileCheekCorrections(Json state, Json program,
 }
 
 Json ngRigCompileCheekCorrections(Json state, Json program, std::shared_ptr<framework::AutoRigTaskContext> context) {
+    if (const auto applied=state.sourceObjectRef().if_contains("fitted_face_grid"); applied && applied->as_bool()) {
+        // The grid transports the material chart. Only skin artwork stretches
+        // into the newly visible side of the rotated head.
+        const auto surface=read(program,"head_fitted_surface");
+        const auto skin=read(surface,"skin_part");
+        std::vector<Point3> shell;
+        for (const auto& row : read(surface,"points").sourceArrayValue()) {
+            const auto p=contracts::ngRigNumbers(row);
+            shell.push_back({p[0],p[1],p[2]});
+        }
+        const auto painted=contracts::ngRigPoints(read(surface,"painted_rim"));
+        const auto center=shell[(head_surface_reference::faceFirst+head_surface_reference::faceLast)/2*
+            head_surface_reference::columns+head_surface_reference::faceColumns/2];
+        // Register the lower face in the fitted head frame. Its painted chin
+        // turns with the mandibular surface, not with a ray on a flat XY card.
+        constexpr auto columns=head_surface_reference::columns;
+        constexpr auto mid=head_surface_reference::faceColumns/2;
+        std::size_t lipRow=head_surface_reference::faceFirst;
+        for (std::size_t r=lipRow+1;r<head_surface_reference::faceLast;++r)
+            if (std::abs(head_surface::standardPoint(r,mid)[1]-head_surface_reference::mouthY)<
+                std::abs(head_surface::standardPoint(lipRow,mid)[1]-head_surface_reference::mouthY)) lipRow=r;
+        const auto lip=shell[lipRow*columns+mid],chin=shell[head_surface_reference::faceLast*columns+mid];
+        const double jx=chin[0]-lip[0],jy=chin[1]-lip[1],jawLength2=jx*jx+jy*jy;
+        std::map<std::uint64_t,Json> materials;
+        for (const auto& m : read(state,"materials").sourceArrayValue())
+            materials[contracts::ngRigUnsigned(read(m,"uuid"))]=m;
+        Array operations;
+        for (const auto& target : read(state,"targets").sourceArrayValue()) {
+            const auto part=read(target,"part");
+            const auto& m=materials.at(contracts::ngRigUnsigned(part));
+            const auto shaded=m.sourceObjectRef().if_contains("semantic_source");
+            if (read(target,"role").as_string().view()!="face" &&
+                (!shaded || shaded->as_string().view()!="translucent_face_shading")) continue;
+            const auto xs=contracts::ngRigNumbers(read(target,"xs")),ys=contracts::ngRigNumbers(read(target,"ys"));
+            const auto f=contracts::ngRigNumbers(read(target,"parent_to_root"));
+            const auto local=contracts::ngRigNumbers(read(target,"root_to_local_direction"));
+            const double det=f[0]*f[4]-f[1]*f[3];
+            const auto vertices=contracts::ngRigPoints(read(target,"world"));
+            std::vector<Point3> mandibular;
+            std::vector<double> jawWeights;
+            for (const auto p : vertices) {
+                const double along=((p[0]-lip[0])*jx+(p[1]-lip[1])*jy)/std::max(jawLength2,1e-9);
+                const double weight=head_surface::ease(along/.75);
+                jawWeights.push_back(weight);
+                mandibular.push_back({p[0],p[1],weight>0. ? head_surface::frontDepthAt(shell,p) : 0.});
+            }
+            for (const auto& key : read(state,"native_head_keys").sourceArrayValue()) {
+                if (read(key,"grid")!=read(target,"grid")) continue;
+                contracts::ngRigCheckpoint(context);
+                Slice<double> values;
+                const auto angle=contracts::ngRigPoint(read(key,"value"));
+                if (angle[0]==0. && angle[1]==0.) values.resize(vertices.size()*2,0.);
+                else {
+                    const auto unpack=[](const Json& j) {
+                        const auto flat=contracts::ngRigNumbers(j);
+                        Slice<Point2> field;
+                        for (std::size_t i=0;i<flat.size();i+=2) field.append(Point2{flat[i],flat[i+1]});
+                        return field;
+                    };
+                    const auto grid=unpack(read(key,"offsets"));
+                    const auto projection=contracts::ngRigNumbers(read(key,"projection"));
+                    const std::span<const double> matrix(projection.data(),projection.size());
+                    const auto flat=[&](Point2 p){return head_surface::project({p[0],p[1],center[2]},matrix);};
+                    const auto origin=head_surface::project(center,matrix);
+                    std::vector<Point2> artwork,solid;
+                    for (auto p : painted) artwork.push_back(flat(p));
+                    for (auto p : shell) solid.push_back(head_surface::project(p,matrix));
+                    const auto source=head_surface::paintedOutline(artwork,origin);
+                    const auto destination=head_surface::meshOutline(solid,origin);
+                    enforce(source.complete() && destination.complete(),"Incomplete projected skin outline",__LINE__);
+                    const auto pose=[&](Point2 p,const Slice<Point2>& field) {
+                        const auto off=controls_detail::gridSample(field,xs,ys,controls_detail::gridLocal(p,f,det));
+                        return Point2{p[0]+f[0]*off[0]+f[1]*off[1],p[1]+f[3]*off[0]+f[4]*off[1]};
+                    };
+                    for (std::size_t i=0;i<vertices.size();++i) {
+                        const auto rest=vertices[i];
+                        const auto base=flat(rest);
+                        const double x=base[0]-origin[0],y=base[1]-origin[1];
+                        const double direction=std::atan2(y,x),radius=source.at(direction);
+                        const double factor=destination.at(direction)/radius;
+                        const Point2 boundaryMap{origin[0]+factor*x,origin[1]+factor*y};
+                        const auto material=pose(rest,grid);
+                        const double blend=head_surface::ease(std::hypot(x,y)/radius);
+                        Point2 wanted{std::lerp(material[0],boundaryMap[0],blend),
+                            std::lerp(material[1],boundaryMap[1],blend)};
+                        if (jawWeights[i]>0.) {
+                            const auto jaw=head_surface::project(mandibular[i],matrix);
+                            // Depth determines which direction this material occupies
+                            // after turning. Extend its rim onto the visible side of the
+                            // solid in that direction, carrying the original edge padding.
+                            const double angle=std::atan2(jaw[1]-origin[1],jaw[0]-origin[0]);
+                            const double extent=destination.at(angle)*std::hypot(x,y)/radius;
+                            const Point2 rim{origin[0]+extent*std::cos(angle),origin[1]+extent*std::sin(angle)};
+                            for (std::size_t axis=0;axis<2;++axis) {
+                                const double projected=std::lerp(jaw[axis],rim[axis],blend);
+                                wanted[axis]=std::lerp(wanted[axis],projected,jawWeights[i]);
+                            }
+                        }
+                        auto q=rest;
+                        // Invert the dynamic grid (including its clamped
+                        // exterior) so the residual is expressed before it.
+                        for (auto seed : {rest,wanted}) {
+                            auto v=seed;
+                            for (unsigned i=0;i<30;++i) {
+                                const auto at=pose(v,grid);
+                                const Point2 err{wanted[0]-at[0],wanted[1]-at[1]};
+                                const auto before=pose(q,grid);
+                                const double norm=std::hypot(err[0],err[1]);
+                                if (norm<std::hypot(wanted[0]-before[0],wanted[1]-before[1])) q=v;
+                                if (norm<1e-4) break;
+                                constexpr double h=.01;
+                                const auto dx=pose({v[0]+h,v[1]},grid),dy=pose({v[0],v[1]+h},grid);
+                                const double a=(dx[0]-at[0])/h,b=(dy[0]-at[0])/h,c=(dx[1]-at[1])/h,e=(dy[1]-at[1])/h;
+                                const double jac=a*e-b*c;
+                                const Point2 step=std::abs(jac)>1e-7 ? Point2{(e*err[0]-b*err[1])/jac,(a*err[1]-c*err[0])/jac} : err;
+                                bool moved=false;
+                                for (double scale=1.;scale>=1./64.;scale*=.5) {
+                                    const Point2 next{v[0]+scale*step[0],v[1]+scale*step[1]};
+                                    const auto test=pose(next,grid);
+                                    if (std::hypot(wanted[0]-test[0],wanted[1]-test[1])<norm) { v=next; moved=true; break; }
+                                }
+                                if (!moved) break;
+                            }
+                            const auto result=pose(q,grid);
+                            if (std::hypot(wanted[0]-result[0],wanted[1]-result[1])<1e-4) break;
+                        }
+                        const double dx=q[0]-rest[0],dy=q[1]-rest[1];
+                        values.append(local[0]*dx+local[1]*dy);values.append(local[2]*dx+local[3]*dy);
+                    }
+                }
+                operations.append(record({{"part",part},{"key",read(key,"key")},{"values",array(values)},{"kind",Json("face_surface")}}));
+            }
+        }
+        auto report=record({{"applicable",true},{"skin",skin},{"operations",operations},{"mechanism",Json("fitted_face_grid")}});
+        report.sourceIndexAssignSlot("content_sha256")=core::settings::SettingsString(contracts::ngRigDigest(report));
+        return report;
+    }
     const auto original = compileCheekCorrections(state, program, context, true);
     if (!read(original,"applicable").as_bool()) return original;
     auto report = compileCheekCorrections(state, program, context, false);

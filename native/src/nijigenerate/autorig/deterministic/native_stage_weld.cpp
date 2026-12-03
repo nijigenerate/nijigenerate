@@ -1,10 +1,12 @@
 #include "detail/native_stage.hpp"
 #include "native_stage.hpp"
 #include "geometry.hpp"
+#include "detail/registered.hpp"
 #include "review.hpp"
 #include "detail/evidence.hpp"
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <vector>
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/core/math/homogeneous.hpp>
@@ -19,6 +21,23 @@ Json weldShoulders(Json state, Task task) {
     const auto weldKind = compat::RetainedString::fromStaticLiteral("weld");
     auto pairs = get(state, "shoulder_pairs", core::settings::SettingsJsonArray{}).sourceArrayValue().duplicate();
     for (auto pair : get(state, "surface_pairs", core::settings::SettingsJsonArray{}).sourceArrayValue()) pairs.append(pair);
+    // Two painted sheets overlap in XY all the way to the head. Weld
+    // only where their fitted surfaces also meet in depth. A lining or
+    // a tuft on the same surface retains the full shared attachment.
+    struct EarDepth {
+        compat::Slice<double> xs,ys,z,m;
+        double at(Point2 p) const {
+            const auto x=p[0]-m[2],y=p[1]-m[5],det=m[0]*m[4]-m[1]*m[3];
+            return registered::detail::sample(xs,ys,z,{(m[4]*x-m[1]*y)/det,(m[0]*y-m[3]*x)/det});
+        }
+    };
+    std::map<std::uint32_t,EarDepth> earDepths;
+    for (const auto& t:indexNative(state,"targets").sourceArrayValue()) {
+        if (!t.sourceObjectRef().if_contains("pinna_attachment")) continue;
+        earDepths.emplace(uuid(indexNative(t,"part")),EarDepth{ngRigNumbers(indexNative(t,"xs")),
+            ngRigNumbers(indexNative(t,"ys")),ngRigNumbers(indexNative(t,"depth_model_units")),
+            ngRigNumbers(indexNative(t,"parent_to_root"))});
+    }
     core::settings::SettingsJsonArray outsideScope;
     if (task->targetScope() || task->eligibleTargets()) {
         // The existing algorithm refines both ends before creating links. A
@@ -155,6 +174,15 @@ Json weldShoulders(Json state, Task task) {
             const auto beforeSource = textureMapping(source), beforeTarget = textureMapping(target);
             const auto src = ngRigPoints(indexNative(beforeSource, "vertices"));
             const auto dst = ngRigPoints(indexNative(beforeTarget, "vertices"));
+            const auto sa=earDepths.find(source->getUUID()),sb=earDepths.find(target->getUUID());
+            if (stringGet(pair,"kind","")=="layered_ear" && !get(pair,"manual",false).as_bool() &&
+                sa!=earDepths.end() && sb!=earDepths.end()) {
+                const double tolerance=.1*ngRigNumber(indexNative(pair,"contour_tolerance"));
+                for (std::size_t n=0;n<indices.size();++n) if (indices[n]>=0) {
+                    const auto p=toRoot(source,src[n][0],src[n][1]);
+                    if (std::abs(sa->second.at(p)-sb->second.at(p))>tolerance) indices[n]=-1;
+                }
+            }
             compat::Slice<std::ptrdiff_t> reverse;
             reverse.resize(dst.size(), -1);
             for (std::size_t i = 0; i < indices.size(); ++i) {

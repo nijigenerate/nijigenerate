@@ -262,6 +262,12 @@ Json ngRigPhysicsStructure(Json state,Json program,PhysicsAssets& assets,std::sh
         for(auto point:p)projection.append(dot(sub(point,root),direction));auto free=section(p,projection,.95,true);
         if(hasAxis){direction=unit(supportAxis);projection={};for(auto point:p)projection.append(dot(point,direction));if(profile.view()!="ear")root=section(p,projection,.05,false);free=section(p,projection,.95,true);}
         if(pattern.view()=="two_ends"){direction=unit(sub(c,a));projection={};for(auto point:p)projection.append(dot(sub(point,a),direction));root=section(p,projection,.05,false);free=section(p,projection,.95,true);}
+        if (profile.view()=="ear") {
+            const auto& carrier=physicsMapValue(carriers,id,__LINE__);
+            if (auto attachment=carrier.sourceObjectRef().if_contains("pinna_root")) {
+                root=ngRigPoint(*attachment); free=ngRigPoint(at(carrier,"pinna_tip"));
+            }
+        }
         auto spec=object({
             {jsonLiteral("id"),structuralLabel(at(m,"chart").as_string(),id,false)},
             {jsonLiteral("name"),structuralLabel(at(m,"chart").as_string(),id,true)},
@@ -340,7 +346,11 @@ Json ngRigPhysicsStructure(Json state,Json program,PhysicsAssets& assets,std::sh
         const auto axis=unit(sub(head,physicsMapValue(joints,jsonLiteral("neck_base"),330)));
         Slice<double> distances,projections;
         for (auto p : cloud) { distances.append(norm(sub(p,head))); projections.append(dot(p,axis)); }
-        const auto root=section(cloud,distances,.05,false),free=section(cloud,projections,.95,true);
+        auto root=section(cloud,distances,.05,false),free=section(cloud,projections,.95,true);
+        const auto& carrier=physicsMapValue(carriers,ngRigUnsigned(at(host,"target")),__LINE__);
+        if (auto attachment=carrier.sourceObjectRef().if_contains("pinna_root")) {
+            root=ngRigPoint(*attachment); free=ngRigPoint(at(carrier,"pinna_tip"));
+        }
         set(host,"fixed",point(root));set(host,"free",point(free));
         set(host,"length",ngRigPhysicsFrame(root,free).length);set(host,"shared_attachment",true);
         Array retained;

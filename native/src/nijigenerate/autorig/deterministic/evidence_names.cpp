@@ -69,9 +69,12 @@ compat::RetainedStringSlice detail::semanticRole(compat::RetainedStringSlice nam
     for(const auto& parent:parents)if(test("^mouth(?:_composite)?$",parent))return featureLiteral("face_feature");
     if(test("(^|_)(eyebrow|brow|sclera|eyeball|iris|pupil|canthus|eye_corner|side_eyelash|eyelid|eyeline|lid|lash|eyelash|double_eyelid)(_|$)|(^|_)eye_(white|highlight|light)(_|$)|^nose(?:_[0-9]+)?$"))return featureLiteral("face_feature");
     if(test("^(face(?:_(?:base|skin|line))?|head_skin|head)(?:_[0-9]+)?$"))return featureLiteral("face");
-    if(test("^neck(?:_[0-9]+)?$"))return featureLiteral("neck");
+    if(test("^(?:(?:nose|face)_(?:shade|shadow|highlight)|(?:shade|shadow|highlight)_(?:nose|face))(?:_[0-9]+)?$"))return featureLiteral("face_feature");
+    if(test("^neck(?:_(?:shade|shadow|highlight))?(?:_[0-9]+)?$"))return featureLiteral("neck");
     if(test("(^|_)(back_head|backhead|head_back|occiput)(_|$)"))return featureLiteral("hair_back");
+    if(test("(^|_)ears?_(hair|fur|fluff|tuft)(_|$)"))return featureLiteral("ear");
     if(test("(^|_)(hair|bang|bangs|braid)(_|$)")){if(test("back"))return featureLiteral("hair_back");if(test("side|cheek|curl|braid"))return featureLiteral("hair_side");return featureLiteral("hair_front");}
+    if(test("(^|_)(goggles?|glasses|spectacles)(?:[0-9]+)?(_|$)"))return featureLiteral("headwear");
     if(test("earring|earwear"))return featureLiteral("headwear");
     if(test("(^|_)(ear|ears)(_|$)"))return featureLiteral("ear");
     if(test("(^|_)(headwear|headband|cap|forehead|temple|head|hair)_(bow|ribbon|flower|watch|cross)|^(headwear|headband|cap)(_|$)"))return featureLiteral("headwear");

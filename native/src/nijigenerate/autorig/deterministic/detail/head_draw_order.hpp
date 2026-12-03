@@ -1,12 +1,14 @@
 #pragma once
 
 #include "native_stage.hpp"
+#include "draw_scope.hpp"
 #include "../registered.hpp"
 #include <nijigenerate/actions/binding_add_remove_action.hpp>
 #include <nijigenerate/core/actionstack.hpp>
 #include <param/binding_impl.hpp>
 #include <map>
 #include <numeric>
+#include <set>
 
 namespace nijigenerate::autorig::deterministic::native_detail {
 namespace head_draw_order {
@@ -53,18 +55,8 @@ inline std::vector<Point3> samples(const Json& material,const Json& target,doubl
     return result;
 }
 
-// Preserve composite boundaries. An outer composite is the render unit
-// whenever the face lies in another scope.
-inline std::vector<NodeRef> drawPath(NodeRef part) {
-    std::vector<NodeRef> path{part};
-    for (auto p=part->parentPtr();p;p=p->parentPtr())
-        if (p->typeId()=="Composite" || p->typeId()=="DynamicComposite") path.push_back(p);
-    std::reverse(path.begin(),path.end());
-    return path;
-}
-
 template<class Puppet, class Parameter>
-Json apply(const Json& state,const core::settings::SettingsJsonArray& headKeys,
+Json apply(const Json& state,const Json& program,const core::settings::SettingsJsonArray& headKeys,
     const Puppet& puppet,const Parameter& parameter) {
     using Array=core::settings::SettingsJsonArray;
     Array evidence;
@@ -126,11 +118,17 @@ Json apply(const Json& state,const core::settings::SettingsJsonArray& headKeys,
         if (root) if (auto child=puppet->findNodeById(id)) clips[root].push_back(child);
     }
     std::vector<Candidate> candidates;
+    std::set<std::uint32_t> crownParts;
+    for (const auto& part : get(program,"crown_band_parts",Json(Array{})).sourceArrayValue())
+        crownParts.insert(uuid(part));
     for (const auto& target : targets) {
         if (stringGet(target,"owner","")!="head") continue;
         const auto role=stringGet(target,"role","");
         if (role!="hair_side" && role!="headwear" && role!="hair_back") continue;
         const auto id=uuid(indexNative(target,"part"));
+        // A casing attached to a band must keep the painter's layer order
+        // with its lens and strap when the whole assembly crosses the face.
+        if (crownParts.contains(id)) continue;
         const auto& material=materials.at(id);
         if (material.sourceObjectRef().if_contains("receiver")) continue;
         auto points=samples(material,target,scale,256);

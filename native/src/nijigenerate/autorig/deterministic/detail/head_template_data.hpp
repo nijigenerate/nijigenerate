@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../contracts.hpp"
+#include <algorithm>
 #include <array>
 #include <numeric>
 
@@ -424,6 +425,39 @@ inline constexpr std::array neck = {
     std::array<double, 4>{1.2661824, 0.1476585, -0.0694103, -0.4518019},
     std::array<double, 4>{1.3250103, 0.1504806, -0.0640534, -0.4488540},
 };
+
+// Axial sections for the scalp, independent of the facial skin chart.
+// Each carries its transverse radius, sagittal center and temple-to-occiput
+// relief. Crown, ear and nuchal sections share the template's depth origin.
+struct ScalpSection {
+    double y, radius, centerZ, rearRelief, sideZ;
+};
+
+inline constexpr auto posteriorScalp=[] {
+    constexpr std::size_t ringSize=22;
+    static_assert(crown.size()%ringSize==0);
+    constexpr auto rings=crown.size()/ringSize;
+    std::array<ScalpSection,rings+2> rows{};
+    for (std::size_t i=0;i<rings;++i) {
+        const auto first=crown[i*ringSize];
+        double radius=0.,sideZ=first[2],back=first[2],front=first[2];
+        for (std::size_t j=0;j<ringSize;++j) {
+            const auto p=crown[i*ringSize+j];
+            if (p[0]>radius) { radius=p[0]; sideZ=p[2]; }
+            back=std::min(back,p[2]); front=std::max(front,p[2]);
+        }
+        rows[i]={first[1],radius,std::midpoint(front,back),sideZ-back,sideZ};
+    }
+    const auto widest=rows[rings-1];
+    const double earRadius=(rightEar[0]-leftEar[0])*.5;
+    const double earDepth=std::midpoint(leftEar[2],rightEar[2]);
+    const double scale=earRadius/widest.radius;
+    rows[rings]={std::midpoint(leftEar[1],rightEar[1]),earRadius,
+        earDepth+(widest.centerZ-widest.sideZ)*scale,widest.rearRelief*scale,earDepth};
+    const auto nuchal=neck.front();
+    rows[rings+1]={nuchal[0],nuchal[1],std::midpoint(nuchal[2],nuchal[3]),(nuchal[2]-nuchal[3])*.5,std::midpoint(nuchal[2],nuchal[3])};
+    return rows;
+}();
 
 // The view template's chin depth anchors the head's shared depth frame.
 inline constexpr double chinDepth=0.1880865;

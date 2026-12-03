@@ -34,22 +34,16 @@ Json applyControls(Json,Task);
 Json weldShoulders(Json,Task);
 struct FixedFootPlan { framework::Text modelDigest; Json report; };
 struct CheekPlan { framework::Text modelDigest; Json report; };
-struct RearCapOperation {
-    std::uint32_t part;
-    std::array<unsigned, 2> key;
-    compat::Slice<float> offsets;
-};
 struct RearCapPlan {
     framework::Text modelDigest;
     Json silhouettes;
-    std::vector<RearCapOperation> operations;
 };
 RearCapPlan planRearCap(Json,Json,Task);
 Json applyRearCap(const RearCapPlan&,Task);
 Json applyFixedFootCorrections(Json,Json,Task);
 Json applyCheekCorrections(Json,Json,Task);
 Json validateDepthInputs(Json,Json,Task);
-Json bakeAngles(Json,Task);
+Json bakeAngles(Json,Json,Task);
 Json verifyRig(Json,Json,Task);
 Json applyPhysics(Json,Json,Task);
 }

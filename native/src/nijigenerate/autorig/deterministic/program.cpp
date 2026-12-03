@@ -268,9 +268,9 @@ Json ngRigCompileProgram(Json observation, Json evidenceValue,
         }
         if((starts(owner,lit("arm:"))||starts(owner,lit("leg:")))&&(chart==lit("hand")||chart==lit("foot")))chart=lit("skin");
         auto parent=at(observation,lit("rootId"));auto id=owner+lit("/")+chart+lit("@semantic");
-        // Side locks need independent depth surfaces. A clipped layer follows
+        // Side locks and ear layers need independent depth surfaces. A clipped layer follows
         // the same surface as its receiver.
-        if (role==lit("hair_side") && owner==lit("head"))
+        if ((role==lit("hair_side") || role==lit("ear")) && owner==lit("head"))
             id=id+String(std::to_string(ngRigUnsigned(at(grouping,lit("source_order")))));
         materialDomains[ngRigUnsigned(at(material,lit("uuid")))]=id;materialSides[ngRigUnsigned(at(material,lit("uuid")))]=side;
         compat::Slice<double> matrix{1.,0.,0.,0.,1.,0.};

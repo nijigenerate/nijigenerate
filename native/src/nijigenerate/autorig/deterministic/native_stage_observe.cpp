@@ -69,6 +69,8 @@ Json observeModel(Json options,Task task) {
                 {stringLiteralEvidence("uuid"),id},{stringLiteralEvidence("source_order"),readNativeMap(sourceOrders,id,498)},{stringLiteralEvidence("active"),active},
                 {stringLiteralEvidence("bounds"),array({bounds[0],bounds[1],bounds[2],bounds[3]})},{stringLiteralEvidence("source_mapping"),mapping},{stringLiteralEvidence("texture_size"),array({width,height})},
                 {stringLiteralEvidence("texture_sha256"),bytesDigest({pixels.data(),pixels.size()})}});
+            if (part->blendMode==nicxlive::core::nodes::BlendMode::Multiply)
+                assignNative(record,"multiply_layer",true);
             core::settings::SettingsJsonArray ancestorsJson,idsJson;for(auto s:ancestors)ancestorsJson.append(s);for(auto v:ancestorIds)idsJson.append(v);
             assignNative(record,"ancestors",ancestorsJson);assignNative(record,"ancestor_ids",idsJson);assignNative(record,"parent",part->parentPtr()->getUUID());
             std::vector<double> drawOrder{part->zSortNoOffset()};

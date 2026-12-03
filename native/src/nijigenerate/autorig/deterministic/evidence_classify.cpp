@@ -473,6 +473,31 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
         if(role.empty()&&!faceSupport.empty()) {
             const auto face=supportBounds(faceSupport);
             const double covered=compactRearCoverage(cloud,b,faceSupport,face);
+            // A translucent multiply layer with the face's footprint can be its
+            // shading even when the imported artwork has no clipping metadata.
+            if (covered>.8 && getEvidence(m,"multiply_layer",false).as_bool() &&
+                !evidenceObject(m).if_contains("receiver") && !faces.empty() &&
+                getEvidence(m,"alpha_runs_128",JsonArray{}).sourceArrayValue().empty()) {
+                std::optional<std::size_t> host;
+                for (const auto& candidate : faces) {
+                    auto skin=materials[candidate.index];
+                    if (atEvidence(skin,"role").as_string().view()!="face") continue;
+                    const auto bounds=ngRigNumbers(atEvidence(skin,"bounds"));
+                    const auto layer=ngRigNumbers(atEvidence(m,"bounds"));
+                    bool aligned=true;
+                    for (std::size_t j=0;j<4;++j)
+                        aligned &= std::abs(layer[j]-bounds[j])<=.08*(bounds[2+j%2]-bounds[j%2]);
+                    if (!aligned || observation::ngRigAlphaCoverage(skin,cloud)<.9) continue;
+                    if (host) { host.reset(); break; }
+                    host=candidate.index;
+                }
+                if (host) {
+                    setEvidence(m,"role",literalEvidence("face_feature"));
+                    setEvidence(m,"support_part",atEvidence(materials[*host],"uuid"));
+                    setEvidence(m,"semantic_source",literalEvidence("translucent_face_shading"));
+                    continue;
+                }
+            }
             if(covered>.8) {
                 setEvidence(m,"role",literalEvidence("hair_back"));
                 setEvidence(m,"semantic_source",literalEvidence("compact_surface_encloses_face"));
