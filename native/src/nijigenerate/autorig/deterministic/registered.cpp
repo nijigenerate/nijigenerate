@@ -114,6 +114,69 @@ struct EarAttachment {
     std::vector<Json> layers;
 };
 
+// The two outer columns of the facial chart carry the inked side outlines.
+// Sample those curves at ear height in the head frame, along with the first
+// adjacent strip over the temple to orient the exposed part of the ear.
+std::vector<head_surface::Row> headColumn(const head_surface::Fit& skull,
+    const head_surface::Frame& frame,std::size_t column) {
+    namespace ref=head_surface_reference;
+    std::vector<head_surface::Row> rows;
+    for (auto r=ref::faceFirst; r<=ref::faceLast; ++r) {
+        const auto& vertex=skull.mesh[r*ref::columns+column];
+        const auto q=frame.local({vertex[0],vertex[1]});
+        rows.push_back({q[1],{q[0],vertex[2]}});
+    }
+    std::ranges::sort(rows,{},&head_surface::Row::y);
+    return rows;
+}
+
+void fitSideEars(const Json& program,detail::RegisteredStringAA<Json>& fields,
+    const detail::RegisteredUlongAA<Json>& materials,const head_surface::Fit& skull,
+    const head_surface::Frame& frame,double eyeY,double foreheadY) {
+    const auto left=frame.local({skull.ear[0][0],skull.ear[0][1]});
+    const auto right=frame.local({skull.ear[1][0],skull.ear[1][1]});
+    const double center=std::midpoint(left[0],right[0]);
+    for (const auto& carrier : at(program,"carriers").sourceArrayValue()) {
+        const auto& material=aa(materials,ngRigUnsigned(at(carrier,"part")),__LINE__);
+        if (at(material,"role").as_string().view()!="ear" ||
+            material.sourceObjectRef().if_contains("receiver")) continue;
+        const auto contour=observation::ngRigAlphaContour(material);
+        const auto rows=head_surface::outlineRows(ngRigPoints(at(contour,"points")),frame,
+            ngRigNumber(at(contour,"pixel_step")));
+        if (rows.size()<2) continue;
+        const double middle=std::midpoint(rows.front().y,rows.back().y);
+        const auto span=head_surface::sample(rows,middle);
+        const unsigned side=std::midpoint(span[0],span[1])>center;
+        const int sign=side ? 1 : -1;
+        const auto jaw=frame.local({skull.jaw[side][0],skull.jaw[side][1]});
+        // A side-mounted ear occupies the temple band and extends out to the
+        // jaw. A crown-mounted ear or a mislabeled piece of central face paint
+        // must not acquire this attachment.
+        if (rows.front().y<std::midpoint(foreheadY,eyeY) || middle>jaw[1] ||
+            sign*span[side]<std::min(sign*(side?right:left)[0],sign*jaw[0])) continue;
+        namespace ref=head_surface_reference;
+        const auto rim=headColumn(skull,frame,side ? ref::faceColumns-1 : 0);
+        const auto temple=headColumn(skull,frame,side ? ref::faceColumns : ref::columns-1);
+        auto& grid=aa(fields,at(carrier,"domain_id").as_string().view(),__LINE__);
+        compat::Slice<double> depths;
+        for (const auto world : ngRigPoints(at(grid,"points"))) {
+            const auto q=frame.local(world);
+            const auto seam=head_surface::sample(rim,q[1]);
+            const auto adjacent=head_surface::sample(temple,q[1]);
+            const auto paint=head_surface::sample(rows,q[1]);
+            // The portion concealed by facial ink shares the outline depth.
+            // Only the free painted width sweeps away from the attachment.
+            const double free=std::max(0.,sign*(std::clamp(q[0],paint[0],paint[1])-seam[0]));
+            const double dx=std::abs(adjacent[0]-seam[0]),dz=std::min(0.,adjacent[1]-seam[1]);
+            const double length=std::hypot(dx,dz);
+            const double slope=length>1e-8 ? dz/(length+dx) : 0.;
+            depths.append(seam[1]+free*slope);
+        }
+        set(grid,"depth_model_units",numbersJson(depths));
+        set(grid,"temple_ear",true);
+    }
+}
+
 // Register a crown-spanning accessory along the painted arc where it sits
 // on the fringe. Its casing and lens layers keep their relief relative to
 // that arc. A separate earring can share this grid below the attachment.
@@ -300,6 +363,7 @@ void fitCrownEars(Json& program,detail::RegisteredStringAA<Json>& fields,
         if (id==capId) capGrid=&grid;
         const auto role=at(material,"role").as_string();
         if (role.view()=="ear") {
+            if (grid.sourceObjectRef().if_contains("temple_ear")) continue;
             const auto bounds=ngRigNumbers(at(material,"bounds"));
             if (frame.local({std::midpoint(bounds[0],bounds[2]),bounds[1]})[1]<std::midpoint(apex,eye))
                 ears[std::string(at(carrier,"side").as_string().view())].push_back({material,&grid});
@@ -1712,6 +1776,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                         set(surface,"depth_model_units",numbersJson(depths));
                     }
                 }
+                fitSideEars(program,registered,materials,*fitted,anatomicalFrame,eyeRow,painted.front().y);
                 facialDepthMesh=fitted->mesh;
                 facialEyes=fitted->eyes;
                 SettingsJsonArray eyePatches;

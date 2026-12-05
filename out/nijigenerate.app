@@ -1,0 +1,1 @@
+../build/macos-native/native/nijigenerate.app
