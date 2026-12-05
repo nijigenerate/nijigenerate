@@ -173,6 +173,17 @@ void orderPinnaFronts(const PuppetRef& puppet,const Json& state,const Json& prog
     }
 }
 template<class Values> Json valuesJson(const Values& values) {JsonArray out;for(auto v:values)out.append(v);return out;}
+
+// A nested grid samples its parent in pre-process, before it deforms its
+// own children. A post-process face grid would reach the nested grid late.
+bool feedsNestedGrid(const NodeRef& parent) {
+    for (const auto& child : parent->childrenList()) {
+        if (child->childrenList().empty()) continue;
+        if (std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(child)) return true;
+        if (child->mustPropagate() && feedsNestedGrid(child)) return true;
+    }
+    return false;
+}
 }
 Json buildRig(Json state,Json program,Task task) {
     Json result=state;const bool humanoid=stringGet(program,"kind","humanoid")=="humanoid";
@@ -213,7 +224,7 @@ Json buildRig(Json state,Json program,Task task) {
         const auto gap=target.sourceObjectRef().if_contains("hair_shell_offset");
         if (!gap) return depth;
         const double offset=ngRigNumber(*gap);
-        for (const auto p : world) depth.append((hairShell->depth(p)+offset)/scale);
+        for (const auto p : world) depth.append((hairShell->depth(p,true)+offset)/scale);
         return depth;
     };
     task->runOnMainThread([&] {
@@ -363,11 +374,12 @@ Json buildRig(Json state,Json program,Task task) {
                     for(auto unitId:indexNative(indexNative(indexNative(program,"hierarchy"),"render_units"),id.view()).sourceArrayValue()) {
                         auto unit=puppet->findNodeById(uuid(unitId));enforceNative(bool(unit),"Semantic render unit disappeared",1010);movePreservingFrame(unit,grid);
                     }
+                    if (program.sourceObjectRef().if_contains("head_fitted_surface") &&
+                        stringGet(carrier,"reference_component","")=="face") {
+                        auto faceGrid=std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(grid);
+                        faceGrid->switchDynamic(!feedsNestedGrid(grid));
+                    }
                 }
-                if (program.sourceObjectRef().if_contains("head_fitted_surface") &&
-                    stringGet(carrier,"reference_component","")=="face")
-                    if (auto faceGrid=std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(grid);
-                        !faceGrid->dynamic) faceGrid->switchDynamic(true);
                 assignNative(target,"grid",grid->getUUID());
                 assignNative(target,"grid_dynamic",std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(grid)->dynamic);
             }
@@ -381,6 +393,13 @@ Json buildRig(Json state,Json program,Task task) {
             assignNative(target,"root_to_local_direction",array({dx[0],dy[0],dx[1],dy[1]}));
             assignNative(target,"absolute_zsort",static_cast<double>(part->zSortNoOffset()));
             assignNative(target,"relative_zsort",part->relZSort());assignNative(target,"composite_scope",scopeOf(part));targets.append(target);
+        }
+        if (humanoid) for (auto definition : indexNative(indexNative(program,"hierarchy"),"groups").sourceArrayValue()) {
+            auto domain=definition.sourceIndexValue("parent").sourceObjectRef().if_contains("grid_domain");
+            if (!domain) continue;
+            auto grid=readNativeMap(domainGrids,nativeString(*domain),__LINE__);
+            auto origin=readNativeMap(origins,nativeString(indexNative(definition,"id")),__LINE__);
+            movePreservingFrame(origin,grid);
         }
         if(humanoid&&!indexNative(indexNative(program,"hierarchy"),"face_origin").is_null()) {
             auto origin=puppet->findNodeById(uuid(indexNative(indexNative(program,"hierarchy"),"face_origin")));

@@ -83,7 +83,7 @@ float parameterValue(std::shared_ptr<nicxlive::core::nodes::Node> node,
     std::shared_ptr<nicxlive::core::param::Parameter> parameter, compat::Vec2u cursor,
     nicxlive::core::common::NullableString key, float fallback);
 RuntimeDepthBoneMap buildDepthRigRuntime(std::shared_ptr<ext::nodes::ExDepthRigRoot> root,
-    std::shared_ptr<nicxlive::core::param::Parameter> parameter = nullptr, compat::Vec2u cursor = {});
+    std::shared_ptr<nicxlive::core::param::Parameter> parameter = nullptr, compat::Vec2u cursor = {}, const ext::nodes::ExDepthBone* materialParent = nullptr);
 nicxlive::core::math::Mat4 depthBoneNoYawSkinMatrix(std::shared_ptr<RuntimeDepthBone> bone);
 void appendVec3(compat::Slice<float>& values, nicxlive::core::math::Vec3 value);
 void appendMat4(compat::Slice<float>& values, nicxlive::core::math::Mat4 value);

@@ -25,8 +25,11 @@ std::string detail::nameTokens(compat::RetainedStringSlice name) {
         {"瞳","iris"},{"上唇肌","upper_lip_skin"},{"下唇肌","lower_lip_skin"},
         {"上唇","upper_lip"},{"下唇","lower_lip"},{"上歯","upper_teeth"},
         {"下歯","lower_teeth"},{"口内","mouth"},{"舌","tongue"},{"鼻","nose"},
+        {"上着","bodice"},{"上半身","torso"},{"肩紐","bodice_strap_"},{"パーカー袖背面","sleeve_back_"},
+        {"パーカー本体","bodice_"},{"ネック-チョーカー","torso_neck_band"},{"ネック-アクセサリ","torso_pendant"},
         {"顔面","face"},{"胴体","torso"},{"胸","breast"},{"首","neck"},
         {"腕上","upper_arm"},{"腕下","lower_arm"},{"脚上","upper_leg"},{"脚下","lower_leg"},
+        {"腕r","arm_r"},{"腕l","arm_l"},{"脚r-輪郭","leg_r_outline"},{"脚l-輪郭","leg_l_outline"},
         {"ニーソ","stocking"},{"脚","leg"},{"足","foot"},{"内耳","inner_ear"},{"耳","ear"},
         {"ドレス裾","skirt"},{"ドレス","dress"},{"スカート","skirt"},{"袖","sleeve"},
         {"襟","collar"},{"帯","belt"},{"しっぽ","tail"},{"ハイライト","_highlight"},
@@ -40,7 +43,7 @@ std::string detail::nameTokens(compat::RetainedStringSlice name) {
     while(!cursor.empty()) {
         const auto start=cursor.offset;auto c=cursor.take();bool white=(c>=9&&c<=13)||c==32||c==0x85||c==0xa0||c==0x1680||
             (c>=0x2000&&c<=0x200a)||c==0x2028||c==0x2029||c==0x202f||c==0x205f||c==0x3000;
-        if(white||c==':'||c=='-'||c=='_') { if(result.empty()||result.back()!='_')result.push_back('_'); }
+        if(white||c==':'||c=='-'||c=='_'||c==0x30fb) { if(result.empty()||result.back()!='_')result.push_back('_'); }
         else if(c!='\''&&c!='*'&&c!='#') result.append(std::string_view(normalized).substr(start,cursor.offset-start));
     }
     while(!result.empty()&&result.front()=='_')result.erase(0,1);
@@ -48,10 +51,14 @@ std::string detail::nameTokens(compat::RetainedStringSlice name) {
     std::string separated;
     for(std::size_t i=0;i<result.size();++i) { if(i&&((letter(result[i-1])&&digit(result[i]))||(digit(result[i-1])&&letter(result[i]))))separated.push_back('_');separated.push_back(result[i]); }
     result=std::move(separated);
+    // PSD labels can join a Japanese lock name directly to a side or centre marker.
+    static const std::regex hairSideMarker("(^|_)((?:front|side|back)_?hair)([lrc])(?=_|$)");
+    result=std::regex_replace(result,hairSideMarker,"$1$2_$3");
     // These nonoverlapping aliases have no order-dependent replacements.
-    for(auto [source,target]:std::array<std::pair<std::string_view,std::string_view>,9>{{
+    for(auto [source,target]:std::array<std::pair<std::string_view,std::string_view>,12>{{
         {"irides","iris"},{"eyewhite","sclera"},{"eye_white","sclera"},{"eyeslash","eyelash"},{"eylid","eyelid"},
-        {"innewr","inner"},{"sholder","shoulder"},{"cloths","clothes"},{"sodenhair","side_hair"}}}) {
+        {"innewr","inner"},{"sholder","shoulder"},{"cloths","clothes"},{"sodenhair","side_hair"},
+        {"fronthair","front_hair"},{"backhair","back_hair"},{"sidehair","side_hair"}}}) {
         std::size_t start=0;
         while((start=result.find(source,start))!=std::string::npos) {
             auto end=start+source.size();if((start==0||!letter(result[start-1]))&&(end==result.size()||!letter(result[end]))) {result.replace(start,source.size(),target);start+=target.size();}else start=end;
@@ -73,11 +80,12 @@ compat::RetainedStringSlice detail::semanticRole(compat::RetainedStringSlice nam
     if(test("^neck(?:_(?:shade|shadow|highlight))?(?:_[0-9]+)?$"))return featureLiteral("neck");
     if(test("(^|_)(back_head|backhead|head_back|occiput)(_|$)"))return featureLiteral("hair_back");
     if(test("(^|_)ears?_(hair|fur|fluff|tuft)(_|$)"))return featureLiteral("ear");
+    if(test("(^|_)(headwear|headband|cap|forehead|temple|head|hair)_(bow|ribbon|flower|watch|cross)([0-9]*)(_|$)"))return featureLiteral("headwear");
     if(test("(^|_)(hair|bang|bangs|braid)(_|$)")){if(test("back"))return featureLiteral("hair_back");if(test("side|cheek|curl|braid"))return featureLiteral("hair_side");return featureLiteral("hair_front");}
     if(test("(^|_)(goggles?|glasses|spectacles)(?:[0-9]+)?(_|$)"))return featureLiteral("headwear");
     if(test("earring|earwear"))return featureLiteral("headwear");
     if(test("(^|_)(ear|ears)(_|$)"))return featureLiteral("ear");
-    if(test("(^|_)(headwear|headband|cap|forehead|temple|head|hair)_(bow|ribbon|flower|watch|cross)|^(headwear|headband|cap)(_|$)"))return featureLiteral("headwear");
+    if(test("^(headwear|headband|cap)(_|$)"))return featureLiteral("headwear");
     if(test("(^|_)(shoe|shoes|boot|boots|foot|footwear)(_|$)"))return featureLiteral("foot");
     if(test("(^|_)(hand|palm|finger|thumb)(_|$)"))return featureLiteral("hand");
     if(test("handwear"))return featureLiteral("arm");

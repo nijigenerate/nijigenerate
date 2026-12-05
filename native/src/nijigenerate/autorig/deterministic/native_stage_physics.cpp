@@ -77,6 +77,13 @@ Json applyPhysics(Json state, Json program, Task task) {
         enforceNative(bool(root),"Physics anatomical rig is missing",1962);
         for (auto bone : root->depthBones()) world(world,bone);
     });
+    // A fringe is painted on a projected 2D grid. A pendulum under the
+    // 3D yaw bone treats the bone's depth translation as a sideways load,
+    // even once the head stops. Follow the rendered roots instead.
+    NativeIntegerMap<std::uint32_t,std::uint32_t> fringeGrids;
+    for (const auto& target : indexNative(state,"targets").sourceArrayValue())
+        if (stringGet(target,"reference_component","")=="hair_front")
+            fringeGrids[uuid(indexNative(target,"part"))]=uuid(indexNative(target,"grid"));
     auto plan = ngRigCompilePhysicsOperations(structure, assets, meshes, task);
     auto before = reviewModel(task), policy = plan.sourceIndexValue("policy");
     core::settings::SettingsJsonObject identities;
@@ -171,7 +178,13 @@ Json applyPhysics(Json state, Json program, Task task) {
             auto puppet = project::incActivePuppet();
             auto root = std::dynamic_pointer_cast<ext::nodes::ExDepthRigRoot>(puppet->findNodeById(uuid(state.sourceIndexValue("rigRoot"))));
             NodeRef parent;
-            for (auto bone : root->depthBones()) if (bone->boneId.view() == nativeString(group.sourceIndexValue("parent_bone")).view()) parent = bone;
+            const auto partId=uuid(indexNative(group,"target"));
+            if (auto it=fringeGrids.find(partId);it!=fringeGrids.end()) {
+                parent=puppet->findNodeById(it->second);
+            } else {
+                for (const auto& bone : root->depthBones())
+                    if (bone->boneId.view()==nativeString(indexNative(group,"parent_bone")).view()) parent=bone;
+            }
             enforceNative(bool(parent),"Physics support bone is missing",2010);
             auto instance = std::dynamic_pointer_cast<nicxlive::core::nodes::SimplePhysicsDriver>(createSourceNode(
                 [&] {

@@ -107,8 +107,15 @@ Json verifyRig(Json state, Json program, Task task) {
             auto originIds = field(state, "material_origins");
             for (auto definition : field(program, "hierarchy", "groups").sourceArrayValue()) {
                 auto origin = puppet->findNodeById(uuid(field(originIds, nativeString(field(definition, "id")).view())));
-                enforceNative(origin && origin->parentPtr() && origin->parentPtr()->getUUID() ==
-                    uuid(field(definition, "parent", "node")),"Saved material origin parent differs from the semantic plan",1635);
+                auto expectedParent=uuid(field(definition,"parent","node"));
+                if (const auto domain=definition.sourceIndexValue("parent").sourceObjectRef().if_contains("grid_domain")) {
+                    expectedParent=0;
+                    for (auto target : field(state,"targets").sourceArrayValue())
+                        if (field(target,"domain_id")==*domain) {expectedParent=uuid(field(target,"grid"));break;}
+                    enforceNative(expectedParent && root->findBindingIndex(expectedParent)>=0,
+                        "Head attachment requires a bone-driven grid",__LINE__);
+                }
+                enforceNative(origin && origin->parentPtr() && origin->parentPtr()->getUUID() == expectedParent,"Saved material origin parent differs from the semantic plan",1635);
                 auto point = toAuthoredRoot(origin, 0, 0);
                 auto expected = ngRigNumbers(field(definition, "origin"));
                 if (!(std::abs(point[0] - readNativeArray(expected,0,1638)) < .001 &&
@@ -179,14 +186,23 @@ Json verifyRig(Json state, Json program, Task task) {
                         std::abs(actualTail[axis] - readNativeArray(tail,axis,1669)) < .001,"Saved scaffold rest pose changed",1668);
                 enforceNative(std::abs(bone->restRoll - ngRigNumber(field(definition, "rest_roll"))) < 1e-6,"Saved scaffold rest roll changed",1670);
                 enforceNative(bone->allowParentToTargets == field(definition, "allow_parent_to_targets").as_bool(),"Saved bone support inheritance changed",1671);
-                enforceNative(bone->lockToRoot == field(definition, "lock_to_root").as_bool(),"Saved bone root attachment changed",1673);
+                const bool locked = field(definition,"lock_to_root").as_bool();
+                enforceNative(bone->lockToRoot == locked,"Saved bone root attachment changed",1673);
                 auto data = serializedJson(bone);
                 auto expectedZ = ngRigNumber(field(definition, "pose_origin_z"));
-                if (!field(definition, "lock_to_root").as_bool() && !field(definition, "parent").is_null())
+                if (!locked && !field(definition, "parent").is_null())
                     for (auto parent : field(program, "scaffold", "bones").sourceArrayValue())
                         if (field(parent, "id") == field(definition, "parent"))
                             expectedZ -= ngRigNumber(field(parent, "pose_origin_z"));
                 enforceNative(std::abs(ngRigNumber(field(data, "transform", "trans").sourceIndexValue(std::size_t(2))) - expectedZ) < .001,"Saved bone Z origin differs from the registered template",1680);
+            }
+            const auto roll=parameterByName(puppet,"Face::Roll");
+            for (const auto& bone : root->depthBones()) {
+                if (bone->boneId.view()=="Neck")
+                    enforceNative(bool(roll->getBinding(bone,"transform.r.z")),"Face roll must drive Neck",__LINE__);
+                if (bone->boneId.view()=="Head")
+                    enforceNative(!roll->getBinding(bone,"transform.r.z"),
+                        "Head rotation is already carried by the material origin",__LINE__);
             }
             for (auto driver : field(program, "native_drivers").sourceArrayValue()) {
                 auto parameter = parameterByName(puppet, nativeString(field(driver, "parameter")));
@@ -308,6 +324,7 @@ Json verifyRig(Json state, Json program, Task task) {
                     for (std::size_t j = 0; j < pair.size(); ++j) {
                         auto parameter = parameterByName(puppet, pair[j]);
                         auto binding = std::dynamic_pointer_cast<DeformationBinding>(parameter->getBinding(grid, "deform"));
+                        // In carrier-local coordinates a rigid parent adds no grid strain.
                         const float value = j == 0 ? a : b;
                         const auto coordinate = parameter->mapAxis(0, value);
                         std::size_t index = 0;

@@ -84,7 +84,7 @@ float parameterValue(std::shared_ptr<nicxlive::core::nodes::Node> node,
 }
 
 RuntimeDepthBoneMap buildDepthRigRuntime(std::shared_ptr<ext::nodes::ExDepthRigRoot> root,
-        std::shared_ptr<nicxlive::core::param::Parameter> parameter, compat::Vec2u cursor) {
+        std::shared_ptr<nicxlive::core::param::Parameter> parameter, compat::Vec2u cursor, const ext::nodes::ExDepthBone* materialParent) {
     if (!root) failInput("Depth rig root is required", 1009);
     RuntimeDepthBoneMap runtime;
     const Vec3 upAxis{0.0f, 1.0f, 0.0f};
@@ -119,7 +119,8 @@ RuntimeDepthBoneMap buildDepthRigRuntime(std::shared_ptr<ext::nodes::ExDepthRigR
                 ? BoneQuaternion{1, 0, 0, 0} : depthEditRotation(pitch, yaw, roll);
         } else {
             Vec3 restLocalTranslation;
-            if (auto parentBone = std::dynamic_pointer_cast<ExDepthBone>(bone->parentRef())) {
+            if (auto parentBone = std::dynamic_pointer_cast<ExDepthBone>(bone->parentRef());
+                parentBone && !bone->lockToRootValue()) {
                 auto parentRest = runtime.find(parentBone->getUUID());
                 restLocalTranslation = parentRest ? subtract(rb->restHead, (*parentRest)->restHead) : rb->restHead;
             } else {
@@ -168,6 +169,15 @@ RuntimeDepthBoneMap buildDepthRigRuntime(std::shared_ptr<ext::nodes::ExDepthRigR
         } else {
             rb->worldHead = add(rb->restHead, rb->poseTranslation);
             rb->worldPosePrefix = rb->restQuaternion;
+        }
+        // A drawing parented to this bone already receives its scene transform.
+        // Bake descendants in that parent's bind space to avoid applying it twice.
+        if (bone.get()==materialParent) {
+            rb->worldHead=rb->restHead;
+            rb->worldPosePrefix=rb->restQuaternion;
+            rb->poseQuaternion={1,0,0,0};
+            rb->poseWithoutYawQuaternion={1,0,0,0};
+            rb->poseYaw=0;
         }
         rb->worldQuaternion = multiply(rb->worldPosePrefix, rb->poseQuaternion);
         rb->worldTail = add(rb->worldHead, rotate(rb->worldQuaternion, {0, rb->restLength, 0}));

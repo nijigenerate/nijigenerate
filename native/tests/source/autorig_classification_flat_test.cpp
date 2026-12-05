@@ -21,6 +21,11 @@ int main(int argc, char** argv) {
             for (const auto& [name, expected] : std::initializer_list<std::pair<const char*, const char*>>{
                     {"Breast::Left", "bodice"}, {"Bust Right", "bodice"}, {"胸", "bodice"},
                     {"Back Head", "hair_back"}, {"後頭部", "hair_back"},
+                    {"FrontHair", "hair_front"}, {"BackHair", "hair_back"}, {"SideHair::L", "hair_side"},
+                    {"前髪C", "hair_front"}, {"前髪L1", "hair_front"},
+                    {"首・胴体", "torso"}, {"上着", "bodice"},
+                    {"上半身 影2", "torso"}, {"肩紐R-前面2", "bodice"}, {"腕R", "arm"},
+                    {"パーカー袖背面R", "sleeve"}, {"脚R-輪郭", "leg"}, {"ネック-チョーカー", "torso"},
                     {"Nose Shadow", "face_feature"}, {"Neck Shadow", "neck"},
                     {"Goggle Band", "headwear"}, {"Goggles", "headwear"},
                     {"Boots::Right", "foot"}, {"足::L", "foot"},

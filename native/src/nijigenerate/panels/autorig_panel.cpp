@@ -2305,7 +2305,7 @@ void AutoRigPanel::renderSessionConfiguration(
                     bool feminineChestDepth = deterministic::contracts::ngRigGet(cached->options,
                         compat::RetainedString::fromStaticLiteral(deterministic::feminineChestDepthOption),
                         Json(false)).as_bool();
-                    const auto chestLabel = ngTranslateCString("Add feminine chest volume");
+                    const auto chestLabel = ngTranslateCString("Also fit chest volume when no chest layer is detected");
                     const bool chestChanged = ImGui::Checkbox(chestLabel.data(), &feminineChestDepth);
                     if (captureChanged || blendChanged || chestChanged) {
                         cached->options = compat::ngRequireObject(

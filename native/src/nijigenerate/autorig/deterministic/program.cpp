@@ -378,7 +378,8 @@ Json ngRigCompileProgram(Json observation, Json evidenceValue,
     result=registered::ngRigRegisterProgram(result,observation);
     const auto registeredCarriers=sourceArray(at(result,lit("carriers")));
     const auto registeredScaffold=at(result,lit("scaffold"));
-    set(result,lit("hierarchy"),hierarchy::ngRigCompileHierarchy(observation,registeredCarriers,registeredScaffold));
+    set(result,lit("hierarchy"),hierarchy::ngRigCompileHierarchy(observation,registeredCarriers,registeredScaffold,
+        contracts::ngRigGet(result,lit("neck_roll_top"),Json{})));
     set(result,lit("content_sha256"),String(ngRigDigest(result)));return result;
 }
 }

@@ -57,6 +57,7 @@ struct Shell {
     std::size_t columns = 0;
     std::size_t height = 0;
     std::vector<double> limited;
+    std::vector<double> fringe;
 
     Profile profile(double y) const {
         const auto [i,t] = interval((y-top)/(bottom-top)*(rows.size()-1), rows.size());
@@ -66,13 +67,14 @@ struct Shell {
             std::lerp(a.rim,b.rim,t), std::lerp(a.relief,b.relief,t)};
     }
 
-    double depth(Point2 root) const {
-        if (!limited.empty()) {
+    double depth(Point2 root, bool onFringe=false) const {
+        const auto& field=onFringe && !fringe.empty() ? fringe : limited;
+        if (!field.empty()) {
             const auto [x,u]=interval((root[0]-bounds[0])/(bounds[2]-bounds[0])*(columns-1),columns);
             const auto [y,v]=interval((root[1]-bounds[1])/(bounds[3]-bounds[1])*(height-1),height);
             const auto index=y*columns+x;
-            return std::lerp(std::lerp(limited[index],limited[index+1],u),
-                std::lerp(limited[index+columns],limited[index+columns+1],u),v);
+            return std::lerp(std::lerp(field[index],field[index+1],u),
+                std::lerp(field[index+columns],field[index+columns+1],u),v);
         }
         const auto p=frame.local(root);
         const auto row=profile(p[1]);
@@ -252,6 +254,25 @@ void limitProjection(Shell& shell, std::span<const Point3> mesh,
     shell.limited.resize(source.size());
     for (std::size_t k=0;k<source.size();++k)
         shell.limited[k]=std::max(support[k],std::midpoint(low[k],high[k]));
+
+    // The painted fringe rests directly on the fitted head. The bounded
+    // ellipsoid above also supports long side locks outside its silhouette.
+    // Blend at the boundary of the available template, in model coordinates.
+    shell.fringe=shell.limited;
+    for (std::size_t j=0;j<shell.height;++j) {
+        const double y=bounds[1]+j*dy;
+        const auto section=sectionAt(y,mesh);
+        if (section.front.empty()) continue;
+        for (std::size_t i=0;i<shell.columns;++i) {
+            const double x=bounds[0]+i*dx;
+            const double z=frontDepth(section,x);
+            if (!std::isfinite(z)) continue;
+            const double edge=std::min(x-section.left,section.right-x);
+            const auto k=j*shell.columns+i;
+            const auto contact=attachCrown({x,y},z+.004*width,z+.004*width);
+            shell.fringe[k]=std::lerp(shell.limited[k],contact.first,head_surface::ease(edge/(2.*dx)));
+        }
+    }
 }
 
 inline Json encode(const Shell& shell) {
@@ -271,6 +292,11 @@ inline Json encode(const Shell& shell) {
         Array depth;
         for (const double z : shell.limited) depth.append(z);
         result["bounded_depth"]=Json(depth);
+        if (!shell.fringe.empty()) {
+            Array fringe;
+            for (const double z : shell.fringe) fringe.append(z);
+            result["fringe_depth"]=Json(fringe);
+        }
         result["bounds"]=Json(Array{shell.bounds[0],shell.bounds[1],shell.bounds[2],shell.bounds[3]});
         result["size"]=Json(Array{shell.columns,shell.height});
     }
@@ -299,6 +325,10 @@ inline Shell decode(const Json& data) {
         shell.height=static_cast<std::size_t>(size[1]);
         const auto z=contracts::ngRigNumbers(*depth);
         shell.limited.assign(z.begin(),z.end());
+        if (const auto field=data.sourceObjectRef().if_contains("fringe_depth")) {
+            const auto values=contracts::ngRigNumbers(*field);
+            if (values.size()==z.size()) shell.fringe.assign(values.begin(),values.end());
+        }
     }
     return shell;
 }

@@ -1,3 +1,4 @@
+#include <nijigenerate/ext/nodes/connected_bone_rest.hpp>
 #include "bone.hpp"
 #include "detail/bone_debug_log.hpp"
 #include "detail/bone_vector_math.hpp"

@@ -30,6 +30,85 @@ double gridDepth(const Json& surface,Point2 p) {
         ngRigNumbers(at(surface,"depth_model_units")),{(m[4]*x-m[1]*y)/det,(m[0]*y-m[3]*x)/det});
 }
 
+// Record where the bangs themselves cover the temples in the painted neutral
+// pose. Sample from the rim into the fringe so a narrow painted parting
+// keeps its width as the scalp rotates underneath it.
+Json fringeTempleCoverage(const Json& observation, const Json& skin,
+        const std::vector<head_surface::Row>& rim, head_surface::Frame frame,
+        double eyeY, double width) {
+    constexpr std::size_t taps=4;
+    compat::Slice<Point2> probes;
+    for (const auto& row : rim) for (int side=0;side<2;++side) {
+        for (std::size_t i=0;i<taps;++i) {
+            const double fraction=(i+.5)/(2.*taps);
+            const auto p=frame.model({std::lerp(row.bounds[side],row.bounds[1-side],fraction),row.y,0.});
+            probes.append(Point2{p[0],p[1]});
+        }
+    }
+    std::vector<bool> fringe(probes.size());
+    const auto order=ngRigNumbers(at(skin,"draw_order_zsort_path"));
+    for (const auto& layer : at(observation,"materials").sourceArrayValue()) {
+        const auto role=at(layer,"role").as_string().view();
+        if (role!="hair_front" || at(layer,"static").as_bool() ||
+                layer.sourceObjectRef().if_contains("receiver")) continue;
+        const auto path=ngRigNumbers(at(layer,"draw_order_zsort_path"));
+        if (std::lexicographical_compare(order.begin(),order.end(),path.begin(),path.end())) continue;
+        compat::Slice<bool> mask;
+        observation::ngRigAlphaCoverage(layer,probes,text("alpha_runs_32"),&mask);
+        for (std::size_t i=0;i<mask.size();++i) fringe[i]=fringe[i] || mask[i];
+    }
+    SettingsJsonArray result;
+    for (std::size_t i=0;i<rim.size();++i) {
+        std::array<double,2> overlap{};
+        for (std::size_t side=0;side<2;++side) for (std::size_t j=0;j<taps;++j) {
+            const auto k=(i*2+side)*taps+j;
+            if (fringe[k]) overlap[side]+=1./taps;
+        }
+        const double forehead=head_surface::ease((eyeY-rim[i].y)/(.14*width));
+        result.append(array({rim[i].y,overlap[0]*forehead,overlap[1]*forehead}));
+    }
+    return Json(result);
+}
+
+// The skeletal shoulder midpoint can lie well below the visible neck, e.g.
+// inside a shirt. Locate the painted neckline between the chin and shoulders.
+Point2 neckRollBase(const Json& observation, Point2 chin, Point2 shoulders, double radius) {
+    const auto axis=sub(shoulders,chin);
+    const auto length=norm(axis);
+    if (length<=1e-6 || radius<=0.) return shoulders;
+    const Point2 side{axis[1]/length,-axis[0]/length};
+    constexpr std::size_t rows=32, columns=5;
+    compat::Slice<Point2> samples;
+    for (std::size_t i=0;i<rows;++i) for (std::size_t j=0;j<columns;++j) {
+        const double t=double(i)/(rows-1),dx=(double(j)/(columns-1)-.5)*radius;
+        samples.append(Point2{std::lerp(chin[0],shoulders[0],t)+side[0]*dx,
+            std::lerp(chin[1],shoulders[1],t)+side[1]*dx});
+    }
+    std::vector<bool> cloth(samples.size());
+    for (const auto& layer : at(observation,"materials").sourceArrayValue()) {
+        const auto role=at(layer,"role").as_string().view();
+        if (at(layer,"static").as_bool() || role!="bodice" ||
+                layer.sourceObjectRef().if_contains("receiver")) continue;
+        compat::Slice<bool> hits;
+        observation::ngRigAlphaCoverage(layer,samples,text("alpha_runs_32"),&hits);
+        for (std::size_t i=0;i<hits.size();++i) cloth[i]=cloth[i] || hits[i];
+    }
+    // A short band of paint is a neck accessory. A collar covers a sustained
+    // run into the shoulders. Where the neck is bare, use its fitted width.
+    double span=std::min(length,radius);
+    unsigned run=0;
+    for (std::size_t i=rows;i-->0;) {
+        const auto start=cloth.begin()+i*columns;
+        if (std::count(start,start+columns,true)>=3) ++run;
+        else if (run>=4) {
+            span=std::min(span,length*(i+.5)/(rows-1));
+            break;
+        } else run=0;
+    }
+    const double t=span/length;
+    return Point2{std::lerp(chin[0],shoulders[0],t),std::lerp(chin[1],shoulders[1],t)};
+}
+
 struct EarAttachment {
     Json grid;
     std::vector<Json> layers;
@@ -83,12 +162,12 @@ void fitCrownBands(Json& program,detail::RegisteredStringAA<Json>& fields,
             const auto world=shell.frame.model({x,y,0.});
             const Point2 p{world[0],world[1]};
             thicknesses.append(quantile(ys,.95)-quantile(ys,.05));
-            double support=shell.depth(p);
+            double support=shell.depth(p,true);
             // A band reaching the temples wraps towards the cranial equator.
             // The fringe field alone is clamped beyond its painted footprint.
             const double u=std::min(1.,std::abs(x-mid)/radius);
             const auto pole=shell.frame.model({mid,y,0.});
-            const double front=shell.depth({pole[0],pole[1]});
+            const double front=shell.depth({pole[0],pole[1]},true);
             const double meridian=center[2]+(front-center[2])*std::sqrt(1.-u*u);
             support=std::lerp(support,std::min(support,meridian),head_surface::ease((u-.5)/.35));
             const double shift=support+.012*faceWidth-gridDepth(field,p);
@@ -474,7 +553,7 @@ void coupleHeadLookDrivers(SettingsJsonArray& drivers) {
     }
     // Only the generated head drivers change. Depth baking records this rotation's
     // projection, which the existing cheek, skin-outline and hair corrections use.
-    // Face::Roll is baked separately around the head-neck attachment.
+    // Face::Roll is inherited from the neck bone.
 }
 
 double neutralChestRelief(compat::Slice<double> xs, compat::Slice<double> ys,
@@ -875,8 +954,6 @@ Json ngRigRegisterProgram(Json program, Json observation) {
     set(scaffold,"bones",ordered);
     SettingsJsonArray drivers;
     const auto options = contracts::ngRigGet(observation, literalKey("options"), Json{});
-    const bool feminineChestDepth = contracts::ngRigGet(options,
-        literalKey(feminineChestDepthOption), Json(false)).as_bool();
     const auto headYaw = options.is_object()
         ? contracts::ngRigGet(options, literalKey("head_yaw_degrees"), Json{})
         : Json{};
@@ -892,7 +969,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         const auto parameter = at(curve,"parameter");
         const auto bone = at(curve,"bone");
         const auto property = at(curve,"property");
-        if (parameter.as_string().view()=="Face::Roll" && bone.as_string().view()=="Neck" &&
+        if (parameter.as_string().view()=="Face::Roll" && bone.as_string().view()=="Head" &&
             property.as_string().view()=="transform.r.z") continue;
         const bool sharedBodyYaw = parameter.as_string().view() == "Body::Yaw-Pitch" &&
             bone.as_string().view() == "Spine" && property.as_string().view() == "transform.r.y";
@@ -920,6 +997,8 @@ Json ngRigRegisterProgram(Json program, Json observation) {
     const bool hasChestLayers = std::ranges::any_of(domains, [](const auto& domain) {
         return at(domain,"chart").as_string().view().starts_with("chest_volume");
     });
+    const bool fitChestDepth = hasChestLayers || contracts::ngRigGet(options,
+        literalKey(feminineChestDepthOption), Json(false)).as_bool();
     auto bodyFrame = aa(frames,"body",289);
     const double bodyWidth = std::hypot(bodyFrame.matrix[0],bodyFrame.matrix[2]);
     const auto chestPoint = [&](Point2 p) -> Point2 {
@@ -939,7 +1018,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
     };
     detail::RegisteredStringAA<ChestProfile> chestProfiles;
     std::array<std::optional<ChestArc>,2> integratedChest;
-    if (feminineChestDepth) {
+    if (fitChestDepth) {
         compat::Slice<Point2> torsoOutline;
         for (const auto& domain : domains) {
             if (at(domain,"chart").as_string().view()!="body" ||
@@ -1111,16 +1190,14 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         const auto chart = at(domain,"chart").as_string();
         const bool chestLayer = chart.view().starts_with("chest_volume");
         const bool chestAttachment = chart.view()=="attachment:chest";
-        const bool splitCover = feminineChestDepth && hasChestLayers &&
+        const bool splitCover = hasChestLayers &&
             (chart.view()=="topwear_front" || chestAttachment);
         const bool integratedCover = integratedChest.front().has_value() && owner.view()=="torso" &&
             (chart.view()=="body" || chart.view()=="topwear_front" || chestAttachment);
         std::vector<ChestProfile> profiles;
-        if (feminineChestDepth) {
-            if (chestLayer) profiles.push_back(aa(chestProfiles,at(domain,"id").as_string().view(),289));
-            else if (splitCover) {
-                for (const auto& entry : chestProfiles) profiles.push_back(entry.second);
-            }
+        if (chestLayer) profiles.push_back(aa(chestProfiles,at(domain,"id").as_string().view(),289));
+        else if (splitCover) {
+            for (const auto& entry : chestProfiles) profiles.push_back(entry.second);
         }
         bool bilateral=owner.view()=="arm:both" || owner.view()=="leg:both";
         const std::string_view family=owner.view().starts_with("arm:")?"arm":"leg";
@@ -1549,6 +1626,21 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         const auto savePoint = [](const contracts::Point3& p) {return array({p[0],p[1],p[2]});};
         contracts::Point3 headOffset{0.,0.,0.};
         const auto eyes=aa(landmarks,"head",402);
+        const auto rollBase=neckRollBase(observation,{neckCenter,chin},neck,neckWidth);
+        set(program,"neck_roll_base",array({rollBase[0],rollBase[1]}));
+        set(program,"neck_roll_top",array({neckCenter,chin}));
+        // Register the roll pivot on the skeleton so bone editing and the
+        // baked skin use the same center. Preserve Head's separate look pivot.
+        auto rollBones=at(scaffold,"bones").sourceArrayValue().duplicate();
+        for (auto& bone : rollBones) {
+            const auto id=at(bone,"id").as_string().view();
+            if (id=="Neck") {
+                const auto head=ngRigNumbers(at(bone,"head"));
+                set(bone,"head",array({rollBase[0],rollBase[1],head[2]}));
+                set(bone,"tail",array({neckCenter,chin,ngRigNumbers(at(bone,"tail"))[2]}));
+            }
+        }
+        set(scaffold,"bones",rollBones);
         const auto eyeCenter = [&](const char* outer, const char* inner) {
             const auto corner=aa(eyes,outer,402);
             const auto other=eyes.find(inner);
@@ -1567,23 +1659,32 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         };
         head_surface::FacialFeatures faceFeatures{localFeature("nose"),localFeature("mouth"),
             norm(sub(leftEye,rightEye))};
-        // The painted lids and sclera identify each aperture independently, even
-        // when the layer tree has different conventions for naming the sides.
-        std::array<compat::Slice<double>,2> eyeXs,eyeYs;
+        // The visible aperture defines the socket. A clipped shadow or a long
+        // lash can extend well outside that opening on the source canvas.
+        std::array<compat::Slice<double>,2> apertureX,apertureY,lidX,lidY;
         for (const auto& material : at(observation,"materials").sourceArrayValue()) {
+            if (at(material,"static").as_bool()) continue;
             const auto feature=ngRigString(material,text("feature"),text(""));
-            if (at(material,"static").as_bool() ||
-                (feature.view()!="sclera" && feature.view()!="lower" && feature.view()!="upper")) continue;
-            for (const auto p : ngRigPoints(at(material,"cloud"))) {
+            const bool aperture=feature.view()=="sclera";
+            if (aperture ? ngRigIsScleraOverlay(material,observation) :
+                (feature.view()!="lower" && feature.view()!="upper")) continue;
+            for (const auto p : ngRigPoints(ngRigGet(material,text("landmark_cloud"),at(material,"cloud")))) {
                 const auto q=anatomicalFrame.local(p);
                 const auto side=norm(sub(p,leftEye))<norm(sub(p,rightEye)) ? 0 : 1;
-                eyeXs[side].append(q[0]); eyeYs[side].append(q[1]);
+                (aperture ? apertureX : lidX)[side].append(q[0]);
+                (aperture ? apertureY : lidY)[side].append(q[1]);
             }
         }
-        for (std::size_t i=0;i<2;++i) if (!eyeXs[i].empty()) {
-            const double x0=quantile(eyeXs[i],.02),x1=quantile(eyeXs[i],.98);
-            const double y0=quantile(eyeYs[i],.02),y1=quantile(eyeYs[i],.98);
-            if (x1>x0 && y1>y0) faceFeatures.eyeBounds.push_back({x0,y0,x1,y1});
+        for (std::size_t i=0;i<2;++i) {
+            const auto appendBounds=[&](const auto& xs,const auto& ys) {
+                if (xs.empty()) return false;
+                const double x0=quantile(xs,.02),x1=quantile(xs,.98);
+                const double y0=quantile(ys,.02),y1=quantile(ys,.98);
+                if (!(x1>x0 && y1>y0)) return false;
+                faceFeatures.eyeBounds.push_back({x0,y0,x1,y1});
+                return true;
+            };
+            if (!appendBounds(apertureX[i],apertureY[i])) appendBounds(lidX[i],lidY[i]);
         }
         if (painted.size()>=3) {
             const auto& bottom=painted.back();
@@ -1820,6 +1921,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                         return std::pair{attached,minimum};
                     };
                     if (maxYaw>1e-6 && hairBounds[2]>hairBounds[0] && hairBounds[3]>hairBounds[1]) {
+                        set(program,"fringe_temple_coverage",fringeTempleCoverage(observation,faceMaterial,painted,anatomicalFrame,eyeRow,w));
                         hair_surface::limitProjection(*hairShell,fitted->mesh,hairBounds,w,
                             .62/std::tan(maxYaw),.40,joinCrown);
                         if (std::isfinite(crownJoin)) set(program,"front_hair_crown_join",array({crownJoin,faceTop}));
@@ -1942,7 +2044,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
             if (role!="hair_front") continue;
             const double offset=.012*faceWidth;
             compat::Slice<double> depths;
-            for (const auto p : ngRigPoints(at(surface,"points"))) depths.append(hairShell->depth(p)+offset);
+            for (const auto p : ngRigPoints(at(surface,"points"))) depths.append(hairShell->depth(p,true)+offset);
             set(surface,"depth_model_units",numbersJson(depths));
             set(surface,"hair_shell_offset",offset);
         }

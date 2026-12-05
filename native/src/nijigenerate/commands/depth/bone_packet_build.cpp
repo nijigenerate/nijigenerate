@@ -49,7 +49,12 @@ bool ngBuildDepthBoneGpuOffsetPacket(std::shared_ptr<ext::nodes::ExDepthRigRoot>
         return false;
     }
 
-    auto runtime = detail::buildDepthRigRuntime(root, parameter, cursor);
+    std::shared_ptr<ext::nodes::ExDepthBone> materialParent;
+    for (auto node=target->parentPtr();node && node!=root;node=node->parentPtr()) {
+        materialParent=std::dynamic_pointer_cast<ext::nodes::ExDepthBone>(node);
+        if (materialParent) break;
+    }
+    auto runtime = detail::buildDepthRigRuntime(root, parameter, cursor, materialParent.get());
     detail::DepthBoneIndexMap boneIndices;
     compat::Slice<std::shared_ptr<ext::nodes::ExDepthBone>> runtimeBones;
     auto depthBones = root->depthBones();

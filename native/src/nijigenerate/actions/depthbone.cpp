@@ -1,6 +1,7 @@
 // Copyright 2026, nijigenerate Project. Distributed under the 2-Clause BSD License.
 #include "depthbone.hpp"
 #include "depthbone_publishers.hpp"
+#include <nijigenerate/ext/nodes/connected_bone_rest.hpp>
 #include <nijigenerate/core/translation.hpp>
 #include <nijigenerate/compat/assert_error.hpp>
 #include <nijigenerate/compat/array_range_error.hpp>
@@ -234,9 +235,7 @@ void DepthBoneRestChangeAction::notifyChanged() {
 }
 void DepthBoneRestChangeAction::apply(Vec3 head, Vec3 tail, float roll) {
     [[maybe_unused]] const auto receiverLifetime = weak_from_this().lock();
-    compat::ngRequireObject(bone)->restHead = head;
-    compat::ngRequireObject(bone)->restTail = tail;
-    compat::ngRequireObject(bone)->restRoll = roll;
+    ext::nodes::setConnectedBoneRest(bone, head, tail, roll);
     notifyChanged();
 }
 void DepthBoneRestChangeAction::rollback() {

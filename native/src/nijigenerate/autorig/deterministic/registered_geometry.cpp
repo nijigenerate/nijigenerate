@@ -211,19 +211,22 @@ compat::Slice<double> ngRigSampleRegisteredDepth(compat::Slice<double> xs,compat
         compat::Slice<double> values,compat::Slice<Point2> points) {
     compat::Slice<double> result;for(auto p:points)result.append(sample(xs,ys,values,p));return result;
 }
+bool ngRigIsScleraOverlay(const Json& material, const Json& observation) {
+    const auto* receiver=material.sourceObjectRef().if_contains("receiver");
+    if (!receiver) return false;
+    for (const auto& host : at(observation,"materials").sourceArrayValue())
+        if (at(host,"uuid")==*receiver)
+            return ngRigString(host,text("feature"),text("")).view()=="sclera";
+    return false;
+}
+
 Landmarks ngRigFacialLandmarks(Json observation) {
     detail::RegisteredStringAA<compat::Slice<Point2>> features;compat::Slice<double> faceXs;
     for(auto m:at(observation,"materials").sourceArrayValue())if(!at(m,"static").as_bool()) {
         if(at(m,"role").as_string().view()=="face")for(auto p:ngRigPoints(at(m,"cloud")))faceXs.append(p[0]);
         const auto feature=ngRigString(m,text("feature"),text(""));
         // Decorations inherit blink deformation, but do not define the aperture.
-        if (feature.view()=="sclera") if (const auto receiver=m.sourceObjectRef().if_contains("receiver")) {
-            bool decoration=false;
-            for(auto host:at(observation,"materials").sourceArrayValue())
-                if(at(host,"uuid")==*receiver && ngRigString(host,text("feature"),text("")).view()=="sclera")
-                    decoration=true;
-            if(decoration) continue;
-        }
+        if (feature.view()=="sclera" && ngRigIsScleraOverlay(m,observation)) continue;
         if(!feature.empty())features[feature].append(ngRigPoints(ngRigGet(m,text("landmark_cloud"),at(m,"cloud"))));
     }
     const auto featurePoints = [&](const char* key) -> compat::Slice<Point2> {

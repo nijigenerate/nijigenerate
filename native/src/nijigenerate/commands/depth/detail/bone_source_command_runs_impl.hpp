@@ -193,9 +193,7 @@ std::shared_ptr<CommandResult> SetDepthBoneRestCommand::run(std::shared_ptr<Cont
     const auto oldRoll = actualBone->restRoll;
     auto nextHead = detail::vec3From(restHead, compat::RetainedString::fromStaticLiteral("restHead"));
     auto nextTail = detail::vec3From(restTail, compat::RetainedString::fromStaticLiteral("restTail"));
-    actualBone->restHead = nextHead;
-    actualBone->restTail = nextTail;
-    actualBone->restRoll = restRoll;
+    ext::nodes::setConnectedBoneRest(actualBone, nextHead, nextTail, restRoll);
     core::actionstack::incActionPush(detail::sourceDepthBoneObject<
         actions::depthbone::DepthBoneRestChangeAction>(
         actualBone, oldHead, oldTail, oldRoll, actualBone->restHead, actualBone->restTail, actualBone->restRoll));

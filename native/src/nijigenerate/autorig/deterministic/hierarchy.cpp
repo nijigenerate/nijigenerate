@@ -98,7 +98,7 @@ template<class Map, class Key> auto aaRead(const Map& values, const Key& key,
 }
 } // namespace
 
-Value ngRigCompileHierarchy(Value observation, Array carriers, Value scaffold) {
+Value ngRigCompileHierarchy(Value observation, Array carriers, Value scaffold, Value neckTip) {
     IdMap<Value> nodes;
     const Id root = ngRigUnsigned(get(observation, "rootId"));
     nodes[root] = row({{literal("uuid"), get(observation, "rootId")},
@@ -276,6 +276,7 @@ Value ngRigCompileHierarchy(Value observation, Array carriers, Value scaffold) {
         groups.append(row({{literal("id"), Value(id)}, {literal("parent"), parent},
             {literal("bone"), Value(bone)},
             {literal("origin"), Value([&]() -> Array {
+                if (id.view()=="Head::Root" && !neckTip.is_null()) return neckTip.as_array();
                 const auto entry = bones.find(bone);
                 if (entry == bones.end())
                     throw compat::ngStaticError<compat::RangeError>(
@@ -288,7 +289,17 @@ Value ngRigCompileHierarchy(Value observation, Array carriers, Value scaffold) {
             }())}}));
     };
     group(literal("Body::Root"), row({{literal("node"), Value(scopeId)}}), literal("Pelvis"));
-    group(literal("Head::Root"), row({{literal("node"), Value(bodyOrigin)}}), literal("Head"));
+    // Resolve the material domain while the classified artwork is still
+    // available. Its actual GridDeformer is created later in the build.
+    auto neckDomain = body;
+    for (auto carrier : carriers) {
+        if (text(carrier,"owner").view()=="torso" && text(carrier,"role").view()=="neck") {
+            neckDomain=text(carrier,"domain_id");
+            break;
+        }
+    }
+    group(literal("Head::Root"), row({{literal("node"), Value(bodyOrigin)},
+        {literal("grid_domain"), Value(neckDomain)}}), literal("Head"));
     const compat::Slice<String> families{literal("arm"), literal("leg")};
     for (const auto familyDescriptor : families)
         for (const auto sideDescriptor : compat::Slice<String>{literal("L"), literal("R")}) {

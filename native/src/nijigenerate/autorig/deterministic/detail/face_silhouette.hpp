@@ -52,6 +52,20 @@ inline RadialOutline meshOutline(const std::vector<Point2>& mesh,Point2 center) 
     return result;
 }
 
+// No point on the hidden scalp can enlarge the painted forehead. Include
+// interior chart edges as they can become the silhouette at oblique views.
+inline RadialOutline facialChartOutline(const std::vector<Point2>& mesh,Point2 center) {
+    RadialOutline result{center};
+    visitTriangles([&](const Triangle& triangle) {
+        if (!triangle.skin) return;
+        const auto [a,b,c]=triangle.vertices;
+        result.segment(mesh[a],mesh[b]);
+        result.segment(mesh[b],mesh[c]);
+        result.segment(mesh[c],mesh[a]);
+    });
+    return result;
+}
+
 inline RadialOutline paintedOutline(const std::vector<Point2>& rim,Point2 center) {
     RadialOutline result{center};
     for (std::size_t i=0;i<rim.size();++i) result.segment(rim[i],rim[(i+1)%rim.size()]);

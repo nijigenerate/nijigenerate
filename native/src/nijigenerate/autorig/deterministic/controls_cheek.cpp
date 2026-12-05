@@ -2297,6 +2297,8 @@ Json ngRigCompileCheekCorrections(Json state, Json program, std::shared_ptr<fram
             const auto local=contracts::ngRigNumbers(read(target,"root_to_local_direction"));
             const double det=f[0]*f[4]-f[1]*f[3];
             const auto vertices=contracts::ngRigPoints(read(target,"world"));
+            const auto dynamic=contracts::ngRigGet(target,
+                compat::RetainedString::fromStaticLiteral("grid_dynamic"),Json(false)).as_bool();
             std::vector<Point3> mandibular;
             std::vector<double> jawWeights;
             for (const auto p : vertices) {
@@ -2328,6 +2330,10 @@ Json ngRigCompileCheekCorrections(Json state, Json program, std::shared_ptr<fram
                     for (auto p : shell) solid.push_back(head_surface::project(p,matrix));
                     const auto source=head_surface::paintedOutline(artwork,origin);
                     const auto destination=head_surface::meshOutline(solid,origin);
+                    const auto forehead=head_surface::facialChartOutline(solid,origin);
+                    const auto crown=shell[head_surface_reference::faceFirst*columns+mid];
+                    const double axisX=center[0]-crown[0],axisY=center[1]-crown[1];
+                    const double axisLength2=std::max(1e-9,axisX*axisX+axisY*axisY);
                     enforce(source.complete() && destination.complete(),"Incomplete projected skin outline",__LINE__);
                     const auto pose=[&](Point2 p,const Slice<Point2>& field) {
                         const auto off=controls_detail::gridSample(field,xs,ys,controls_detail::gridLocal(p,f,det));
@@ -2338,7 +2344,14 @@ Json ngRigCompileCheekCorrections(Json state, Json program, std::shared_ptr<fram
                         const auto base=flat(rest);
                         const double x=base[0]-origin[0],y=base[1]-origin[1];
                         const double direction=std::atan2(y,x),radius=source.at(direction);
-                        const double factor=destination.at(direction)/radius;
+                        // The hair volume includes the top and back of the skull. Carry
+                        // the painted crown on the face chart, fading into the exposed
+                        // side of the solid toward the temple.
+                        const double along=((rest[0]-crown[0])*axisX+(rest[1]-crown[1])*axisY)/axisLength2;
+                        const double paintedRadius=forehead.at(direction);
+                        const double extent=paintedRadius>0. ? std::lerp(paintedRadius,
+                            destination.at(direction),head_surface::ease(along)) : destination.at(direction);
+                        const double factor=extent/radius;
                         const Point2 boundaryMap{origin[0]+factor*x,origin[1]+factor*y};
                         const auto material=pose(rest,grid);
                         const double blend=head_surface::ease(std::hypot(x,y)/radius);
@@ -2356,6 +2369,12 @@ Json ngRigCompileCheekCorrections(Json state, Json program, std::shared_ptr<fram
                                 const double projected=std::lerp(jaw[axis],rim[axis],blend);
                                 wanted[axis]=std::lerp(wanted[axis],projected,jawWeights[i]);
                             }
+                        }
+                        if (!dynamic) {
+                            // Static grids sample at the unmodified rest vertex.
+                            const double dx=wanted[0]-material[0],dy=wanted[1]-material[1];
+                            values.append(local[0]*dx+local[1]*dy);values.append(local[2]*dx+local[3]*dy);
+                            continue;
                         }
                         auto q=rest;
                         // Invert the dynamic grid (including its clamped

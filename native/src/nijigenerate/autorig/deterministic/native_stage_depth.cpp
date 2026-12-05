@@ -6,6 +6,7 @@
 #include "controls_projection.hpp"
 #include "detail/face_silhouette.hpp"
 #include "detail/head_surface_ridge.hpp"
+#include "detail/hair_surface.hpp"
 #include "registered.hpp"
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/ext/nodes/exdepthbone_node.hpp>
@@ -17,6 +18,7 @@
 #include <nijigenerate/commands/model/set_deform_binding_commands.hpp>
 #include <param/binding_impl.hpp>
 #include <nodes/deformable.hpp>
+#include <nodes/grid_deformer.hpp>
 #include <nijigenerate/core/math/source_matrix_inverse.hpp>
 
 namespace nijigenerate::autorig::deterministic::native_detail {
@@ -76,79 +78,7 @@ bool compensateNeckPitch(const compat::Slice<Point2>& rest,
     return changed;
 }
 
-void bakeSharedNeckRoll(const Json& state, const std::shared_ptr<nicxlive::core::Puppet>& puppet,
-    const std::shared_ptr<nicxlive::core::param::Parameter>& parameter) {
-    const auto root=std::dynamic_pointer_cast<ext::nodes::ExDepthRigRoot>(
-        puppet->findNodeById(uuid(state.sourceIndexValue("rigRoot"))));
-    std::shared_ptr<ext::nodes::ExDepthBone> head, neck;
-    for (auto bone : root->depthBones()) {
-        if (bone->boneId.view()=="Head") head=bone;
-        if (bone->boneId.view()=="Neck") neck=bone;
-    }
-    enforceNative(head && neck,"Face roll needs head and neck bones",1575);
 
-    // The head has its own pivot at the upper attachment. Follow that same
-    // rotation across the upper neck, fading to the stationary shoulder end.
-    const Point2 top{head->restHead.x,head->restHead.y};
-    const Point2 base{neck->restHead.x,neck->restHead.y};
-    const auto span=std::hypot(base[0]-top[0],base[1]-top[1]);
-    if (span<=1e-6) return;
-    const Point2 down{(base[0]-top[0])/span,(base[1]-top[1])/span};
-    const auto headLength=std::hypot(head->restTail.x-top[0],head->restTail.y-top[1]);
-    const auto neckProfile=get(state,"neck_pitch_attachment",Json{});
-    const double radius=neckProfile.is_null() ? .24*headLength : ngRigNumbers(neckProfile)[2];
-    if (radius<=1e-6) return;
-    const auto smooth=[](double t) {
-        t=std::clamp(t,0.,1.);
-        return t*t*(3.-2.*t);
-    };
-    const auto neutral=parameter->findClosestKeypoint(parameter->defaults).x;
-    NativeIntegerMap<std::uint32_t,bool> seen;
-    for (auto target : state.sourceIndexValue("targets").sourceArrayValue()) {
-        const auto chart=stringGet(target,"chart","");
-        if (stringGet(target,"owner","")!="torso" || (chart!="body" && chart!="neck")) continue;
-        const auto id=uuid(target.sourceIndexValue("grid"));
-        if (seen.contains(id)) continue;
-        seen[id]=true;
-        const auto grid=puppet->findNodeById(id);
-        const auto binding=std::dynamic_pointer_cast<nicxlive::core::param::DeformationParameterBinding>(
-            parameter->getBinding(grid,"deform"));
-        enforceNative(bool(binding),"Missing torso roll bake",1575);
-        const auto xs=ngRigNumbers(target.sourceIndexValue("xs")), ys=ngRigNumbers(target.sourceIndexValue("ys"));
-        const auto frame=ngRigNumbers(target.sourceIndexValue("parent_to_root"));
-        compat::Slice<Point2> points;
-        compat::Slice<double> weights;
-        for (auto y : ys) for (auto x : xs) {
-            const Point2 p{x+frame[2]-top[0],y+frame[5]-top[1]};
-            const double along=p[0]*down[0]+p[1]*down[1];
-            const double across=std::abs(p[0]*down[1]-p[1]*down[0]);
-            points.append(p);
-            weights.append((1.-smooth(along/span))*(1.-smooth((across-radius)/radius)));
-        }
-        for (std::size_t x=0; x<parameter->axisPoints[0].size(); ++x) {
-            if (x==neutral) continue;
-            const nicxlive::core::param::Vec2u key{static_cast<unsigned>(x),0};
-            const auto original=binding->getValue(key).vertexOffsets;
-            enforceNative(original.size()==points.size(),"Neck roll grid size differs from the bake",1575);
-            const auto projection=commands::depth::bone::ngDepthBoneKeyProjection(
-                root,head->getUUID(),parameter,{key.x,key.y});
-            compat::Slice<float> offsets;
-            for (std::size_t i=0; i<points.size(); ++i) {
-                const auto p=points[i];
-                offsets.append(static_cast<float>(original[i].x+
-                    weights[i]*((projection[0]-1.)*p[0]+projection[2]*p[1])));
-                offsets.append(static_cast<float>(original[i].y+
-                    weights[i]*(projection[1]*p[0]+(projection[3]-1.)*p[1])));
-            }
-            auto context=editorContext({grid});
-            context->parameters({parameter});
-            context->keyPoint({key.x,key.y});
-            context->hasExplicitKeyPoint(true);
-            commandSource([&] {return createNativeObject<commands::model::set_deform_binding::SetDeformBindingCommand>(
-                compat::RetainedString::fromStaticLiteral("deform"),offsets,true,false);},[&] {return context;});
-        }
-    }
-}
 }
 Json validateDepthInputs(Json state, Json program, Task task) {
     core::settings::SettingsJsonArray surfaces;
@@ -324,6 +254,92 @@ struct RearHairEnvelope {
     }
 };
 
+// At the temple, a different point on the same cranial section becomes the
+// outline as the head turns. Preserve the painted overlap there while the
+// interior of the fringe rotates on its fitted depth surface.
+struct FringeEnvelope {
+    hair_surface::Shell shell;
+    std::vector<Point3> localMesh;
+    std::map<double,hair_surface::Section> sections;
+
+    std::vector<head_surface::Row> templeCoverage;
+
+    FringeEnvelope(const Json& field,const Json& surface,const Json& program) : shell(hair_surface::decode(field)) {
+        if (const auto rows=program.sourceObjectRef().if_contains("fringe_temple_coverage")) {
+            for (const auto& value : rows->sourceArrayValue()) {
+                const auto row=ngRigNumbers(value);
+                templeCoverage.push_back({row[0],{row[1],row[2]}});
+            }
+        }
+        for (const auto& item : indexNative(surface,"points").sourceArrayValue()) {
+            const auto p=ngRigNumbers(item);
+            const auto q=shell.frame.local({p[0],p[1]});
+            localMesh.push_back({q[0],q[1],p[2]});
+        }
+    }
+
+    compat::Slice<float> offsets(const Json& target,const compat::Slice<double>& projection) {
+        const auto f=ngRigNumbers(indexNative(target,"parent_to_root"));
+        const double det=f[0]*f[4]-f[1]*f[3];
+        enforceNative(std::abs(det)>1e-8,"Fringe grid frame is singular",__LINE__);
+        const auto xs=ngRigNumbers(indexNative(target,"xs")),ys=ngRigNumbers(indexNative(target,"ys"));
+        const double gap=ngRigNumber(indexNative(target,"hair_shell_offset"));
+        const std::span<const double> matrix(projection.data(),projection.size());
+        const auto lateral=[&](Point3 p) {
+            return shell.frame.local(head_surface::project(shell.frame.model(p),matrix))[0];
+        };
+        compat::Slice<float> result;
+        for (auto y : ys) for (auto x : xs) {
+            const Point2 rest{f[0]*x+f[1]*y+f[2],f[3]*x+f[4]*y+f[5]};
+            const auto p=shell.frame.local(rest);
+            auto [it,added]=sections.try_emplace(p[1]);
+            if (added) it->second=hair_surface::sectionAt(p[1],localMesh);
+            const auto& row=it->second;
+            const auto z=shell.depth(rest,true)+gap;
+            auto q=head_surface::project({rest[0],rest[1],z},matrix);
+            if (!row.front.empty() && row.right-row.left>gap) {
+                const double mid=std::midpoint(row.left,row.right);
+                const int side=p[0]<mid ? -1 : 1;
+                const double edge=side<0 ? row.left : row.right;
+                const auto rim=shell.frame.model({edge,p[1],0.});
+                const double rigid=lateral({edge,p[1],shell.depth({rim[0],rim[1]},true)+gap});
+                double extra=0.;
+                // A bang can reveal the curved front of the fringe as it turns.
+                // The posterior half of the skull is not part of that painted strip.
+                for (const auto& vertex : row.front) {
+                    if (side*(vertex[0]-mid)<0.) continue;
+                    const auto sample=shell.frame.model({vertex[0],p[1],0.});
+                    const auto depth=shell.depth({sample[0],sample[1]},true)+gap;
+                    extra=std::max(extra,side*(lateral({vertex[0],p[1],depth})-rigid));
+                }
+                // A continuous painted hairline also covers the skin which
+                // rotates into view. Preserve this overlap only where the
+                // neutral artwork assigns the temple to the bangs.
+                if (!templeCoverage.empty()) {
+                    const double coverage=head_surface::sample(templeCoverage,p[1])[side>0];
+                    double scalp=extra;
+                    if (coverage>0.) for (const auto& vertex : row.front)
+                        scalp=std::max(scalp,side*(lateral({vertex[0],p[1],vertex[1]+gap})-rigid));
+                    extra=std::lerp(extra,scalp,coverage);
+                }
+                // Only bridge a gap the painted fringe's own clearance can cover.
+                // A silhouette point from across the row is not extra hair geometry.
+                const double clearance=std::abs(gap)*std::hypot(matrix[4],matrix[5]);
+                if (extra>0.) extra=clearance*extra/(clearance+extra);
+                const double u=std::clamp((p[0]-mid)/(edge-mid),0.,1.);
+                const double widthFade=head_surface::ease((row.right-row.left)/(12.*gap));
+                const double shift=side*extra*u*u*u*widthFade;
+                q[0]+=shift*shell.frame.tangent[0];
+                q[1]+=shift*shell.frame.tangent[1];
+            }
+            const double dx=q[0]-rest[0],dy=q[1]-rest[1];
+            result.append(static_cast<float>((f[4]*dx-f[1]*dy)/det));
+            result.append(static_cast<float>((f[0]*dy-f[3]*dx)/det));
+        }
+        return result;
+    }
+};
+
 // Every material on the face, including animated facial features, uses this
 // one chart. Visibility of the side of the skull is resolved on the skin.
 struct FaceChart {
@@ -379,11 +395,90 @@ struct FaceChart {
 
 } // namespace
 
+// Translation comes from sampling the parent grid at the neck tip. Only
+// the independent angular component belongs on the editable head origin.
+void fitNeckRoll(PuppetRef puppet, const NodeRef& origin, const std::shared_ptr<ext::nodes::ExDepthRigRoot>& rig,
+                 contracts::Point2 skinTop) {
+    namespace rt = nicxlive::core;
+    using Grid = rt::nodes::GridDeformer;
+    using Scalar = rt::param::ValueParameterBinding;
+    using Field = rt::param::DeformationParameterBinding;
+    using Key = rt::param::Vec2u;
+    using core::math::ngTransformHomogeneousPoint;
+    using core::math::source_matrix::inverse;
+    auto carrier=std::dynamic_pointer_cast<Grid>(origin->parentPtr());
+    enforceNative(carrier && carrier->translateChildren,"Head root must follow its parent grid",__LINE__);
+    std::shared_ptr<ext::nodes::ExDepthBone> neck,head;
+    for (auto bone : rig->depthBones()) {
+        if (bone->boneId.view()=="Neck") neck=bone;
+        if (bone->boneId.view()=="Head") head=bone;
+    }
+    auto roll = puppet->findParameterByName("Face::Roll");
+    auto rotation = roll ? std::dynamic_pointer_cast<Scalar>(roll->getBinding(neck,"transform.r.z")) : nullptr;
+    enforceNative(rotation && head && neck,"Missing head and neck roll sources",__LINE__);
+    for (auto p : puppet->parameters) p->value = p->defaults;
+    puppet->update();
+
+    // Grids with these semantic roles carry the actual painted neck, either
+    // as a separate layer or integrated in the torso. Clothing has zero weight.
+    const auto targets = roll->bindings;
+    auto angle=std::dynamic_pointer_cast<Scalar>(roll->getOrAddBinding(origin,"transform.r.z"));
+    for (unsigned x=0;x<roll->axisPoints[0].size();++x)
+        angle->setValue(Key{x,0},rotation->getValue(Key{x,0}));
+    angle->setInterpolateMode(rotation->interpolateMode());
+    angle->reInterpolate();
+    const auto base=neck->restHead;
+    const double dx=base.x-skinTop[0], dy=base.y-skinTop[1], span=std::hypot(dx,dy);
+    const double radius=.24*std::hypot(head->restTail.x-head->restHead.x,head->restTail.y-head->restHead.y);
+    if (span<1e-4 || radius<1e-4) return;
+    const auto rootMatrix = puppet->root->transform().matrix();
+    const auto toRoot = inverse(rootMatrix);
+    const auto hold=[](double t){t=std::clamp(t,0.,1.);return 1.-t*t*(3.-2.*t);};
+    for (auto b : targets) {
+        auto binding=std::dynamic_pointer_cast<Field>(b);
+        auto grid=std::dynamic_pointer_cast<Grid>(b->getTarget().getResource());
+        if (!binding || !grid) continue;
+        const auto label=grid->getName().view();
+        if (!label.starts_with("AutoRig::")) continue;
+        const bool skin=grid==carrier || label.starts_with("AutoRig::torso/body@") || label.starts_with("AutoRig::torso/neck@");
+        const auto matrix=toRoot * grid->transform().matrix();
+        const auto back=inverse(matrix);
+        const auto vertices=grid->getVertices();
+        for (unsigned x=0;x<roll->axisPoints[0].size();++x) {
+            const Key key{x,0};
+            auto slot=rt::param::cloneBindingValue(binding->getValue(key));
+            if (slot.vertexOffsets.size()!=vertices.size()) throw std::runtime_error("Invalid neck skin grid");
+            const auto angle=rotation->getValue(key);
+            const double cs=std::cos(angle),sn=std::sin(angle);
+            for (std::size_t i=0;i<vertices.size();++i) {
+                const auto v=vertices[i];
+                if (!skin) {slot.vertexOffsets[i]={0,0}; continue;}
+                const auto q=ngTransformHomogeneousPoint(matrix,{v.x,v.y,0});
+                const double ax=q.x-skinTop[0], ay=q.y-skinTop[1];
+                const double weight=hold((ax*dx+ay*dy)/(span*span))*
+                    hold((std::abs(ax*dy-ay*dx)/span-radius)/radius);
+                const double u=q.x-base.x, w=q.y-base.y;
+                const auto local=ngTransformHomogeneousPoint(back,{
+                    static_cast<float>(q.x+weight*((cs-1.)*u-sn*w)),
+                    static_cast<float>(q.y+weight*(sn*u+(cs-1.)*w)),q.z});
+                slot.vertexOffsets[i]={local.x-v.x,local.y-v.y};
+            }
+            binding->setValue(key,slot);
+        }
+        binding->reInterpolate();
+    }
+    puppet->update();
+}
+
 Json bakeAngles(Json state, Json program, Task task) {
     if (stringGet(state, "kind", "humanoid") != "humanoid") return state;
     std::optional<FaceChart> face;
     if (const auto surface=program.sourceObjectRef().if_contains("head_fitted_surface");
         surface && surface->sourceObjectRef().if_contains("painted_rim")) face.emplace(*surface);
+    std::optional<FringeEnvelope> fringe;
+    if (const auto field=program.sourceObjectRef().if_contains("front_hair_shell");
+        face && field && field->sourceObjectRef().if_contains("fringe_depth"))
+        fringe.emplace(*field,indexNative(program,"head_fitted_surface"),program);
     std::optional<RearHairEnvelope> rear;
     std::optional<std::uint32_t> rearGrid;
     if (const auto data=program.sourceObjectRef().if_contains("rear_hair_surface");
@@ -495,14 +590,22 @@ Json bakeAngles(Json state, Json program, Task task) {
                                 " key=(",nativeNumber(x).view(),",",nativeNumber(y).view(),")"});
                         },1587);
                         const auto component=stringGet(target,"reference_component","");
+                        // Adjacent yaw/pitch cells must share a tangent as a lock of
+                        // hair crosses eye level. Preserve the projected key shapes.
+                        if (component=="hair_front" || component.starts_with("hair_side/") ||
+                            target.sourceObjectRef().if_contains("hair_side_shell"))
+                            binding->setInterpolateMode(nicxlive::core::param::InterpolateMode::Cubic);
                         const bool fitFace=bool(face) && component=="face";
+                        const bool fitFringe=fringe && component=="hair_front" &&
+                            target.sourceObjectRef().if_contains("hair_shell_offset");
                         const bool fitRear=rear && rearGrid==grid->getUUID();
-                        if ((fitFace || fitRear) &&
+                        if ((fitFace || fitRear || fitFringe) &&
                             (runtimeIndex.x!=parameter->findClosestKeypoint(parameter->defaults).x ||
                              runtimeIndex.y!=parameter->findClosestKeypoint(parameter->defaults).y)) {
                             compat::Slice<Point2> baked;
                             for (auto p : binding->getValue(runtimeIndex).vertexOffsets) baked.append(Point2{p.x,p.y});
-                            const auto fitted=fitFace ? face->offsets(target,projection) : rear->offsets(target,baked,projection);
+                            const auto fitted=fitFace ? face->offsets(target,projection) :
+                                fitFringe ? fringe->offsets(target,projection) : rear->offsets(target,baked,projection);
                             auto context=editorContext({grid});context->parameters({parameter});
                             context->keyPoint(index);context->hasExplicitKeyPoint(true);
                             commandSource([&] {return createNativeObject<commands::model::set_deform_binding::SetDeformBindingCommand>(
@@ -531,11 +634,6 @@ Json bakeAngles(Json state, Json program, Task task) {
             auto parameter = parameterByName(puppet, name);
             if (name.view()=="Face::Yaw-Pitch") {
                 assignNative(state,"head_draw_order",head_draw_order::apply(state,program,headKeys,puppet,parameter));
-            }
-            if (name.view()=="Face::Roll") {
-                parameter->value=parameter->defaults;
-                puppet->update();
-                bakeSharedNeckRoll(state,puppet,parameter);
             }
             if (name.view()=="Body::Yaw-Pitch") {
                 const auto neck = get(state,"neck_pitch_attachment",Json{});
@@ -614,6 +712,14 @@ Json bakeAngles(Json state, Json program, Task task) {
                 }
             }
             parameter->value = {0, 0}; puppet->update();
+        });
+    }
+    if (const auto top=program.sourceObjectRef().if_contains("neck_roll_top")) {
+        task->runOnMainThread([&] {
+            auto puppet=project::incActivePuppet();
+            auto origin=puppet->findNodeById(uuid(indexNative(indexNative(state,"material_origins"),"Head::Root")));
+            auto rig=std::dynamic_pointer_cast<ext::nodes::ExDepthRigRoot>(puppet->findNodeById(uuid(indexNative(state,"rigRoot"))));
+            fitNeckRoll(puppet,origin,rig,ngRigPoint(*top));
         });
     }
     assignNative(state,"fitted_face_grid",usedFaceEnvelope);

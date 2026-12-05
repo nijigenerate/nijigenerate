@@ -1,11 +1,89 @@
 #include "detail/head_surface_fit.hpp"
 #include "linear.hpp"
+#include <numbers>
 
 namespace nijigenerate::autorig::deterministic::head_surface {
 namespace {
 constexpr auto columns=reference::columns;
 constexpr auto middle=reference::faceColumns/2;
 constexpr std::size_t nasalTop=30, nasalBase=33;
+
+// The painted rim is the boundary of a texture chart, not the widest part
+// of the skull. Continue the forehead around that rim on the same ellipse.
+void roundForehead(std::vector<Point3>& mesh, const FacialFeatures& features) {
+    constexpr auto first=reference::faceFirst;
+    constexpr auto right=reference::faceColumns-1;
+    const auto point=[&](std::size_t row,std::size_t col) -> Point3& {return mesh[row*columns+col];};
+    const double top=point(first,middle)[1];
+    double brow=point(nasalTop,middle)[1];
+    for (const auto& aperture : features.eyeBounds) brow=std::min(brow,aperture[1]);
+    if (features.eyeBounds.empty())
+        brow=std::lerp(top,point(reference::faceLast,middle)[1],reference::eyeY);
+    std::size_t base=first;
+    while (base+1<nasalTop && point(base+1,middle)[1]<=brow) ++base;
+    const double baseY=point(base,middle)[1], front=point(base,middle)[2];
+    if (base<=first+2 || baseY<=top) return;
+    double back=front;
+    for (std::size_t c=right;c<columns;++c) back=std::min(back,point(base,c)[2]);
+    const double depth=(front-back)/2., centerZ=std::midpoint(front,back);
+    if (depth<=1e-6) return;
+    const double firstRadius=std::clamp((point(first,middle)[2]-centerZ)/depth,.20,.85);
+    const double height=(baseY-top)/std::sqrt(1.-firstRadius*firstRadius);
+    const auto radiusAt=[&](double y){
+        const double v=std::clamp((baseY-y)/height,0.,1.);
+        return std::sqrt((1.-v)*(1.+v));
+    };
+    double width=0.;
+    for (std::size_t r=first;r<=base;++r)
+        width=std::max(width,(point(r,right)[0]-point(r,0)[0])/(2.*radiusAt(point(r,middle)[1])));
+    if (width<=1e-6) return;
+    // Reserve an angular interval at the temples for the side of the cranium.
+    width*=1.025;
+    const double firstAngle=std::asin(std::clamp((point(first,right)[0]-point(first,0)[0])/
+        (2.*width*firstRadius),0.,1.));
+    // Fit one cross-section through the anterior half of the dome. Independent
+    // fits at each height can flatten one band and leave a ridge at the next.
+    // Blend the observed arch with an ellipse in log-ratio space; the pole
+    // then has the same depth profile as the neighboring forehead rings.
+    double logRatio=0., totalHeight=0.;
+    for (std::size_t r=first+1;r<base;++r) {
+        const double y=point(r,middle)[1], radius=radiusAt(y);
+        const double u=std::clamp((point(r,right)[0]-point(r,0)[0])/(2.*width*radius),0.,1.);
+        const double t=.5*(1.+std::sqrt(1.-u*u));
+        const double relief=point(r,middle)[2]-std::midpoint(point(r,0)[2],point(r,right)[2]);
+        if (t>=1. || relief<=0.) continue;
+        const double q=std::clamp(1.-relief/(2.*depth*radius),.01,.9999);
+        const double weight=u*u*(y-point(r-1,middle)[1]);
+        logRatio+=weight*std::log(std::clamp(t*(1.-q)/(q*(1.-t)),.22,2.));
+        totalHeight+=weight;
+    }
+    const double depthRatio=totalHeight>0. ? std::exp(.5*logRatio/totalHeight) : 1.;
+    for (std::size_t r=0;r<base;++r) {
+        const bool cap=r<first;
+        const double polar=std::asin(firstRadius)*double(r)/first;
+        const double y=cap ? baseY-height*std::cos(polar) : point(r,middle)[1];
+        const double radius=cap ? std::sin(polar) : radiusAt(y);
+        const double center=std::midpoint(point(cap?first:r,0)[0],point(cap?first:r,right)[0]);
+        const double edge=cap ? std::lerp(std::numbers::pi/2,firstAngle,ease(double(r)/first)) :
+            std::asin(std::clamp((point(r,right)[0]-center)/(width*radius),0.,1.));
+        const double blend=ease((baseY-y)/(.76*(baseY-top)));
+        for (std::size_t c=0;c<columns;++c) {
+            auto& p=point(r,c);
+            double angle;
+            if (c<=right) angle=cap ? std::lerp(-edge,edge,double(c)/right) :
+                std::asin(std::clamp((p[0]-center)/(width*radius),-1.,1.));
+            else angle=std::lerp(edge,2.*std::numbers::pi-edge,double(c-right)/(columns-right));
+            const double t=.5*(1.+std::cos(angle));
+            const double z=t/(t+depthRatio*(1.-t));
+            const Point3 target{center+width*radius*std::sin(angle),y,centerZ+depth*radius*(2.*z-1.)};
+            if (cap || c>right) {
+                p[0]=std::lerp(p[0],target[0],blend);
+                p[1]=std::lerp(p[1],target[1],blend);
+            }
+            p[2]=std::lerp(p[2],target[2],blend);
+        }
+    }
+}
 
 // Minimize changes of curvature along the bridge. Both ends and the nose cap
 // retain their measured positions; differences use the fitted row spacing.
@@ -36,6 +114,171 @@ void fairBridge(std::vector<Point3>& mesh) {
         const auto move=linear::ngRigLeastSquares(matrix,target);
         const double side=std::min(1.,std::min(col,reference::faceColumns-1-col)/4.);
         for (std::size_t i=0;i<5;++i) mesh[(25+i)*columns+col][2]+=side*side*move[i][0];
+    }
+}
+
+// Where the forehead hands off to the eye sockets, the painted temple can
+// spring forward between two recessed sections. That excess depth becomes
+// lateral travel in yaw. Carry the two sections through the brow instead.
+void fairTemples(std::vector<Point3>& mesh, std::span<const EyePatch> eyes) {
+    constexpr auto first=reference::faceFirst;
+    constexpr auto right=reference::faceColumns-1;
+    for (const std::size_t rim : {std::size_t{0},right}) {
+        const auto at=[&](std::size_t row) -> const Point3& {return mesh[row*columns+rim];};
+        const auto& browSide=at(nasalTop);
+        const auto eye=std::ranges::min_element(eyes,{},[&](const EyePatch& e) {
+            return std::abs(e.center[0]-browSide[0]);
+        });
+        if (eye==eyes.end() || eye->vertical[1]<=0.) continue;
+        const double midX=mesh[nasalTop*columns+middle][0];
+        if ((eye->center[0]-midX)*(browSide[0]-midX)<=0.) continue;
+        const double eyeY=eye->center[1], upperEye=eyeY-1./eye->vertical[1];
+        auto upper=first, lower=first;
+        for (auto r=first+1;r<=nasalTop && at(r)[1]<=eyeY;++r) {
+            if (at(r)[1]<upperEye) {
+                if (at(r)[2]<at(upper)[2]) upper=r;
+                lower=r;
+            } else if (at(r)[2]<at(lower)[2]) lower=r;
+        }
+        if (lower<=upper+2) continue;
+        const auto start=at(upper), end=at(lower);
+        if (end[1]<=start[1]) continue;
+        for (auto r=upper+1;r<lower;++r) {
+            const auto edge=at(r);
+            const double t=(edge[1]-start[1])/(end[1]-start[1]);
+            const double limit=std::lerp(start[2],end[2],t*t*(3.-2.*t));
+            const double excess=edge[2]-limit;
+            const double extent=edge[0]-eye->center[0];
+            if (excess<=0. || std::abs(extent)<1e-6) continue;
+            for (std::size_t c=0;c<columns;++c) {
+                auto& p=mesh[r*columns+c];
+                const double weight=c<=right ? ease((p[0]-eye->center[0])/extent) :
+                    1.-ease(double(rim==0 ? columns-c : c-right)/(.5*(columns-right)));
+                p[2]-=weight*excess;
+            }
+        }
+    }
+}
+
+// The painted facial rim need not be convex, but the cranium behind it must
+// support the temple. Compare widths at the same physical depth: successive
+// mesh columns wind around the head at different angles on different rings.
+void supportCranium(std::vector<Point3>& mesh) {
+    constexpr auto rim=reference::faceColumns-1;
+    constexpr auto half=(columns-rim+1)/2;
+    const auto original=mesh;
+    for (const int side : {-1,1}) {
+        const auto col=[&](std::size_t k) {return side>0 ? rim+k : (columns-k)%columns;};
+        for (std::size_t r=1;r<nasalBase;++r) for (std::size_t k=1;k<half;++k) {
+            auto& point=mesh[r*columns+col(k)];
+            std::array<Point2,nasalBase+1> samples{};
+            std::size_t count=0;
+            for (std::size_t row=0;row<=nasalBase;++row) {
+                std::optional<Point2> outer;
+                for (std::size_t j=1;j<=half;++j) {
+                    const auto& a=original[row*columns+col(j-1)];
+                    const auto& b=original[row*columns+col(j)];
+                    const double dz=b[2]-a[2];
+                    if (std::abs(dz)<1e-8) continue;
+                    const double t=(point[2]-a[2])/dz;
+                    if (t<0. || t>1.) continue;
+                    const Point2 hit{std::lerp(a[1],b[1],t),side*std::lerp(a[0],b[0],t)};
+                    if (!outer || hit[1]>(*outer)[1]) outer=hit;
+                }
+                if (outer) samples[count++]=*outer;
+            }
+            // The upper envelope of half-width against height bridges only
+            // inward dips. The facial rim and the occipital midline anchor it.
+            std::sort(samples.begin(),samples.begin()+count,[](const Point2& a,const Point2& b) {
+                return a[0]==b[0] ? a[1]<b[1] : a[0]<b[0];
+            });
+            std::array<Point2,nasalBase+1> hull{};
+            std::size_t n=0;
+            for (std::size_t j=0;j<count;++j) {
+                const auto h=samples[j];
+                if (n && h[0]==hull[n-1][0]) --n; // sorted narrower first
+                while (n>=2) {
+                    const auto a=hull[n-2], b=hull[n-1];
+                    if ((h[1]-b[1])*(b[0]-a[0])<(b[1]-a[1])*(h[0]-b[0])) break;
+                    --n;
+                }
+                hull[n++]=h;
+            }
+            for (std::size_t j=1;j<n;++j) {
+                const auto a=hull[j-1], b=hull[j];
+                if (point[1]<a[0] || point[1]>b[0]) continue;
+                const double t=(point[1]-a[0])/(b[0]-a[0]);
+                const double missing=std::max(0.,std::lerp(a[1],b[1],t)-side*point[0]);
+                point[0]+=side*missing*ease(double(k)/3.)*ease(double(half-k)/2.);
+                break;
+            }
+        }
+    }
+}
+
+// Continue the tangent of the painted forehead around each temple. The
+// frontal vertices fix the drawing; the existing posterior vertices sample
+// the bend, with extra resolution wherever the tangent turns fastest.
+void roundTempleJoin(std::vector<Point3>& mesh,const FacialFeatures& features) {
+    constexpr auto rim=reference::faceColumns-1;
+    constexpr std::size_t span=(columns-rim)/3;
+    static_assert(span>=3);
+    const double noseY=mesh[nasalBase*columns+middle][1];
+    double eyeY=mesh[nasalTop*columns+middle][1];
+    for (const auto& eye : features.eyeBounds) eyeY=std::min(eyeY,.5*(eye[1]+eye[3]));
+    if (eyeY>=noseY) return;
+    const auto angle=[](double x,double z,double u,double w) {
+        return std::atan2(std::abs(x*w-z*u),x*u+z*w);
+    };
+    for (const int side : {-1,1}) {
+        const auto col=[&](int k) {return side>0 ? int(rim)+k : (int(columns)-k)%int(columns);};
+        for (std::size_t row=reference::faceFirst;row<nasalBase;++row) {
+            const auto at=[&](int k)->Point3& {return mesh[row*columns+col(k)];};
+            const auto start=at(0), end=at(span);
+            Point3 u,v,next;
+            for (std::size_t d=0;d<3;++d) {
+                u[d]=start[d]-at(-1)[d];
+                v[d]=at(span+1)[d]-end[d];
+                next[d]=at(1)[d]-start[d];
+            }
+            const double kink=angle(u[0],u[2],next[0],next[2]);
+            const double degrees=180./std::numbers::pi;
+            const double weight=ease((kink*degrees-12.)/26.)*(1.-ease((start[1]-eyeY)/(noseY-eyeY)));
+            const double uLength=std::hypot(u[0],u[2]),vLength=std::hypot(v[0],v[2]);
+            if (weight<=0. || std::min(uLength,vLength)<1e-7) continue;
+            const double handle=.22*std::hypot(end[0]-start[0],end[2]-start[2]);
+            Point3 a,b;
+            for (std::size_t d=0;d<3;++d) {
+                a[d]=start[d]+u[d]*handle/uLength;
+                b[d]=end[d]-v[d]*handle/vLength;
+            }
+            constexpr std::size_t samples=32;
+            std::array<double,samples+1> length{},turn{},progress{};
+            auto previous=u;
+            for (auto& coord : previous) coord*=handle/uLength;
+            for (std::size_t i=1;i<=samples;++i) {
+                const double t=double(i)/samples,s=1.-t;
+                Point3 tangent;
+                for (std::size_t d=0;d<3;++d)
+                    tangent[d]=(a[d]-start[d])*s*s+(b[d]-a[d])*2.*s*t+(end[d]-b[d])*t*t;
+                length[i]=length[i-1]+std::hypot(tangent[0],tangent[2])+std::hypot(previous[0],previous[2]);
+                turn[i]=turn[i-1]+angle(previous[0],previous[2],tangent[0],tangent[2]);
+                previous=tangent;
+            }
+            if (length.back()<1e-7 || turn.back()<1e-7) continue;
+            for (std::size_t i=1;i<=samples;++i)
+                progress[i]=.25*length[i]/length.back()+.75*turn[i]/turn.back();
+            for (std::size_t k=1;k<span;++k) {
+                const double fraction=double(k)/span;
+                const auto i=std::lower_bound(progress.begin()+1,progress.end(),fraction)-progress.begin();
+                const double t=(i-1+(fraction-progress[i-1])/(progress[i]-progress[i-1]))/samples,s=1.-t;
+                auto& vertex=at(k);
+                for (std::size_t d=0;d<3;++d) {
+                    const double point=start[d]*s*s*s+3.*a[d]*s*s*t+3.*b[d]*s*t*t+end[d]*t*t*t;
+                    vertex[d]=std::lerp(vertex[d],point,weight);
+                }
+            }
+        }
     }
 }
 
@@ -95,6 +338,7 @@ void fairCheekRims(std::vector<Point3>& mesh, std::span<const EyePatch> eyes) {
 
 void fitFacialRelief(Fit& surface,const Frame& frame,const FacialFeatures& features,double mouth) {
     auto& mesh=surface.mesh;
+    roundForehead(mesh,features);
     const auto center=[&](std::size_t row){return mesh[row*columns+middle];};
     const auto [xmin,xmax]=std::ranges::minmax_element(mesh,{},[](Point3 p){return p[0];});
     const auto [zmin,zmax]=std::ranges::minmax_element(mesh,{},[](Point3 p){return p[2];});
@@ -150,6 +394,9 @@ void fitFacialRelief(Fit& surface,const Frame& frame,const FacialFeatures& featu
         surface.eyes.push_back(eye);
     }
     fairCheekRims(mesh,surface.eyes);
+    fairTemples(mesh,surface.eyes);
+    supportCranium(mesh);
+    roundTempleJoin(mesh,features);
     if (surface.eyes.empty()) return;
     surface.eyeBaseDepths.reserve(mesh.size());
     for (const auto p : mesh) surface.eyeBaseDepths.push_back(p[2]);
