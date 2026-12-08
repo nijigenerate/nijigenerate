@@ -3,6 +3,7 @@
 #include "depthboneoverlay.hpp"
 #include "onionslice.hpp"
 #include "detail/phobos_stable_part_sort.hpp"
+#include <nijigenerate/viewport/common/package.hpp>
 #include <nijigenerate/viewport/vertex/package.hpp>
 #include <nijigenerate/commands/depth/bone_effective_pivots.hpp>
 #include <nijigenerate/core/dbg.hpp>
@@ -11,7 +12,6 @@
 #include <nijigenerate/core/translation.hpp>
 #include <nijigenerate/core/math/source_matrix_inverse.hpp>
 #include <nijigenerate/core/math/homogeneous.hpp>
-#include <nijigenerate/compat/phobos_float_sort.hpp>
 #include <nijigenerate/compat/switch_error.hpp>
 #include <compat/source_allocator.hpp>
 #include <nijigenerate/ext/nodes/exdepthbone_node.hpp>
@@ -32,7 +32,9 @@
 #include <algorithm>
 #include <bit>
 #include <limits>
+#include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace nijigenerate::viewport::model {
 using namespace nicxlive::core;
@@ -117,14 +119,10 @@ void ModelLayoutViewport::draw(std::shared_ptr<Camera>) {
         } else if (auto path = std::dynamic_pointer_cast<PathDeformer>(node)) {
             const auto drawLines = [](std::shared_ptr<Curve> curve, Mat4 matrix, Vec4 color) {
                 if (!curve || curve->controlPoints().empty()) return;
-                Vec3Array lines;
-                for (int i = 1; i < 100; ++i) {
-                    const auto a = sourceCurvePoint(curve, static_cast<float>((i - 1) / 100.0));
-                    lines.push_back({a.x, a.y, 0});
-                    const auto b = sourceCurvePoint(curve, static_cast<float>(i / 100.0));
-                    lines.push_back({b.x, b.y, 0});
-                }
-                if (!lines.empty()) { inDbgSetBuffer(lines); inDbgDrawLines(color, matrix); }
+                const auto lines = common::ngCreateCurveLineBuffer(
+                    [&](float position) { return sourceCurvePoint(curve, position); });
+                inDbgSetBuffer(lines);
+                inDbgDrawLines(color, matrix);
             };
             const auto previousCurve = path->prevCurve;
             const auto previousTransform = path->transform().matrix();
@@ -135,7 +133,7 @@ void ModelLayoutViewport::draw(std::shared_ptr<Camera>) {
 #if defined(NIJIGENERATE_DEBUG_PATH_DEFORM)
             const auto drawClosest = [](auto closest, Mat4 trans, Vec4 color, bool useDeformation) {
                 if (!closest || closest->empty()) return;
-                Vec3Array lines;
+                std::vector<Vec3> lines;
                 for (auto [target, positions] : *closest) {
                     if (auto deform = std::dynamic_pointer_cast<Deformable>(target)) {
                         const auto inverse = core::math::source_matrix::inverse(trans);
@@ -152,13 +150,13 @@ void ModelLayoutViewport::draw(std::shared_ptr<Camera>) {
                                 auto d = deform->deformation.at(i); v.x += d.x; v.y += d.y;
                             }
                             const auto p = core::math::ngTransformHomogeneousPoint(conv, {v.x, v.y, 0});
-                            lines.append({p.x, p.y, 0});
+                            lines.push_back({p.x, p.y, 0});
                             const auto q = positions.at(i);
-                            lines.append({q.x, q.y, 0});
+                            lines.push_back({q.x, q.y, 0});
                         }
                     }
                 }
-                if (!lines.empty()) { inDbgSetBuffer(lines); inDbgDrawLines(color, trans); }
+                if (!lines.empty()) { inDbgSetBuffer(std::span<const Vec3>(lines)); inDbgDrawLines(color, trans); }
             };
             const auto originalClosest = path->closestPointsOriginal;
             const auto originalTransform = path->transform().matrix();
@@ -168,37 +166,11 @@ void ModelLayoutViewport::draw(std::shared_ptr<Camera>) {
             drawClosest(deformedClosest, closestTransform, {0.5f, 1, 0.5f, 1}, true);
 #endif
         } else if (auto grid = std::dynamic_pointer_cast<GridDeformer>(node)) {
-            const auto baseVerts = grid->getVertices();
-            if (baseVerts.size() >= 4) {
-                const auto points = baseVerts.toArray();
-                auto xs = detail::allocatePartSortMemory([&] { return std::vector<float>(points.size()); });
-                for (std::size_t i = 0; i < points.size(); ++i) xs[i] = points[i].x;
-                auto ys = detail::allocatePartSortMemory([&] { return std::vector<float>(points.size()); });
-                for (std::size_t i = 0; i < points.size(); ++i) ys[i] = points[i].y;
-                compat::phobos_float_sort::sort(xs); compat::phobos_float_sort::sort(ys);
-                xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
-                ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
-                const auto cols = xs.size(), rows = ys.size();
-                const bool haveDeform = grid->deformation.size() == baseVerts.size();
-                if (cols >= 2 && rows >= 2 && cols * rows == baseVerts.size()) {
-                    Vec3Array lines;
-                    for (std::size_t y = 0; y < rows; ++y) for (std::size_t x = 0; x < cols; ++x) {
-                        const auto index = y * cols + x;
-                        auto start = points[index];
-                        if (haveDeform) start = start + grid->deformation[index].toVector();
-                        if (x + 1 < cols) {
-                            auto right = points[index + 1];
-                            if (haveDeform) right = right + grid->deformation[index + 1].toVector();
-                            lines.push_back({start.x, start.y, 0}); lines.push_back({right.x, right.y, 0});
-                        }
-                        if (y + 1 < rows) {
-                            auto down = points[index + cols];
-                            if (haveDeform) down = down + grid->deformation[index + cols].toVector();
-                            lines.push_back({start.x, start.y, 0}); lines.push_back({down.x, down.y, 0});
-                        }
-                    }
-                    if (!lines.empty()) { inDbgSetBuffer(lines); inDbgDrawLines({0.5f, 0.5f, 0.5f, 1}, grid->transform().matrix()); }
-                }
+            const auto lines = common::ngCreateGridLineBuffer(grid->cols(), grid->rows(),
+                grid->getVertices(), grid->deformation);
+            if (!lines.empty()) {
+                inDbgSetBuffer(lines);
+                inDbgDrawLines({0.5f, 0.5f, 0.5f, 1}, grid->transform().matrix());
             }
         }
         if (auto driver = std::dynamic_pointer_cast<Driver>(node)) driver->drawDebug();

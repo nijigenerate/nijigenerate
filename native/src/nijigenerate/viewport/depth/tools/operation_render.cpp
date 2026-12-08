@@ -33,7 +33,7 @@ void drawDepthPoint(DepthEditorHandle editor, Vec2 local, float depth, DepthCame
     drawDepthPoint(point.point, color, point.size);
 }
 void drawDepthLinePoints(Vec2 p0, Vec2 p1, Vec4 color, float width) {
-    Vec3Array points; points.append({p0.x, p0.y, 0}); points.append({p1.x, p1.y, 0});
+    const Vec3Array points{{p0.x, p0.y, 0}, {p1.x, p1.y, 0}};
     dbg::inDbgSetBuffer(points); dbg::inDbgLineWidth(width); dbg::inDbgDrawLines(color); dbg::inDbgLineWidth(1);
 }
 void drawDepthLine(DepthEditorHandle editor, Vec2 p0, Vec2 p1, DepthCamera3D& camera, Vec4 color, float width) {
@@ -44,28 +44,33 @@ void drawDepthLine(DepthEditorHandle editor, Vec2 p0, Vec2 p1, DepthCamera3D& ca
 }
 void drawDepthPolyline(Vec3Array points, Vec4 color, float width) {
     if (points.size() < 2) return;
-    Vec3Array lines;
+    Vec3Array lines((points.size() - 1) * 2);
     for (std::size_t i = 0; i < points.size() - 1; ++i) {
-        lines.append(points[i].toVector()); lines.append(points[i + 1].toVector());
+        lines.set(i * 2, points.at(i));
+        lines.set(i * 2 + 1, points.at(i + 1));
     }
     dbg::inDbgSetBuffer(lines); dbg::inDbgLineWidth(width); dbg::inDbgDrawLines(color); dbg::inDbgLineWidth(1);
 }
 void drawDepthRingCurve(DepthEditorHandle editor, std::shared_ptr<DepthRingOperation> operation,
     DepthCamera3D& camera, bool backSide, Vec4 color, float width) {
-    Vec3Array points;
-    for (int i = 0; i <= 48; ++i) {
-        const auto point = ringCurvePoint(editor, operation, float(i) / 48, backSide, camera);
-        points.append({point.x, point.y, 0});
+    constexpr std::size_t segments = 48;
+    Vec3Array points(segments + 1);
+    for (std::size_t i = 0; i <= segments; ++i) {
+        const auto point = ringCurvePoint(editor, operation, float(i) / segments, backSide, camera);
+        points.set(i, {point.x, point.y, 0});
     }
     drawDepthPolyline(points, color, width);
 }
 void drawDepthEllipse(DepthEditorHandle editor, Vec2 center, float radiusX, float radiusY, float angle,
     float depth, DepthCamera3D& camera, Vec4 color, float width) {
-    Vec3Array points;
     const auto renderer = std::allocate_shared<DepthTargetRenderer>(SourceAllocator<DepthTargetRenderer>{});
     if (!editor) actions::node::detail::failActionObjectReference();
-    for (auto line : renderer->buildEllipseLines(center, radiusX, radiusY, angle, depth, editor->depthDisplayScale(), camera)) {
-        points.append({line.p0.x, line.p0.y, 0}); points.append({line.p1.x, line.p1.y, 0});
+    const auto lines = renderer->buildEllipseLines(center, radiusX, radiusY, angle, depth, editor->depthDisplayScale(), camera);
+    Vec3Array points(lines.size() * 2);
+    std::size_t endpoint = 0;
+    for (auto line : lines) {
+        points.set(endpoint++, {line.p0.x, line.p0.y, 0});
+        points.set(endpoint++, {line.p1.x, line.p1.y, 0});
     }
     dbg::inDbgSetBuffer(points); dbg::inDbgLineWidth(width); dbg::inDbgDrawLines(color); dbg::inDbgLineWidth(1);
 }

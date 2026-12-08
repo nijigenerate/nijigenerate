@@ -320,12 +320,15 @@ inline void resize(core::math::mesh::MeshVertexArray& array, std::uint64_t size)
 template<class Vertices> void drawPointSubset(Vertices subset, nicxlive::core::math::Vec4 color,
     nicxlive::core::math::Mat4 trans = nicxlive::core::math::Mat4::identity(), float size = 6) {
     if (subset.empty()) return;
-    nicxlive::core::math::Vec3Array points;
+    std::size_t count = 0;
+    for (auto vertex : subset) if (toBool(vertex)) ++count;
+    nicxlive::core::math::Vec3Array points(count);
+    std::size_t index = 0;
     for (auto vertex : subset) if (toBool(vertex)) {
         // Source .position also resolves the imported core.math.vertex UFCS
         // overload for Vec2/vecv; use that one canonical provider.
         const auto position = core::math::vertex::position(vertex);
-        points.append({position.x, position.y, 0});
+        points.set(index++, {position.x, position.y, 0});
     }
     core::dbg::inDbgSetBuffer(points);
     core::dbg::inDbgPointsSize(size);

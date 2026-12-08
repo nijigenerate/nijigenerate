@@ -311,9 +311,15 @@ void GridTool::draw(base::CameraRef, EditorRef editor) {
         const float left = std::min(dragOrigin.x, dragEnd.x), bottom = std::min(dragOrigin.y, dragEnd.y);
         const float right = std::max(dragOrigin.x, dragEnd.x), top = std::max(dragOrigin.y, dragEnd.y);
         const auto divisor = std::bit_cast<std::int32_t>(std::bit_cast<std::uint32_t>(numCut) - 1u);
+        if (numCut <= 0) return;
+        lines.resize(static_cast<std::size_t>(numCut) * 4);
         for (std::int32_t i = 0; i < numCut; ++i) {
             const float y = bottom + (top - bottom) * i / divisor, x = left + (right - left) * i / divisor;
-            lines.append({left, y, 0}); lines.append({right, y, 0}); lines.append({x, bottom, 0}); lines.append({x, top, 0});
+            const auto endpoint = static_cast<std::size_t>(i) * 4;
+            lines.set(endpoint, {left, y, 0});
+            lines.set(endpoint + 1, {right, y, 0});
+            lines.set(endpoint + 2, {x, bottom, 0});
+            lines.set(endpoint + 3, {x, top, 0});
         }
     } else {
         if (compat::ngRequireObject(mesh)->axes.size() != 2) return;
@@ -323,10 +329,16 @@ void GridTool::draw(base::CameraRef, EditorRef editor) {
         const float bottom=sourceAt(compat::ngRequireObject(mesh)->axes[0],0,477);
         const auto& topAxis=compat::ngRequireObject(mesh)->axes[0];
         const float top=sourceAt(topAxis,topAxis.size()-1,478);
-        const auto ys=compat::ngRequireObject(mesh)->axes[0];
-        for (float y : ys) { lines.append({left, y, 0}); lines.append({right, y, 0}); }
-        const auto xs=compat::ngRequireObject(mesh)->axes[1];
-        for (float x : xs) { lines.append({x, bottom, 0}); lines.append({x, top, 0}); }
+        lines.resize((topAxis.size() + rightAxis.size()) * 2);
+        std::size_t endpoint = 0;
+        for (float y : topAxis) {
+            lines.set(endpoint++, {left, y, 0});
+            lines.set(endpoint++, {right, y, 0});
+        }
+        for (float x : rightAxis) {
+            lines.set(endpoint++, {x, bottom, 0});
+            lines.set(endpoint++, {x, top, 0});
+        }
     }
     if (!lines.empty()) {
         core::dbg::inDbgSetBuffer(lines);

@@ -15,6 +15,7 @@
 #include <nodes/path_deformer.hpp>
 #include <nodes/grid_deformer.hpp>
 #include <nodes/curve.hpp>
+#include <algorithm>
 #include <bit>
 #include <tuple>
 #include <functional>
@@ -182,12 +183,11 @@ void IncMeshEditorOneFor<T, mode>::draw(CameraRef camera) {
     const auto keepAlive = shared_from_this();
     const auto trans = Mat4::identity();
     using common::mesheditor::operations::impl::drawPointSubset;
-    Vec3Array points;
-    points.append({0, 0, 0});
-    inDbgSetBuffer(points);
+    const Vec3Array origin(nicxlive::core::math::Vec3{0, 0, 0});
+    inDbgSetBuffer(origin);
     inDbgPointsSize(10); inDbgDrawPoints({0, 0, 0, 1}, trans);
     inDbgPointsSize(6); inDbgDrawPoints({0.5f, 1, 0.5f, 1}, trans);
-    points.resize(vertices.size());
+    Vec3Array points(vertices.size());
     const auto pointCount = vertices.size();
     for (std::size_t i = 0; i < pointCount; ++i) {
         const auto point = compat::ngRequireObject(vertices[i])->position;
@@ -209,14 +209,9 @@ void IncMeshEditorOneFor<T, mode>::draw(CameraRef camera) {
                 return compat::ngRequireObject(curve)->point(position);
             };
             if (!compat::ngRequireObject(curve)->controlPoints().empty()) {
-                Vec3Array lines;
-                for (int i = 1; i < 100; ++i) {
-                    const auto a = sourcePoint(static_cast<float>((i - 1) / 100.0));
-                    lines.append({a.x, a.y, 0});
-                    const auto b = sourcePoint(static_cast<float>(i / 100.0));
-                    lines.append({b.x, b.y, 0});
-                }
-                if (!lines.empty()) { inDbgSetBuffer(lines); inDbgDrawLines(color, trans); }
+                const auto lines = common::ngCreateCurveLineBuffer(sourcePoint);
+                inDbgSetBuffer(lines);
+                inDbgDrawLines(color, trans);
             }
         } else if (std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(target)) {
             const auto input = vertices;
@@ -226,36 +221,15 @@ void IncMeshEditorOneFor<T, mode>::draw(CameraRef camera) {
             Vec2Array base;
             base.assign(positionsAoS);
             if (base.size() >= 4) {
-                const auto aos = base.toArray();
-                auto xs = detail::allocateBytes([&] { return std::vector<float>(aos.size()); });
-                for (std::size_t i = 0; i < aos.size(); ++i) xs[i] = aos[i].x;
-                auto ys = detail::allocateBytes([&] { return std::vector<float>(aos.size()); });
-                for (std::size_t i = 0; i < aos.size(); ++i) ys[i] = aos[i].y;
+                auto xs = detail::allocateBytes([&] { return std::vector<float>(positionsAoS.size()); });
+                for (std::size_t i = 0; i < positionsAoS.size(); ++i) xs[i] = positionsAoS[i].x;
+                auto ys = detail::allocateBytes([&] { return std::vector<float>(positionsAoS.size()); });
+                for (std::size_t i = 0; i < positionsAoS.size(); ++i) ys[i] = positionsAoS[i].y;
                 compat::phobos_float_sort::sort(xs); compat::phobos_float_sort::sort(ys);
-                const auto uniq = [](std::vector<float>& values) {
-                    std::vector<float> result;
-                    for (float value : values) if (result.empty() || !(result.back() == value))
-                        detail::allocateBytes([&] { result.push_back(value); });
-                    values = std::move(result);
-                };
-                uniq(xs); uniq(ys);
-                const auto columns = xs.size(), rows = ys.size();
-                if (columns >= 2 && rows >= 2 && columns * rows == base.size()) {
-                    Vec3Array lines;
-                    for (std::size_t y = 0; y < rows; ++y) for (std::size_t x = 0; x < columns; ++x) {
-                        const auto index = y * columns + x;
-                        const auto point = aos[index];
-                        if (x + 1 < columns) {
-                            const auto right = aos[index + 1];
-                            lines.append({point.x, point.y, 0}); lines.append({right.x, right.y, 0});
-                        }
-                        if (y + 1 < rows) {
-                            const auto down = aos[index + columns];
-                            lines.append({point.x, point.y, 0}); lines.append({down.x, down.y, 0});
-                        }
-                    }
-                    if (!lines.empty()) { inDbgSetBuffer(lines); inDbgDrawLines(edgeColor, trans); }
-                }
+                xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+                ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+                const auto lines = common::ngCreateGridLineBuffer(xs.size(), ys.size(), base);
+                if (!lines.empty()) { inDbgSetBuffer(lines); inDbgDrawLines(edgeColor, trans); }
             }
         }
         inDbgSetBuffer(points);

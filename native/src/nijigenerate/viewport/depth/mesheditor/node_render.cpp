@@ -217,9 +217,12 @@ void DepthMeshEditorOne::draw(std::shared_ptr<nicxlive::core::math::Camera> view
         destination = source.duplicate();
     }
     compat::ngRequireObject(renderer)->draw(targetTexture, mesh.positions, mesh.uvs, mesh.indices, viewportCamera);
-    nicxlive::core::math::Vec3Array lines;
-    for (const auto line : compat::ngRequireObject(targetRenderer)->buildGridLines(vertices, mesh.positions)) {
-        lines.append({line.p0.x, line.p0.y, 0}); lines.append({line.p1.x, line.p1.y, 0});
+    const auto gridLines = compat::ngRequireObject(targetRenderer)->buildGridLines(vertices, mesh.positions);
+    nicxlive::core::math::Vec3Array lines(gridLines.size() * 2);
+    std::size_t endpoint = 0;
+    for (const auto line : gridLines) {
+        lines.set(endpoint++, {line.p0.x, line.p0.y, 0});
+        lines.set(endpoint++, {line.p1.x, line.p1.y, 0});
     }
     if (lines.size()) {
         core::dbg::inDbgSetBuffer(lines); core::dbg::inDbgDrawLines({.55f, .55f, .55f, .7f});

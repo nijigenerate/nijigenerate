@@ -19,10 +19,9 @@ void IncMesh::drawPoints(Mat4 transform, Vec4 color, Markers markers) {
     core::dbg::inDbgPointsSize(10);
     core::dbg::inDbgDrawPoints({0, 0, 0, 1}, transform);
     for (auto marker : markers) {
-        Vec3Array selected;
-        for (const auto index : marker.first) {
-            selected.push_back(points_[static_cast<std::size_t>(index)].toVector());
-        }
+        Vec3Array selected(marker.first.size());
+        for (std::size_t i = 0; i < marker.first.size(); ++i)
+            selected.set(i, points_[static_cast<std::size_t>(marker.first[i])].toVector());
         core::dbg::inDbgSetBuffer(selected);
         core::dbg::inDbgPointsSize(10);
         core::dbg::inDbgDrawPoints(marker.second, transform);
@@ -34,14 +33,16 @@ void IncMesh::drawPoints(Mat4 transform, Vec4 color, Markers markers) {
 void IncMesh::drawPointSubset(MeshVertexArray subset, Vec4 color, Mat4 transform, float size) {
     [[maybe_unused]] const auto receiverLifetime = weak_from_this().lock();
     if (subset.empty()) return;
-    Vec3Array points;
-    for (auto* vertex : subset) if (vertex) points.push_back(point3(vertex->position));
+    std::size_t count = 0;
+    for (auto* vertex : subset) if (vertex) ++count;
+    Vec3Array points(count);
+    std::size_t index = 0;
+    for (auto* vertex : subset) if (vertex) points.set(index++, point3(vertex->position));
     core::dbg::inDbgSetBuffer(points); core::dbg::inDbgPointsSize(size); core::dbg::inDbgDrawPoints(color, transform);
 }
 void IncMesh::drawPoint(Vec2 point, Vec4 color, Mat4 transform, float size) {
     [[maybe_unused]] const auto receiverLifetime = weak_from_this().lock();
-    Vec3Array points;
-    points.push_back(point3(point));
+    const Vec3Array points(point3(point));
     core::dbg::inDbgSetBuffer(points); core::dbg::inDbgPointsSize(size); core::dbg::inDbgDrawPoints(color, transform);
 }
 void IncMesh::draw(Mat4 transform, Vec4 vertexColor, Vec4 edgeColor, Markers markers) {

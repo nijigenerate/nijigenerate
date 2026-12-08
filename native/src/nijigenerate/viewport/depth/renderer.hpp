@@ -12,6 +12,8 @@
 #include <new>
 #include <source_location>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 #include <math/types.hpp>
 #include "nijigenerate/compat/slice.hpp"
@@ -83,10 +85,13 @@ inline compat::Slice<DepthTargetRenderLine> buildRenderGridLines(
     compat::Slice<nicxlive::core::math::Vec2> vertices, compat::Slice<nicxlive::core::math::Vec2> projected) {
     compat::Slice<DepthTargetRenderLine> lines;
     if (vertices.empty() || projected.size() != vertices.size()) return lines;
-    compat::Slice<float> xs, ys;
-    for (auto vertex : vertices) { xs.append(vertex.x); ys.append(vertex.y); }
-    xs = sortedUniqueFloats(xs);
-    ys = sortedUniqueFloats(ys);
+    std::vector<float> xValues(vertices.size()), yValues(vertices.size());
+    for (std::size_t i = 0; i < vertices.size(); ++i) {
+        xValues[i] = vertices[i].x;
+        yValues[i] = vertices[i].y;
+    }
+    const auto xs = sortedUniqueFloats(compat::Slice<float>(std::move(xValues)));
+    const auto ys = sortedUniqueFloats(compat::Slice<float>(std::move(yValues)));
     if (xs.size() < 2 || ys.size() < 2 || xs.size() * ys.size() != vertices.size()) return lines;
     struct UlongHash {
         std::size_t operator()(std::uint64_t value) const noexcept {
@@ -109,11 +114,13 @@ inline compat::Slice<DepthTargetRenderLine> buildRenderGridLines(
             throw compat::ngStaticError<compat::OutOfMemoryError>(std::source_location::current());
         }
     }
+    std::vector<DepthTargetRenderLine> segments;
+    segments.reserve(ys.size() * (xs.size() - 1) + xs.size() * (ys.size() - 1));
     const auto appendLine = [&](std::uint64_t key0, std::uint64_t key1) {
         const auto p0 = lookup.find(key0), p1 = lookup.find(key1);
         if (p0 == lookup.end() || p1 == lookup.end()) return;
         if (p0->second >= projected.size() || p1->second >= projected.size()) return;
-        lines.append(DepthTargetRenderLine{projected[p0->second], projected[p1->second]});
+        segments.push_back({projected[p0->second], projected[p1->second]});
     };
     for (std::size_t y = 0; y < ys.size(); ++y)
         for (std::size_t x = 0; x < xs.size() - 1; ++x)
@@ -121,7 +128,7 @@ inline compat::Slice<DepthTargetRenderLine> buildRenderGridLines(
     for (std::size_t x = 0; x < xs.size(); ++x)
         for (std::size_t y = 0; y < ys.size() - 1; ++y)
             appendLine(y * xs.size() + x, (y + 1) * xs.size() + x);
-    return lines;
+    return compat::Slice<DepthTargetRenderLine>(std::move(segments));
 }
 inline DepthTargetRenderMesh buildRenderMesh(compat::Slice<nicxlive::core::math::Vec2> vertices,
     compat::ConstSlice<float> depths, compat::Slice<std::uint16_t> indices,

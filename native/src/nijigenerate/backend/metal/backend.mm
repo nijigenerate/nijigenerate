@@ -1080,11 +1080,14 @@ void Backend::uploadDebugBuffer(core::math::Vec3Array positions,core::common::Sh
 void Backend::drawDebugPoints(const Vec4& color,const Mat4& matrix) {
   const auto width=float(p->target->width), height=float(p->target->height);
   std::vector<Vec3> vertices; std::vector<uint32_t> indices;
+  constexpr uint32_t segments=16;
+  const auto pointCount=p->debugIndices.empty()?p->debugPositions.size():p->debugIndices.size();
+  vertices.reserve(pointCount*(segments+1));
+  indices.reserve(pointCount*segments*3);
   auto point=[&](size_t i) {
     if(i>=p->debugPositions.size()) throw std::out_of_range("Debug point index");
     auto v=transformClip(matrix,p->debugPositions[i]);
     const auto base=uint32_t(vertices.size()); vertices.push_back(v);
-    constexpr uint32_t segments=16;
     for(uint32_t n=0;n<segments;++n) {
       auto a=float(n)*6.28318530718f/segments;
       vertices.push_back({v.x+std::cos(a)*p->pointSize/width,v.y+std::sin(a)*p->pointSize/height,v.z});
@@ -1098,6 +1101,9 @@ void Backend::drawDebugPoints(const Vec4& color,const Mat4& matrix) {
 void Backend::drawDebugLines(const Vec4& color,const Mat4& matrix) {
   const auto width=float(p->target->width),height=float(p->target->height);
   std::vector<Vec3> vertices; std::vector<uint32_t> indices;
+  const auto lineCount=(p->debugIndices.empty()?p->debugPositions.size():p->debugIndices.size())/2;
+  vertices.reserve(lineCount*4);
+  indices.reserve(lineCount*6);
   auto line=[&](size_t a,size_t b) {
     if(a>=p->debugPositions.size() || b>=p->debugPositions.size()) throw std::out_of_range("Debug line index");
     auto v=transformClip(matrix,p->debugPositions[a]),w=transformClip(matrix,p->debugPositions[b]);

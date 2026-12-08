@@ -19,7 +19,6 @@
 
 namespace nijigenerate::viewport::depth::draw {
 using nicxlive::core::math::Vec2;
-using nicxlive::core::math::Vec3;
 using nicxlive::core::math::Vec4;
 using nicxlive::core::math::Vec3Array;
 using CameraRef = std::shared_ptr<nicxlive::core::math::Camera>;
@@ -37,19 +36,20 @@ compat::RetainedString labelAreaId(std::size_t index) {
 }
 }
 Vec3Array DepthDrawViewport::toLineBuffer(compat::Slice<DepthTargetRenderLine> lines) {
-    Vec3Array points;
+    Vec3Array points(lines.size() * 2);
+    std::size_t endpoint = 0;
     for (auto line : lines) {
-        points.append(Vec3(line.p0.x, line.p0.y, 0.0f));
-        points.append(Vec3(line.p1.x, line.p1.y, 0.0f));
+        points.set(endpoint++, {line.p0.x, line.p0.y, 0.0f});
+        points.set(endpoint++, {line.p1.x, line.p1.y, 0.0f});
     }
     return points;
 }
 
 Vec3Array DepthDrawViewport::toPointBuffer(compat::Slice<DepthTargetRenderPoint> points) {
-    Vec3Array buffer;
-    for (auto point : points) {
-        buffer.append(Vec3(point.point.x, point.point.y, 0.0f));
-    }
+    Vec3Array buffer(points.size());
+    std::size_t index = 0;
+    for (auto point : points)
+        buffer.set(index++, {point.point.x, point.point.y, 0.0f});
     return buffer;
 }
 

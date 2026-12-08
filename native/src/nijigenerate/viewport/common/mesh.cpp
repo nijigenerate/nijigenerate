@@ -8,6 +8,7 @@
 #include <nijigenerate/compat/throwable.hpp>
 #include <common/resource_key_map.hpp>
 #include <common/object_key_policy.hpp>
+#include <algorithm>
 #include <functional>
 #include <limits>
 #include <new>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
+#include <vector>
 #if defined(NG_DEBUG_DELAUNAY)
 #include <nijigenerate/compat/phobos_stdio.hpp>
 #endif
@@ -267,41 +269,37 @@ MeshData IncMesh::mExport() {
     return *newData;
 }
 void IncMesh::regen() {
-    points_.resize(0);
-    for (auto* vertex : vertices) points_.push_back(point3(vertex->position));
+    points_.resize(vertices.size());
+    for (std::size_t i = 0; i < vertices.size(); ++i)
+        points_.set(i, point3(vertices[i]->position));
 }
 void IncMesh::regenConnections() {
-    lines_.resize(0);
     wlines_.resize(0);
+    std::size_t connectionCount = 0;
+    for (const auto* vertex : vertices) connectionCount += vertex->connections.size();
+    std::vector<Vec3> endpoints;
+    endpoints.reserve(connectionCount * 2);
     MeshPointerMap<bool> visited;
-    MeshVertexArray stack;
-    [[maybe_unused]] const auto recurseLines = [&](auto&& self, MeshVertex* current) -> void {
-        visited[current] = true;
-        for (auto* connection : current->connections) if (!visited.contains(connection)) {
-            lines_.push_back(point3(current->position));
-            lines_.push_back(point3(connection->position));
-        }
-        for (auto* connection : current->connections)
-            if (!visited.contains(connection)) self(self, connection);
-    };
-    for (std::size_t i = vertices.size(); i > 0; --i)
-        if (!visited.contains(vertices[i - 1])) stack.append(vertices[i - 1]);
+    std::vector<MeshVertex*> stack;
+    stack.reserve(vertices.size());
+    for (std::size_t i = vertices.size(); i > 0; --i) stack.push_back(vertices[i - 1]);
     while (!stack.empty()) {
-        auto* current = stack[stack.size() - 1];
+        auto* current = stack.back();
         const auto retained = core::math::mesh::ngTryRetainMeshVertex(current);
-        stack.resize(stack.size() - 1);
+        stack.pop_back();
         visited[current] = true;
         for (auto* connection : current->connections) {
             if (!visited.contains(connection)) {
-                lines_.push_back(point3(current->position));
-                lines_.push_back(point3(connection->position));
+                endpoints.push_back(point3(current->position));
+                endpoints.push_back(point3(connection->position));
             }
         }
         for (std::size_t i = current->connections.size(); i > 0; --i) {
             auto* connection = current->connections[i - 1];
-            if (!visited.contains(connection)) stack.append(connection);
+            if (!visited.contains(connection)) stack.push_back(connection);
         }
     }
+    lines_.assign(endpoints);
 }
 std::size_t IncMesh::getEdgeCount() {
     [[maybe_unused]] const auto receiverLifetime = weak_from_this().lock();

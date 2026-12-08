@@ -19,29 +19,13 @@
 #include <nodes/path_deformer.hpp>
 #include <nodes/grid_deformer.hpp>
 #include <nodes/curve.hpp>
-#include <nijigenerate/compat/phobos_float_sort.hpp>
-#include <nijigenerate/compat/out_of_memory_error.hpp>
 #include <algorithm>
 #include <cmath>
-#include <new>
-#include <source_location>
-#include <stdexcept>
 #include <tuple>
 #include <utility>
 
 namespace nijigenerate::viewport::model::mesheditor::deformable {
 using namespace core::dbg;
-namespace detail {
-template<class Operation> decltype(auto) allocateBytes(Operation&& operation) {
-    try {
-        return std::forward<Operation>(operation)();
-    } catch (const std::bad_alloc&) {
-        throw compat::ngStaticError<compat::OutOfMemoryError>(std::source_location::current());
-    } catch (const std::length_error&) {
-        throw compat::ngStaticError<compat::OutOfMemoryError>(std::source_location::current());
-    }
-}
-}
 template<class T, project::EditMode mode>
 requires (mode == project::EditMode::ModelEdit &&
     std::same_as<T, std::remove_cv_t<T>> &&
@@ -248,12 +232,11 @@ public:
         updateTarget();
         const auto trans = transform;
         using common::mesheditor::operations::impl::drawPointSubset;
-        Vec3Array points;
-        points.append({0, 0, 0});
-        inDbgSetBuffer(points);
+        const Vec3Array origin(nicxlive::core::math::Vec3{0, 0, 0});
+        inDbgSetBuffer(origin);
         inDbgPointsSize(10); inDbgDrawPoints({0, 0, 0, 1}, trans);
         inDbgPointsSize(6); inDbgDrawPoints({0.5f, 1, 0.5f, 1}, trans);
-        points.resize(inputVertices.size());
+        Vec3Array points(inputVertices.size());
         for (std::size_t i = 0; i < inputVertices.size(); ++i) {
             const auto p = inputVertices[i].toVector(); points.set(i, {p.x, p.y, 0});
         }
@@ -267,56 +250,14 @@ public:
                     return compat::ngRequireObject(curve)->point(position);
                 };
                 if (!compat::ngRequireObject(curve)->controlPoints().empty()) {
-                    Vec3Array lines;
-                    for (int i = 1; i < 100; ++i) {
-                        const auto a = sourcePoint(static_cast<float>((i - 1) / 100.0));
-                        lines.append({a.x, a.y, 0});
-                        const auto b = sourcePoint(static_cast<float>(i / 100.0));
-                        lines.append({b.x, b.y, 0});
-                    }
-                    if (!lines.empty()) { inDbgSetBuffer(lines); inDbgDrawLines(curveColor, trans); }
+                    const auto lines = common::ngCreateCurveLineBuffer(sourcePoint);
+                    inDbgSetBuffer(lines);
+                    inDbgDrawLines(curveColor, trans);
                 }
             } else if (auto grid = std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(target)) {
-                const auto base = grid->getVertices();
-                if (base.size() >= 4) {
-                    const auto aos = base.toArray();
-                    auto xs = detail::allocateBytes([&] { return std::vector<float>(aos.size()); });
-                    for (std::size_t i = 0; i < aos.size(); ++i) xs[i] = aos[i].x;
-                    auto ys = detail::allocateBytes([&] { return std::vector<float>(aos.size()); });
-                    for (std::size_t i = 0; i < aos.size(); ++i) ys[i] = aos[i].y;
-                    compat::phobos_float_sort::sort(xs); compat::phobos_float_sort::sort(ys);
-                    const auto uniq = [](std::vector<float>& values) {
-                        std::vector<float> result;
-                        for (float value : values)
-                            if (result.empty() || !(result.back() == value))
-                                detail::allocateBytes([&] { result.push_back(value); });
-                        values = std::move(result);
-                    };
-                    uniq(xs); uniq(ys);
-                    const auto cols = xs.size(), rows = ys.size();
-                    if (cols >= 2 && rows >= 2 && cols * rows == base.size()) {
-                        Vec3Array lines;
-                        const bool haveDeform = grid->deformation.size() == base.size();
-                        const auto point = [&](std::size_t i) {
-                            auto p = aos[i];
-                            if (haveDeform) { auto d = grid->deformation[i].toVector(); p.x += d.x; p.y += d.y; }
-                            return nicxlive::core::math::Vec3{p.x, p.y, 0};
-                        };
-                        for (std::size_t y = 0; y < rows; ++y) for (std::size_t x = 0; x < cols; ++x) {
-                            const auto i = y * cols + x;
-                            const auto start = point(i);
-                            if (x + 1 < cols) {
-                                const auto right = point(i + 1);
-                                lines.append(start); lines.append(right);
-                            }
-                            if (y + 1 < rows) {
-                                const auto down = point(i + cols);
-                                lines.append(start); lines.append(down);
-                            }
-                        }
-                        if (!lines.empty()) { inDbgSetBuffer(lines); inDbgDrawLines(edgeColor, trans); }
-                    }
-                }
+                const auto lines = common::ngCreateGridLineBuffer(grid->cols(), grid->rows(),
+                    grid->getVertices(), grid->deformation);
+                if (!lines.empty()) { inDbgSetBuffer(lines); inDbgDrawLines(edgeColor, trans); }
             }
             inDbgSetBuffer(points);
             inDbgPointsSize(10); inDbgDrawPoints({0, 0, 0, 1}, trans);
