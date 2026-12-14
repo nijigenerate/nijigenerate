@@ -4,9 +4,12 @@
 
 ## セッションの作成
 
-リポジトリのルートから実行する。Python 3（Pillow を含む）、C++版のnjcとnijigenerate、FFmpeg（libx264・drawtext対応）を使用する。ネイティブの比較レンダラーは既存のMetalビルドに追加している。構成済みのビルドディレクトリを `BUILD_DIR` に指定する。
+リポジトリのルートから実行する。Python 3.10 以降、C++版のnjcとnijigenerate、FFmpeg（libx264・drawtext対応）を使用する。ネイティブの比較レンダラーは既存のMetalビルドに追加している。構成済みのビルドディレクトリを `BUILD_DIR` に指定する。
 
 ```sh
+python3 -m venv "$BUILD_DIR/rig-review-venv"
+. "$BUILD_DIR/rig-review-venv/bin/activate"
+python3 -m pip install -r tools/rig_review/requirements.txt
 cmake --build "$BUILD_DIR" --target nijigenerate_rig_review_capture nijigenerate_njc
 export PATH="$(cd "$BUILD_DIR/native" && pwd):$PATH"
 python3 tools/rig_review/harness.py init review-run \

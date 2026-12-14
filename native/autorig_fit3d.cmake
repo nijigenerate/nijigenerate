@@ -2,20 +2,21 @@ if(TARGET nijigenerate_runtime_core AND NOT TARGET nijigenerate_autorig_fit3d)
     set(_ng_body_template "${CMAKE_CURRENT_LIST_DIR}/../res/autorig/templates/m40_body.json")
     set(_ng_body_header "${CMAKE_CURRENT_BINARY_DIR}/autorig-fit3d/m40_body_embedded.hpp")
     set(_ng_body_embed "${CMAKE_CURRENT_LIST_DIR}/tools/embed_autorig_body_template.py")
-    if(NOT NIJIGENERATE_PYTHON)
-        find_program(NIJIGENERATE_PYTHON NAMES python3 python REQUIRED)
+    if(NIJIGENERATE_PYTHON)
+        set(_ng_fit3d_python "${NIJIGENERATE_PYTHON}")
+    else()
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        set(_ng_fit3d_python "${Python3_EXECUTABLE}")
     endif()
     add_custom_command(OUTPUT "${_ng_body_header}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/autorig-fit3d"
-        COMMAND "${NIJIGENERATE_PYTHON}" "${_ng_body_embed}" "${_ng_body_template}" "${_ng_body_header}"
+        COMMAND "${_ng_fit3d_python}" "${_ng_body_embed}" "${_ng_body_template}" "${_ng_body_header}"
         DEPENDS "${_ng_body_template}" "${_ng_body_embed}"
         VERBATIM)
     foreach(_ng_part IN ITEMS hand foot torso)
         set(_ng_part_template "${CMAKE_CURRENT_LIST_DIR}/../res/autorig/templates/${_ng_part}.json")
         set(_ng_part_header "${CMAKE_CURRENT_BINARY_DIR}/autorig-fit3d/${_ng_part}_embedded.hpp")
         add_custom_command(OUTPUT "${_ng_part_header}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/autorig-fit3d"
-            COMMAND "${NIJIGENERATE_PYTHON}" "${_ng_body_embed}" "${_ng_part_template}" "${_ng_part_header}"
+            COMMAND "${_ng_fit3d_python}" "${_ng_body_embed}" "${_ng_part_template}" "${_ng_part_header}"
                 "${_ng_part}TemplateChunks"
             DEPENDS "${_ng_part_template}" "${_ng_body_embed}"
             VERBATIM)
@@ -24,7 +25,7 @@ if(TARGET nijigenerate_runtime_core AND NOT TARGET nijigenerate_autorig_fit3d)
     set(_ng_garments "${CMAKE_CURRENT_LIST_DIR}/../res/autorig/templates/m40_garments.json")
     set(_ng_garment_header "${CMAKE_CURRENT_BINARY_DIR}/autorig-fit3d/m40_garments_embedded.hpp")
     add_custom_command(OUTPUT "${_ng_garment_header}"
-        COMMAND "${NIJIGENERATE_PYTHON}" "${_ng_body_embed}" "${_ng_garments}" "${_ng_garment_header}" garmentLibraryChunks
+        COMMAND "${_ng_fit3d_python}" "${_ng_body_embed}" "${_ng_garments}" "${_ng_garment_header}" garmentLibraryChunks
         DEPENDS "${_ng_garments}" "${_ng_body_embed}"
         VERBATIM)
     add_library(nijigenerate_autorig_fit3d STATIC
