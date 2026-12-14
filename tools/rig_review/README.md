@@ -4,7 +4,7 @@
 
 ## セッションの作成
 
-リポジトリのルートから実行する。Python 3.10 以降、C++版のnjcとnijigenerate、FFmpeg（libx264・drawtext対応）を使用する。ネイティブの比較レンダラーは既存のMetalビルドに追加している。構成済みのビルドディレクトリを `BUILD_DIR` に指定する。
+任意のリグレビューを行う場合は、リポジトリのルートからハーネスを実行する。ハーネスは Python 3.10 以降、C++版のnjcとnijigenerate、FFmpeg（libx264・drawtext対応）を使用する。ネイティブの比較レンダラーは既存のMetalビルドに追加している。構成済みのビルドディレクトリを `BUILD_DIR` に指定する。
 
 ```sh
 python3 -m venv "$BUILD_DIR/rig-review-venv"
