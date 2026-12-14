@@ -30,11 +30,18 @@ Json meshParts(Json state, Json program, Task task,
         compat::Slice<std::uint32_t> ids;
         float spacing{std::numeric_limits<float>::quiet_NaN()};
         float divisions{std::numeric_limits<float>::quiet_NaN()};
+        float expansionLimit{1.f};
         compat::Slice<float> scales;
     };
     framework::Table<MeshGroup> groups;
     NativeIntegerMap<std::uint32_t, Json> beforeFrames;
     compat::Slice<std::uint32_t> neckShadowParts;
+    float bodyDivisions = 12.f;
+    for (const auto& carrier : indexNative(program,"carriers").sourceArrayValue()) {
+        if (stringGet(carrier,"reference_component","")!="face") continue;
+        for (const auto axis : {"xs","ys"})
+            bodyDivisions = std::max(bodyDivisions,float(indexNative(carrier,axis).sourceArrayValue().size()-1));
+    }
     core::settings::SettingsJsonArray unavailable;
     const auto failPart = [&](std::uint32_t id, framework::Text message, framework::AutoRigTaskState status) {
         unavailable.append(id);
@@ -95,15 +102,29 @@ Json meshParts(Json state, Json program, Task task,
             }
             const auto widthForSpacing = texture->width();
             const auto heightForSpacing = texture->height();
+            const bool head = stringGet(carrier,"owner","")=="head";
+            const float divisions = head ? 12.f : bodyDivisions;
             const float spacing = std::min(10.0f, std::max(1.0f,
-                static_cast<float>(std::max(widthForSpacing, heightForSpacing)) / 12));
-            const float divisions = 12;
-            const compat::Slice<float> scales{.5f, 0.f};
+                static_cast<float>(std::max(widthForSpacing, heightForSpacing)) / divisions));
+            // Keep a two-texel sampling margin around body artwork. The coverage
+            // pass still adds points wherever the resampled contour misses alpha.
+            const float meanSize = std::max(1.f, (float(widthForSpacing) + float(heightForSpacing)) * .5f);
+            const float expansionLimit = head ? 1.f : 2.f / meanSize;
+            compat::Slice<float> scales{.5f, 0.f};
+            if (stringGet(carrier,"owner","")=="torso" && stringGet(carrier,"role","")=="torso" &&
+                stringGet(carrier,"chart","")=="body") {
+                // Sample the torso interior at the same pitch as its outline.
+                // The contour-to-centre distance spans half the part.
+                const auto rings=static_cast<unsigned>(std::ceil(divisions*.5f));
+                scales.resize(0);
+                for (auto ring=rings;ring>0;--ring) scales.append(float(ring-1)/float(rings));
+            }
             const auto configuration = objectEvidence({{stringLiteralEvidence("spacing"), spacing},
-                {stringLiteralEvidence("divisions"), divisions}, {stringLiteralEvidence("scales"), values(scales)}});
+                {stringLiteralEvidence("divisions"), divisions}, {stringLiteralEvidence("scales"), values(scales)},
+                {stringLiteralEvidence("expansion_limit"), expansionLimit}});
             const auto key = ngRigDigest(configuration).retainedString();
             if (auto existing = groups.find(key); existing != groups.end()) existing->second.ids.append(part->getUUID());
-            else groups.try_emplace(key, MeshGroup{{part->getUUID()}, spacing, divisions, scales});
+            else groups.try_emplace(key, MeshGroup{{part->getUUID()}, spacing, divisions, expansionLimit, scales});
         }
     });
     core::settings::SettingsJsonArray configurations;
@@ -161,17 +182,18 @@ Json meshParts(Json state, Json program, Task task,
     for (auto [key, group] : groups) {
         const auto applied = tryBatch(group.ids, [&] {
             return std::shared_ptr<viewport::vertex::automesh::optimum::OptimumAutoMeshProcessor>(
-                createNativeObject<RigPartMeshProcessor>(group.spacing, group.divisions, group.scales));
+                createNativeObject<RigPartMeshProcessor>(group.spacing, group.divisions, group.scales, group.expansionLimit));
         });
         if (applied.empty()) continue;
         configurations.append(objectEvidence({{stringLiteralEvidence("parts"), values(applied)}, {stringLiteralEvidence("min_distance"), group.spacing},
-            {stringLiteralEvidence("div_per_part"), group.divisions}, {stringLiteralEvidence("scales"), values(group.scales)}}));
+            {stringLiteralEvidence("div_per_part"), group.divisions}, {stringLiteralEvidence("scales"), values(group.scales)},
+            {stringLiteralEvidence("expansion_limit"), group.expansionLimit}}));
     }
     if (!neckShadowParts.empty()) {
-        const auto applied = tryBatch(neckShadowParts, [] {
+        const auto applied = tryBatch(neckShadowParts, [bodyDivisions] {
             auto processor = createNativeObject<viewport::vertex::automesh::grid::GridAutoMeshProcessor>();
-            processor->xSegments = 12;
-            processor->ySegments = 12;
+            processor->xSegments = static_cast<unsigned>(bodyDivisions);
+            processor->ySegments = static_cast<unsigned>(bodyDivisions);
             processor->ngPostParamWrite(compat::RetainedString::fromStaticLiteral("x_segments"));
             return processor;
         });

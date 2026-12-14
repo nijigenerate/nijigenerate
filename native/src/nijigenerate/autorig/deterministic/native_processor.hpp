@@ -9,7 +9,7 @@ namespace nijigenerate::autorig::deterministic::native_detail {
 class RigPartMeshProcessor : public viewport::vertex::automesh::optimum::OptimumAutoMeshProcessor {
 public:
     explicit RigPartMeshProcessor(float spacing, float divisions = 12,
-        compat::Slice<float> scales = {});
+        compat::Slice<float> scales = {}, float expansionLimit = 1.f);
 protected:
     void prepareSourceClassInfo() override {
         OptimumAutoMeshProcessor::prepareSourceClassInfo();

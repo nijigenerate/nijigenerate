@@ -91,8 +91,12 @@ Json validateDepthInputs(Json state, Json program, Task task) {
         auto puppet = project::incActivePuppet();
         auto root = std::dynamic_pointer_cast<ext::nodes::ExDepthRigRoot>(puppet->findNodeById(uuid(state.sourceIndexValue("rigRoot"))));
         enforceNative(bool(root),"Depth input root is missing",1470);
+        NativeIntegerMap<std::uint32_t,bool> inspected;
         for (auto target : state.sourceIndexValue("targets").sourceArrayValue()) {
-            auto grid = std::dynamic_pointer_cast<nicxlive::core::nodes::Deformable>(puppet->findNodeById(uuid(target.sourceIndexValue("grid"))));
+            const auto id = uuid(target.sourceIndexValue("grid"));
+            if (inspected.contains(id)) continue;
+            inspected[id] = true;
+            auto grid = std::dynamic_pointer_cast<nicxlive::core::nodes::Deformable>(puppet->findNodeById(id));
             auto mapped = std::dynamic_pointer_cast<ext::nodes::DepthMappedNode>(grid);
             enforceNative(grid && mapped,"Depth input grid is missing",1474);
             auto raw = mapped->copyDepths(); auto expected = ngRigNumbers(target.sourceIndexValue("depth"));
@@ -578,6 +582,12 @@ Json bakeAngles(Json state, Json program, Task task) {
                 for (auto bone : root->depthBones()) if (bone->boneId.view() == "Head") head = bone->getUUID();
                 compat::Vec2u index{static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y)};
                 auto projection = commands::depth::bone::ngDepthBoneKeyProjection(root, head, parameter, index);
+                // Registered facial surfaces and their direct Part keys use
+                // the same chart before the head is seated on the fitted neck.
+                auto headProjection=projection.duplicate();
+                const auto headOffset=ngRigNumber(get(state,"head_fitted_depth_offset",0.));
+                headProjection[6]+=headProjection[4]*headOffset;
+                headProjection[7]+=headProjection[5]*headOffset;
                 const nicxlive::core::param::Vec2u runtimeIndex{index.x, index.y};
                 NativeIntegerMap<std::uint32_t, bool> seen;
                 for (auto target : state.sourceIndexValue("targets").sourceArrayValue())
@@ -604,8 +614,8 @@ Json bakeAngles(Json state, Json program, Task task) {
                              runtimeIndex.y!=parameter->findClosestKeypoint(parameter->defaults).y)) {
                             compat::Slice<Point2> baked;
                             for (auto p : binding->getValue(runtimeIndex).vertexOffsets) baked.append(Point2{p.x,p.y});
-                            const auto fitted=fitFace ? face->offsets(target,projection) :
-                                fitFringe ? fringe->offsets(target,projection) : rear->offsets(target,baked,projection);
+                            const auto fitted=fitFace ? face->offsets(target,headProjection) :
+                                fitFringe ? fringe->offsets(target,headProjection) : rear->offsets(target,baked,headProjection);
                             auto context=editorContext({grid});context->parameters({parameter});
                             context->keyPoint(index);context->hasExplicitKeyPoint(true);
                             commandSource([&] {return createNativeObject<commands::model::set_deform_binding::SetDeformBindingCommand>(
@@ -623,7 +633,8 @@ Json bakeAngles(Json state, Json program, Task task) {
                             readNativeArray(parameter->axisPoints[1],y,1591)});
                         auto keyEvidence=objectEvidence({{stringLiteralEvidence("grid"), target.sourceIndexValue("grid")}, {stringLiteralEvidence("key"), array({x, y})},
                             {stringLiteralEvidence("value"), array({value.x, value.y})}, {stringLiteralEvidence("offsets"), numericArray(offsets)},
-                            {stringLiteralEvidence("projection"), numericArray(projection)}});
+                            {stringLiteralEvidence("projection"), numericArray(headProjection)},
+                            {stringLiteralEvidence("physical_projection"), numericArray(projection)}});
                         headKeys.append(keyEvidence);
                         seen[uuid(target.sourceIndexValue("grid"))]=true;
                     }
@@ -726,6 +737,6 @@ Json bakeAngles(Json state, Json program, Task task) {
     state.sourceIndexAssignSlot(compat::RetainedString::fromStaticLiteral("native_leg_roll_keys")) = legRollKeys;
     state.sourceIndexAssignSlot(compat::RetainedString::fromStaticLiteral("native_head_keys")) = headKeys;
     state.sourceIndexAssignSlot(compat::RetainedString::fromStaticLiteral("depth_angle_program_sha256")) = core::settings::SettingsString(ngRigDigest(Json(headKeys)));
-    return state;
+    return applyFittedBodyContours(stabilizeFittedBodyGrids(std::move(state),task),task);
 }
 }

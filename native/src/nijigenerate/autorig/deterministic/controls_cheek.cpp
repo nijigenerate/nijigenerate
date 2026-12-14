@@ -2370,42 +2370,10 @@ Json ngRigCompileCheekCorrections(Json state, Json program, std::shared_ptr<fram
                                 wanted[axis]=std::lerp(wanted[axis],projected,jawWeights[i]);
                             }
                         }
-                        if (!dynamic) {
-                            // Static grids sample at the unmodified rest vertex.
-                            const double dx=wanted[0]-material[0],dy=wanted[1]-material[1];
-                            values.append(local[0]*dx+local[1]*dy);values.append(local[2]*dx+local[3]*dy);
-                            continue;
-                        }
-                        auto q=rest;
-                        // Invert the dynamic grid (including its clamped
-                        // exterior) so the residual is expressed before it.
-                        for (auto seed : {rest,wanted}) {
-                            auto v=seed;
-                            for (unsigned i=0;i<30;++i) {
-                                const auto at=pose(v,grid);
-                                const Point2 err{wanted[0]-at[0],wanted[1]-at[1]};
-                                const auto before=pose(q,grid);
-                                const double norm=std::hypot(err[0],err[1]);
-                                if (norm<std::hypot(wanted[0]-before[0],wanted[1]-before[1])) q=v;
-                                if (norm<1e-4) break;
-                                constexpr double h=.01;
-                                const auto dx=pose({v[0]+h,v[1]},grid),dy=pose({v[0],v[1]+h},grid);
-                                const double a=(dx[0]-at[0])/h,b=(dy[0]-at[0])/h,c=(dx[1]-at[1])/h,e=(dy[1]-at[1])/h;
-                                const double jac=a*e-b*c;
-                                const Point2 step=std::abs(jac)>1e-7 ? Point2{(e*err[0]-b*err[1])/jac,(a*err[1]-c*err[0])/jac} : err;
-                                bool moved=false;
-                                for (double scale=1.;scale>=1./64.;scale*=.5) {
-                                    const Point2 next{v[0]+scale*step[0],v[1]+scale*step[1]};
-                                    const auto test=pose(next,grid);
-                                    if (std::hypot(wanted[0]-test[0],wanted[1]-test[1])<norm) { v=next; moved=true; break; }
-                                }
-                                if (!moved) break;
-                            }
-                            const auto result=pose(q,grid);
-                            if (std::hypot(wanted[0]-result[0],wanted[1]-result[1])<1e-4) break;
-                        }
-                        const double dx=q[0]-rest[0],dy=q[1]-rest[1];
-                        values.append(local[0]*dx+local[1]*dy);values.append(local[2]*dx+local[3]*dy);
+                        const auto residual=controls_detail::projectedContourResidual(rest,material,wanted,dynamic,
+                            [&](Point2 p) { return pose(p,grid); });
+                        values.append(local[0]*residual[0]+local[1]*residual[1]);
+                        values.append(local[2]*residual[0]+local[3]*residual[1]);
                     }
                 }
                 operations.append(record({{"part",part},{"key",read(key,"key")},{"values",array(values)},{"kind",Json("face_surface")}}));

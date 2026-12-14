@@ -8,6 +8,7 @@
 #include <nijigenerate/viewport/vertex/automesh/common.hpp>
 #include <nijigenerate/core/math/homogeneous.hpp>
 #include <nijigenerate/core/math/source_matrix_inverse.hpp>
+#include <nodes/projectable.hpp>
 namespace nijigenerate::autorig::deterministic::native_detail {
 using namespace evidence::detail;
 using namespace observation;
@@ -89,9 +90,41 @@ Json observeModel(Json options,Task task) {
             auto multiply=[&](std::array<float,4> input){std::array<float,4> out{};
                 for(int column=0;column<4;++column)for(int row=0;row<4;++row)out[row]=nicxlive::core::math::detail::inmathAccumulate(out[row],nicxlive::core::math::detail::inmathProduct(matrix[row][column],input[column]));return out;};
             auto px=multiply({1,0,0,0}),py=multiply({0,1,0,0}),po=multiply({0,0,0,1});
-            assignNative(record,"parent_to_root",array({px[0],py[0],po[0],px[1],py[1],po[1]}));bool found=false;
-            for(NodeRef cursor=part;cursor&&!found;cursor=cursor->parentPtr())if(auto surface=std::dynamic_pointer_cast<nicxlive::core::nodes::Part>(cursor))
-                for(auto mask:surface->masks)if(mask.mode==nicxlive::core::nodes::MaskingMode::Mask){assignNative(record,"receiver",mask.maskSrcUUID);found=true;break;}
+            assignNative(record,"parent_to_root",array({px[0],py[0],po[0],px[1],py[1],po[1]}));
+            using namespace nicxlive::core::nodes;
+            const auto visibleSource=[&](const NodeRef& source) {
+                if (!std::dynamic_pointer_cast<Drawable>(source)) return false;
+                if (const auto material=std::dynamic_pointer_cast<Part>(source))
+                    return native::ngRigMaterialIsActive(material);
+                for (auto node=source;node;node=node->parentPtr()) {
+                    if (!node->getEnabled()) return false;
+                    if (const auto composite=std::dynamic_pointer_cast<Projectable>(node);composite && composite->opacity<=0.f)
+                        return false;
+                }
+                return true;
+            };
+            bool found=false, outlineClipped=false;
+            core::settings::SettingsJsonArray dodgeSources;
+            for (NodeRef cursor=part;cursor;cursor=cursor->parentPtr()) {
+                const auto surface=std::dynamic_pointer_cast<Part>(cursor);
+                if (!surface) continue;
+                for (const auto mask : surface->masks) {
+                    const bool visible=visibleSource(puppet->findNodeById(mask.maskSrcUUID));
+                    if (mask.mode==MaskingMode::Mask) {
+                        if (!found) assignNative(record,"receiver",mask.maskSrcUUID);
+                        found=true;
+                        outlineClipped|=visible;
+                    } else if (visible) dodgeSources.append(mask.maskSrcUUID);
+                }
+            }
+            if (part->blendMode==BlendMode::ClipToLower || part->blendMode==BlendMode::SliceFromLower)
+                for (const auto source : part->parentPtr()->childrenList()) {
+                    if (source->zSortNoOffset()<=part->zSortNoOffset() || !visibleSource(source)) continue;
+                    if (part->blendMode==BlendMode::ClipToLower) outlineClipped=true;
+                    else dodgeSources.append(source->getUUID());
+                }
+            assignNative(record,"outline_clip_visible",outlineClipped);
+            assignNative(record,"outline_dodge_sources",dodgeSources);
         });
         auto cloud=ngRigTextureSupport(pixels,width,height,rootMesh,40000,task);
         assignNative(record,"source_root_mapping",rootMesh);assignNative(record,"alpha_runs_32",ngRigAlphaRuns(pixels,32));

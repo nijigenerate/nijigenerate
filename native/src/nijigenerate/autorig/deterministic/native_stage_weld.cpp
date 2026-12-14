@@ -4,13 +4,13 @@
 #include "detail/registered.hpp"
 #include "review.hpp"
 #include "detail/evidence.hpp"
+#include "detail/welding_overlap.hpp"
 #include <algorithm>
 #include <cmath>
 #include <map>
 #include <vector>
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/core/math/homogeneous.hpp>
-#include <nijigenerate/viewport/common/mesheditor/operations/impl.hpp>
 #include <nijigenerate/actions/node_hierarchy_actions.hpp>
 #include <nijigenerate/core/actionstack.hpp>
 
@@ -92,8 +92,8 @@ Json weldShoulders(Json state, Task task) {
         {stringLiteralEvidence("plan"), ngRigReviewCompact(pair)}}));
     task->previewJson("review-operations", operations);
     const auto overlapBounds = [](Json pair) -> std::optional<std::array<float, 4>> {
-        if (stringGet(pair, "kind", "") == "hip_attachment") {
-            const auto box = ngRigNumbers(indexNative(pair, "seam_region"));
+        if (const auto region=pair.sourceObjectRef().if_contains("seam_region")) {
+            const auto box = ngRigNumbers(*region);
             return std::array<float, 4>{float(box[0]), float(box[1]), float(box[2]), float(box[3])};
         }
         if (get(pair, "upper_arm_length", Json{}).is_null()) return std::nullopt;
@@ -102,34 +102,40 @@ Json weldShoulders(Json state, Task task) {
         return std::array<float, 4>{float(origin[0]-radius), float(origin[1]-radius),
             float(origin[0]+radius), float(origin[1]+radius)};
     };
-    using viewport::common::mesheditor::operations::impl::WeldingOverlap;
-    // Each pair contributes its shared vertices once. Reapplying the overlay
-    // to progressively refined meshes multiplies the cuts.
+    using seam_detail::WeldingOverlap;
     std::vector<std::optional<WeldingOverlap>> seams(pairs.size());
-    NativeIntegerMap<std::uint32_t, std::size_t> originalVertexCounts;
-    const auto originalCount = [&](const auto& part) {
-        const auto id = part->getUUID();
-        if (!originalVertexCounts.contains(id)) originalVertexCounts[id] = part->getVertices().size();
-        return originalVertexCounts.find(id)->second;
-    };
-    for (std::size_t i=0; i<pairs.size(); ++i) {
+    std::map<std::uint32_t, std::vector<nicxlive::core::math::Vec2>> rootVerticesByPart;
+    const auto preparePair = [&](std::size_t i) {
         auto& pair = pairs[i];
         if (!ngRigReviewEnabled(settings, ngRigReviewOperationId(weldKind, pair))) {
-            assignNative(pair, "status", "disabled_by_user"); continue;
+            assignNative(pair, "status", "disabled_by_user"); return false;
         }
-        if (!indexNative(pair, "matching").as_bool()) { assignNative(pair, "status", "not_matching"); continue; }
+        if (!indexNative(pair, "matching").as_bool()) {
+            assignNative(pair, "status", "not_matching"); return false;
+        }
         ngRigCheckpoint(task);
+        bool changed = false;
         task->runOnMainThread([&] {
             auto puppet = project::incActivePuppet();
             auto source = std::dynamic_pointer_cast<nicxlive::core::nodes::Part>(puppet->findNodeById(uuid(indexNative(pair, "source"))));
             auto target = std::dynamic_pointer_cast<nicxlive::core::nodes::Part>(puppet->findNodeById(uuid(indexNative(pair, "target"))));
             enforceNative(source && target,"Shoulder welding Part disappeared",1287);
             auto originalSource = textureMapping(source), originalTarget = textureMapping(target);
-            auto prepared = viewport::common::mesheditor::operations::impl::ngPrepareWeldingOverlap(
+            std::function<bool(seam_detail::Vec2)> region;
+            if (const auto points=pair.sourceObjectRef().if_contains("rim_points")) {
+                const auto radius=ngRigNumber(indexNative(pair,"rim_radius"));
+                region=[rim=ngRigPoints(*points),radius](seam_detail::Vec2 vertex) {
+                    return std::ranges::any_of(rim,[&](const auto p) {
+                        return std::hypot(p[0]-vertex.x,p[1]-vertex.y)<=radius;
+                    });
+                };
+            }
+            auto prepared = seam_detail::prepareOverlap(
                 source, target, puppet->root->transform().matrix(), overlapBounds(pair),
-                {originalCount(source), originalCount(target)});
+                rootVerticesByPart[source->getUUID()], rootVerticesByPart[target->getUUID()],region);
             seams[i] = prepared;
-            if (!prepared.addedVertices && !prepared.topologyChanged) return;
+            changed = prepared.addedVertices || prepared.topologyChanged;
+            if (!changed) return;
             assignNative(pair, "refined_vertices",
                 ngRigUnsigned(get(pair, "refined_vertices", 0)) + prepared.addedVertices);
             auto beforeSource = textureMapping(source), beforeTarget = textureMapping(target);
@@ -155,7 +161,18 @@ Json weldShoulders(Json state, Task task) {
             }
             assignNative(state, "targets", targets);
         });
-    }
+        return changed;
+    };
+    // A mesh can receive vertices from another seam after its first pass.
+    // Establish coverage on the final meshes before creating any links.
+    bool refined;
+    auto passes = pairs.size() + 1;
+    do {
+        refined = false;
+        for (std::size_t i=0; i<pairs.size(); ++i)
+            refined |= preparePair(i);
+        enforceNative(!refined || --passes>0,"Shared Welding coordinates did not stabilize",1315);
+    } while (refined);
     // Finish every shared mesh edit before predicting or creating any link.
     for (std::size_t i=0; i<pairs.size(); ++i) {
         auto& pair=pairs[i];
@@ -171,6 +188,15 @@ Json weldShoulders(Json state, Task task) {
             enforceNative(seams[i].has_value(), "Missing Welding vertex correspondence", 1334);
             indices = seams[i]->indices.duplicate();
             indices.resize(source->getVertices().size(), -1);
+            if (get(pair,"layer_join",false).as_bool()) {
+                // A panel already held by its jacket keeps that driver.
+                // Join the edge only at vertices still free on the hood.
+                for (const auto& link : source->weldedLinks) {
+                    if (link.weight!=0.f || link.targetUUID==target->getUUID()) continue;
+                    for (std::size_t n=0;n<indices.size() && n<link.indices.size();++n)
+                        if (link.indices[n]>=0) indices[n]=-1;
+                }
+            }
             const auto beforeSource = textureMapping(source), beforeTarget = textureMapping(target);
             const auto src = ngRigPoints(indexNative(beforeSource, "vertices"));
             const auto dst = ngRigPoints(indexNative(beforeTarget, "vertices"));
@@ -200,9 +226,18 @@ Json weldShoulders(Json state, Task task) {
             if (count == 0) return;
             const auto retained=actions::node::Indices::retainedView(
                 indices.retentionOwner(), indices.data(), indices.size());
-            core::actionstack::incActionPush(std::allocate_shared<actions::node::DrawableAddWeldingAction>(
-                nicxlive::core::d_runtime::SourceAllocator<actions::node::DrawableAddWeldingAction>{},
-                source, target, retained, 0.f));
+            if (source->isWeldedBy(target) && target->isWeldedBy(source)) {
+                const auto inverse=actions::node::Indices::retainedView(
+                    reverse.retentionOwner(), reverse.data(), reverse.size());
+                const auto change=actions::node::DrawableChangeWeldingAction::create(
+                    source,target,retained,0.f,inverse);
+                enforceNative(change->valid,"Could not update the existing Welding pair",__LINE__);
+                core::actionstack::incActionPush(change);
+            } else {
+                core::actionstack::incActionPush(std::allocate_shared<actions::node::DrawableAddWeldingAction>(
+                    nicxlive::core::d_runtime::SourceAllocator<actions::node::DrawableAddWeldingAction>{},
+                    source, target, retained, 0.f));
+            }
             const auto otherLinks=target->weldedLinks;
             enforceNative(std::ranges::any_of(otherLinks,[&](const auto& link) {
                 return link.target.lock()==source && link.weight==1.f &&
@@ -249,7 +284,7 @@ Json weldShoulders(Json state, Task task) {
     core::settings::SettingsJsonArray shoulders, surfaces;
     for (auto pair : pairs) {
         const auto kind=get(pair,"kind","").as_string().view();
-        if (kind == "layered_ear" || kind == "hip_attachment") surfaces.append(pair);
+        if (kind == "layered_ear" || kind == "hip_attachment" || kind == "garment_attachment") surfaces.append(pair);
         else shoulders.append(pair);
     }
     assignNative(state, "shoulder_pairs", shoulders);

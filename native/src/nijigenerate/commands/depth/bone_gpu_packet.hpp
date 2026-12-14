@@ -54,10 +54,11 @@ struct DepthBoneGpuOffsetPacket {
         return operator=(static_cast<const DepthBoneGpuOffsetPacket&>(other));
     }
 
-    bone_gpu_async::DepthBoneGpuDispatchPacket dispatchPacket() {
+    bone_gpu_async::DepthBoneGpuDispatchPacket dispatchPacket(
+            const nicxlive::core::math::Vec2Array& points,const compat::Slice<float>& sampleDepths) const {
         bone_gpu_async::DepthBoneGpuDispatchPacket packet;
-        packet.vertices = vertices;
-        packet.depths = depths;
+        packet.vertices = points;
+        packet.depths = sampleDepths;
         packet.bones = bones;
         packet.sources = sources;
         packet.targetToRoot = targetToRoot;
@@ -68,6 +69,10 @@ struct DepthBoneGpuOffsetPacket {
         packet.sourceCount = sourceCount;
         packet.maxInfluences = maxInfluences;
         return packet;
+    }
+
+    bone_gpu_async::DepthBoneGpuDispatchPacket dispatchPacket() const {
+        return dispatchPacket(vertices,depths);
     }
 };
 

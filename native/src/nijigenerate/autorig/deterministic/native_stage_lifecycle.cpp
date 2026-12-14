@@ -137,7 +137,7 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
         else if(stage=="register-source-uv")state=registerSourceUV(state,task,owner);
         else if(stage=="prepare-feature-composites")state=prepareFeatureComposites(state,program,task);
         else if(stage=="compile-domain-layout")state=registerDomainParents(state,program,task);
-        else if(stage=="build-native-rig")state=buildRig(state,program,task);
+        else if(stage=="build-native-rig")state=applyFittedBodyDepth(buildRig(state,program,task),program,task);
         else if(stage=="weld-shoulders")state=weldShoulders(state,task);
         else if(stage=="validate-depth-inputs")state=validateDepthInputs(state,program,task);
         else if(stage=="bake-depth-angles")state=bakeAngles(state,program,task);
@@ -173,7 +173,7 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
             assignNative(state, "correction_base_sha256", indexNative(state, "model_sha256"));
         assignNative(state,"completed_stage",core::settings::SettingsString(stageValue));
         Json details=core::settings::SettingsJsonObject{};
-        for(auto key:{"prepared_groups","feature_composites","origin_composites","source_group_grids","shoulder_pairs","surface_pairs","source_uv_registration","depth_validation","shape_corrections","fixed_foot_corrections"})
+        for(auto key:{"prepared_groups","feature_composites","origin_composites","source_group_grids","shoulder_pairs","surface_pairs","source_uv_registration","fitted_body_depth","body_contour_corrections","depth_validation","shape_corrections","fixed_foot_corrections"})
             if(auto value=state.sourceObjectRef().if_contains(key))assignNative(details,
                 compat::RetainedString::fromStaticView(key),review::ngRigReviewCompact(*value));
         auto resultReview=objectEvidence({{stringLiteralEvidence("stage"),core::settings::SettingsString(stageValue)},

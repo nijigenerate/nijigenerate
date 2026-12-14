@@ -116,10 +116,10 @@ compat::Slice<AutoRigTaskSpec> ngRigPipelineTasks() {
         }
         if (id == "weld-shoulders") {
             entry.tagCondition = s("attachment-seam");
-            entry.conditionTags = {s("body/shoulder"), s("body/hip"), s("head/ear")};
+            entry.conditionTags = {s("body/shoulder"), s("body/hip"), s("head/ear"), s("garment/attachment")};
         }
         if (id == "plan-cheek" || id == "prepare-shoulders" || id == "detect-layered-ears" ||
-            id == "detect-hip-attachments")
+            id == "detect-hip-attachments" || id == "build-native-rig")
             entry.outputs.append(port("target-associations", AutoRigValueKind::Object, false));
         if (id == "prepare-shoulders") entry.targetTags = {s("body/shoulder")};
         if (id == "detect-hip-attachments") entry.targetTags = {s("body/hip")};

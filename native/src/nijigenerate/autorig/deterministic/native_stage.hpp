@@ -1,4 +1,5 @@
 #pragma once
+#include <nijigenerate/autorig/fit3d/fit.hpp>
 #include "contracts.hpp"
 #include "native_commands.hpp"
 #include "native_mapping.hpp"
@@ -25,6 +26,7 @@ compat::RetainedString editorSignature(PuppetRef);
 void settleDepthRefresh(Task);
 Json observeModel(Json,Task);
 Json prepareSourceGroups(Json,Task);
+void moveFittedSurfaceUnit(NodeRef unit,NodeRef parent);
 Json meshParts(Json,Json,Task,const std::shared_ptr<actions::AsyncGroupAction>&);
 Json registerSourceUV(Json,Task,const std::shared_ptr<actions::AsyncGroupAction>&);
 Json prepareFeatureComposites(Json,Json,Task);
@@ -43,11 +45,18 @@ Json applyRearCap(const RearCapPlan&,Task);
 Json applyFixedFootCorrections(Json,Json,Task);
 Json applyCheekCorrections(Json,Json,Task);
 Json validateDepthInputs(Json,Json,Task);
+Json applyFittedBodyDepth(Json,Json,Task);
+Json stabilizeFittedBodyGrids(Json,Task);
+Json applyFittedBodyContours(Json,Task);
 Json bakeAngles(Json,Json,Task);
 Json verifyRig(Json,Json,Task);
 Json applyPhysics(Json,Json,Task);
 }
 namespace nijigenerate::autorig::deterministic::native {
+fit3d::FittedBody ngRigFitBody3d(std::span<const fit3d::PartDeformation> parts,fit3d::Frame frame);
+fit3d::FittedBody ngRigFitBody3d(std::span<const std::uint8_t> inx,std::string_view garmentJson,
+    const fit3d::FaceMesh* adjustedHead=nullptr,const fit3d::SourceArtwork* artwork=nullptr);
+std::string ngRigInferBody3dGarments(std::span<const fit3d::GarmentTrainingModel> examples);
 core::settings::SettingsJsonValue ngRigNativeStage(compat::RetainedStringSlice stage,
     core::settings::SettingsJsonValue state,core::settings::SettingsJsonValue program,
     compat::ConstSlice<std::uint8_t> model,std::shared_ptr<framework::AutoRigTaskContext> task);

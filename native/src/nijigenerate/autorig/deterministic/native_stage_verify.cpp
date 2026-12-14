@@ -149,10 +149,14 @@ Json verifyRig(Json state, Json program, Task task) {
                     siblingParent = origin->parentPtr();
                 }
             }
+            const auto fittedParents=get(state,"fitted_surface_parents",core::settings::SettingsJsonObject{});
             for (auto target : field(state, "targets").sourceArrayValue()) {
                 const auto domain = nativeString(field(target, "domain_id"));
                 auto grid = puppet->findNodeById(uuid(field(target, "grid")));
-                if (!checked.contains(domain)) {
+                if (const auto* fitted=fittedParents.sourceObjectRef().if_contains(nativeNumber(grid->getUUID()).view())) {
+                    enforceNative(grid->parentPtr() && grid->parentPtr()->getUUID()==uuid(*fitted),
+                        "Fitted surface escaped its independent projection frame",__LINE__);
+                } else if (!checked.contains(domain)) {
                     auto parent = field(program, "hierarchy", "surface_parents", domain.view());
                     const auto expectedParent = parent.sourceObjectRef().if_contains("group")
                         ? uuid(field(originIds, nativeString(field(parent, "group")).view())) : uuid(field(parent, "node"));
@@ -171,6 +175,7 @@ Json verifyRig(Json state, Json program, Task task) {
                     enforceNative(inherited,"Facial mechanism escaped the face material origin",1656);
                 }
             }
+            const auto fittedJoints=get(state,"fitted_body_joints",core::settings::SettingsJsonObject{});
             for (auto definition : field(program, "scaffold", "bones").sourceArrayValue()) {
                 auto bone = readNativeArray(root->depthBones(),0,1660);
                 bool found = false;
@@ -178,7 +183,9 @@ Json verifyRig(Json state, Json program, Task task) {
                     bone = candidate; found = true; break;
                 }
                 enforceNative(found,"Saved scaffold bone is missing",1664);
-                auto head = ngRigNumbers(field(definition, "head")), tail = ngRigNumbers(field(definition, "tail"));
+                const auto* fitted=fittedJoints.sourceObjectRef().if_contains(bone->boneId.view());
+                auto head = ngRigNumbers(field(fitted ? *fitted : definition, "head"));
+                auto tail = ngRigNumbers(field(fitted ? *fitted : definition, "tail"));
                 const std::array<double, 3> actualHead{bone->restHead.x, bone->restHead.y, bone->restHead.z};
                 const std::array<double, 3> actualTail{bone->restTail.x, bone->restTail.y, bone->restTail.z};
                 for (std::size_t axis = 0; axis < 3; ++axis)
@@ -189,6 +196,14 @@ Json verifyRig(Json state, Json program, Task task) {
                 const bool locked = field(definition,"lock_to_root").as_bool();
                 enforceNative(bone->lockToRoot == locked,"Saved bone root attachment changed",1673);
                 auto data = serializedJson(bone);
+                if (fitted) {
+                    const auto expected=ngRigNumbers(field(*fitted,"local"));
+                    const auto actual=ngRigNumbers(field(data,"transform","trans"));
+                    for (std::size_t axis=0;axis<3;++axis)
+                        enforceNative(std::abs(actual[axis]-expected[axis])<.001,
+                            "Saved bone frame differs from the fitted body",__LINE__);
+                    continue;
+                }
                 auto expectedZ = ngRigNumber(field(definition, "pose_origin_z"));
                 if (!locked && !field(definition, "parent").is_null())
                     for (auto parent : field(program, "scaffold", "bones").sourceArrayValue())

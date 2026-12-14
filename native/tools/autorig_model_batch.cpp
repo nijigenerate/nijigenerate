@@ -1,5 +1,6 @@
 #include <nijigenerate/autorig/deterministic/processor.hpp>
 #include <nijigenerate/autorig/deterministic/native.hpp>
+#include "autorig_fit_glb.hpp"
 #include "../src/nijigenerate/autorig/deterministic/native_stage.hpp"
 #include <nijigenerate/autorig/deterministic/workflow_options.hpp>
 #include <nijigenerate/autorig/workflow.hpp>
@@ -42,6 +43,59 @@ int main(int argc, char** argv) {
     namespace f = autorig::framework;
     namespace d = autorig::deterministic;
     namespace fs = std::filesystem;
+    if (argc>1 && std::string_view(argv[1])=="--estimate-body-3d-garments") {
+        if (argc<4) {
+            std::cerr << "Usage: autorig_model_batch --estimate-body-3d-garments OUTPUT.json INPUT.inx...\n";
+            return 2;
+        }
+        try {
+            std::vector<compat::Slice<std::uint8_t>> files;
+            std::vector<std::string> names;
+            for (int i=3;i<argc;++i) {
+                files.push_back(io::project_reader::ngReadProjectFile(compat::RetainedString(argv[i])));
+                names.push_back(fs::path(argv[i]).stem().string());
+            }
+            std::vector<autorig::fit3d::GarmentTrainingModel> examples;
+            for (std::size_t i=0;i<files.size();++i) examples.push_back({names[i],{files[i].data(),files[i].size()}});
+            const auto library=d::native::ngRigInferBody3dGarments(examples);
+            std::ofstream file(argv[2],std::ios::binary);
+            file.write(library.data(),library.size());
+            if (!file) throw std::runtime_error("Cannot write the shared garment library");
+            return 0;
+        } catch (const compat::ThrowableException& error) {
+            std::cerr << error.msg.view() << '\n';
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+        }
+        return 1;
+    }
+    if (argc>1 && std::string_view(argv[1])=="--fit-body-3d") {
+        if (argc!=5 && argc!=6) {
+            std::cerr << "Usage: autorig_model_batch --fit-body-3d INPUT.inx OUTPUT.glb GARMENTS.json [HEAD.glb]\n";
+            return 2;
+        }
+        try {
+            const auto source=io::project_reader::ngReadProjectFile(compat::RetainedString(argv[2]));
+            const auto garments=io::project_reader::ngReadProjectFile(compat::RetainedString(argv[4]));
+            std::optional<autorig::fit3d::FaceMesh> head;
+            if (argc==6) {
+                const auto bytes=io::project_reader::ngReadProjectFile(compat::RetainedString(argv[5]));
+                head=autorig::fit3d::tool::readAdjustedHead({bytes.data(),bytes.size()});
+            }
+            const auto fit=d::native::ngRigFitBody3d({source.data(),source.size()},
+                {reinterpret_cast<const char*>(garments.data()),garments.size()},head?&*head:nullptr);
+            const auto glb=autorig::fit3d::tool::writeFitGlb(fit);
+            std::ofstream file(argv[3],std::ios::binary);
+            file.write(reinterpret_cast<const char*>(glb.data()),glb.size());
+            if (!file) throw std::runtime_error("Cannot write fitted body GLB");
+            return 0;
+        } catch (const compat::ThrowableException& error) {
+            std::cerr << error.msg.view() << '\n';
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+        }
+        return 1;
+    }
     const bool captureWithoutPhysics = argc == 9 && std::string_view(argv[8]) == "--no-physics";
     const bool blinkMotion = (argc == 8 || captureWithoutPhysics) &&
         std::string_view(argv[1]) == "--capture-blink-motion";
@@ -332,10 +386,19 @@ int main(int argc, char** argv) {
                     {"message", std::string(snapshot.message.view())}, {"incomplete_units", std::move(units)}});
             }
             const auto snapshot = run->snapshot(false);
-            std::ofstream(directory / "report.json") << boost::json::serialize(boost::json::object{
+            boost::json::object result{
                 {"run_id", std::string(run->id().view())}, {"steps", steps},
                 {"state", static_cast<int>(snapshot.state)}, {"message", std::string(snapshot.message.view())},
-                {"visual_reviewed", false}}) << '\n';
+                {"visual_reviewed", false}};
+            const auto task=run->stepTaskId(f::Text("layout"));
+            if (run->session()->hasOutput(task, f::Text("program"))) {
+                const auto program=run->session()->output(task, f::Text("program")).json;
+                for (const auto name : {"neck_roll_base","neck_roll_top"}) {
+                    if (const auto field=program.sourceObjectRef().if_contains(name))
+                        result[name]=boost::json::parse(core::settings::ngSettingsJsonString(*field));
+                }
+            }
+            std::ofstream(directory / "report.json") << boost::json::serialize(result) << '\n';
         };
         std::atomic<bool> done = false;
         std::exception_ptr failure;

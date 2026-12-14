@@ -2,6 +2,7 @@
 #include <common/resource_key_map.hpp>
 #include <nijigenerate/compat/range_error.hpp>
 #include <array>
+#include <numeric>
 #include <utility>
 namespace nijigenerate::autorig::deterministic::observation {
 using namespace detail;
@@ -223,6 +224,7 @@ Json ngRigPrepareHipAttachments(Json state, Json program, Context context) {
     };
     for (const std::string_view side : {"R","L"}) {
         const auto hip=point("hip."+std::string(side)), knee=point("knee."+std::string(side));
+        const auto otherHip=point(side=="R" ? "hip.L" : "hip.R");
         Point2 axis{knee[0]-hip[0],knee[1]-hip[1]};
         const double length=std::hypot(axis[0],axis[1]);
         if (length<=0.) continue;
@@ -275,12 +277,24 @@ Json ngRigPrepareHipAttachments(Json state, Json program, Context context) {
             bestScore=score;
             core::settings::SettingsJsonArray seamRegion;
             const double margin=.025*length;
-            for (std::size_t i=0;i<region.size();++i)
-                seamRegion.append(region[i]+(i<2 ? -margin : margin));
+            for (std::size_t i=0;i<region.size();++i) region[i]+=(i<2 ? -margin : margin);
+            // A thigh only owns the tissue within reach of its own joint.
+            // Keep the medial pelvis free to connect the two attachments.
+            const auto mid=std::midpoint(hip[0],otherHip[0]);
+            const auto domain=at(carrier,"domain");
+            const auto measuredRadius=domain.sourceObjectRef().if_contains("radius");
+            const auto reach=measuredRadius ? std::max(0.,ngRigNumber(*measuredRadius)) : std::abs(mid-hip[0]);
+            if (hip[0]<otherHip[0])
+                region[2]=std::min({region[2],hip[0]+reach,double(std::nextafter(float(mid),-float(INFINITY)))});
+            if (hip[0]>otherHip[0]) region[0]=std::max({region[0],hip[0]-reach,double(float(mid))});
+            if (region[0]>=region[2]) continue;
+            for (const auto value : region) seamRegion.append(value);
             core::settings::SettingsJsonObject pair;
             pair["kind"]="hip_attachment";
-            pair["source"]=at(thigh,"uuid");
-            pair["target"]=torsoId;
+            // The thigh's proximal segment owns the shared pose. The pelvis
+            // connects to that segment through the common Welding path.
+            pair["source"]=torsoId;
+            pair["target"]=at(thigh,"uuid");
             pair["side"]=core::settings::SettingsString(compat::RetainedString(side));
             pair["matching"]=true;
             pair["matched_fraction"]=coverage;

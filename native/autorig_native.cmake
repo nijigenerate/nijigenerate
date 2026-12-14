@@ -6,15 +6,20 @@ if(TARGET nijigenerate_runtime_core AND TARGET nijigenerate_autorig_framework
     add_executable(nijigenerate_autorig_saved_geometry_replay EXCLUDE_FROM_ALL
         tools/autorig_saved_geometry_replay.cpp)
     if(NIJIGENERATE_RENDERER STREQUAL "METAL")
-        add_executable(nijigenerate_autorig_model_batch EXCLUDE_FROM_ALL tools/autorig_model_batch.cpp)
+        add_executable(nijigenerate_autorig_model_batch EXCLUDE_FROM_ALL
+            tools/autorig_model_batch.cpp tools/autorig_fit_glb.cpp)
         target_link_libraries(nijigenerate_autorig_model_batch PRIVATE
             nijigenerate_autorig_native nijigenerate_autorig_processor nijigenerate_autorig_workflow
             nijigenerate_parameter_base nijigenerate_core_package nijigenerate_window_theme_settings
-            nijigenerate_command_scope_json nijigenerate_vertex_define_commands nijigenerate_palette_state)
+            nijigenerate_command_scope_json nijigenerate_vertex_define_commands nijigenerate_palette_state
+            Boost::json nicxlive::imagefmt)
         # Keep the baseline executable stable while evaluating algorithm changes.
-        add_executable(nijigenerate_autorig_model_candidate EXCLUDE_FROM_ALL tools/autorig_model_batch.cpp)
+        add_executable(nijigenerate_autorig_model_candidate EXCLUDE_FROM_ALL
+            tools/autorig_model_batch.cpp tools/autorig_fit_glb.cpp)
         get_target_property(_ng_autorig_batch_libraries nijigenerate_autorig_model_batch LINK_LIBRARIES)
         target_link_libraries(nijigenerate_autorig_model_candidate PRIVATE ${_ng_autorig_batch_libraries})
+        add_executable(nijigenerate_rig_review_capture EXCLUDE_FROM_ALL tools/rig_review_capture.cpp)
+        target_link_libraries(nijigenerate_rig_review_capture PRIVATE ${_ng_autorig_batch_libraries})
     endif()
     target_link_libraries(nijigenerate_autorig_saved_geometry_replay PRIVATE
         nijigenerate_autorig_native nijigenerate_core_package nijigenerate_window_theme_settings)
@@ -32,8 +37,10 @@ if(TARGET nijigenerate_runtime_core AND TARGET nijigenerate_autorig_framework
         src/nijigenerate/autorig/deterministic/native_stage_context.cpp
         src/nijigenerate/autorig/deterministic/native_stage_controls.cpp
         src/nijigenerate/autorig/deterministic/native_stage_depth.cpp
+        src/nijigenerate/autorig/deterministic/native_fit_depth.cpp
         src/nijigenerate/autorig/deterministic/native_stage_domains.cpp
         src/nijigenerate/autorig/deterministic/native_stage_features.cpp
+        src/nijigenerate/autorig/deterministic/native_fit3d.cpp
         src/nijigenerate/autorig/deterministic/native_stage_groups.cpp
         src/nijigenerate/autorig/deterministic/native_stage_lifecycle.cpp
         src/nijigenerate/autorig/deterministic/native_stage_mesh.cpp
@@ -61,6 +68,7 @@ if(TARGET nijigenerate_runtime_core AND TARGET nijigenerate_autorig_framework
         nijigenerate_runtime_core nijigenerate_autorig_framework
         nijigenerate_autorig_observation nijigenerate_autorig_evidence
         nijigenerate_autorig_controls nijigenerate_autorig_review nijigenerate_autorig_physics)
+    target_link_libraries(nijigenerate_autorig_native PRIVATE nijigenerate_autorig_fit3d)
     if(MSVC)
         target_compile_options(nijigenerate_autorig_native PRIVATE /fp:strict)
     else()

@@ -1,4 +1,5 @@
 #include "detail/evidence.hpp"
+#include "../garment_role.hpp"
 #include <common/unicode_lowercase.hpp>
 namespace nijigenerate::autorig::deterministic::evidence {
 using namespace detail;
@@ -55,10 +56,10 @@ std::string detail::nameTokens(compat::RetainedStringSlice name) {
     static const std::regex hairSideMarker("(^|_)((?:front|side|back)_?hair)([lrc])(?=_|$)");
     result=std::regex_replace(result,hairSideMarker,"$1$2_$3");
     // These nonoverlapping aliases have no order-dependent replacements.
-    for(auto [source,target]:std::array<std::pair<std::string_view,std::string_view>,12>{{
+    for(auto [source,target]:std::array<std::pair<std::string_view,std::string_view>,13>{{
         {"irides","iris"},{"eyewhite","sclera"},{"eye_white","sclera"},{"eyeslash","eyelash"},{"eylid","eyelid"},
         {"innewr","inner"},{"sholder","shoulder"},{"cloths","clothes"},{"sodenhair","side_hair"},
-        {"fronthair","front_hair"},{"backhair","back_hair"},{"sidehair","side_hair"}}}) {
+        {"fronthair","front_hair"},{"backhair","back_hair"},{"sidehair","side_hair"},{"back_of_head","back_head"}}}) {
         std::size_t start=0;
         while((start=result.find(source,start))!=std::string::npos) {
             auto end=start+source.size();if((start==0||!letter(result[start-1]))&&(end==result.size()||!letter(result[end]))) {result.replace(start,source.size(),target);start+=target.size();}else start=end;
@@ -91,7 +92,10 @@ compat::RetainedStringSlice detail::semanticRole(compat::RetainedStringSlice nam
     if(test("handwear"))return featureLiteral("arm");
     if(test("(^|_)(arm|arms|upperarm|forearm)(_|$)"))return featureLiteral("arm");
     if(test("(^|_)(leg|legs|legwear|thigh|shin|pants|socks|stocking)(_|$)"))return featureLiteral("leg");
-    if(test("(^|_)(sleeve|cuff|shoulder)(_|$)"))return featureLiteral("sleeve");
+    if(test("(^|_)(sleeve|cuff)(_|$)"))return featureLiteral("sleeve");
+    if(garment::jacketPanel(n,'_'))return featureLiteral("bodice");
+    if(test("(^|_)hood(_|$)")&&!test("(^|_)(string|tie|cord)(_|$)"))return featureLiteral("chest_accessory");
+    if(test("(^|_)shoulder(_|$)"))return featureLiteral("sleeve");
     if(test("tail"))return featureLiteral("tail");if(test("apron"))return featureLiteral("apron");
     if(test("skirt|bottomwear|train"))return test("back")?featureLiteral("skirt_back"):featureLiteral("skirt");
     if(test("corset|belt|waistwear"))return featureLiteral("waistwear");

@@ -8,13 +8,13 @@
 #include <nijigenerate/commands/depth/bone_commands.hpp>
 #include <nijigenerate/commands/depth/map_commands.hpp>
 #include <nijigenerate/commands/inspector/node_commands.hpp>
-#include <nijigenerate/commands/automesh/dynamic.hpp>
 #include <nijigenerate/core/math/source_matrix_inverse.hpp>
 #include <nijigenerate/compat/json_stringify.hpp>
 #include <nodes/composite.hpp>
 #include <nodes/grid_deformer.hpp>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 namespace nijigenerate::autorig::deterministic::native_detail {
 using namespace evidence::detail;
@@ -100,11 +100,11 @@ void setFrame(NodeRef node,Matrix matrix) {
         });
     node->transformChanged();
 }
-void movePreservingFrame(NodeRef unit,NodeRef parent) {
+void movePreservingFrame(NodeRef unit,NodeRef parent,std::optional<std::size_t> index={}) {
     auto world=unit->transform().matrix();const float absoluteSort=unit->zSortNoOffset();
     commandSource(
         [&] {
-            return createNativeObject<MoveNodeCommand>(parent,parent->children.size(),true);
+            return createNativeObject<MoveNodeCommand>(parent,index.value_or(parent->children.size()),true);
         },
         [&] {
             return editorContext({unit});
@@ -185,6 +185,10 @@ bool feedsNestedGrid(const NodeRef& parent) {
     return false;
 }
 }
+void moveFittedSurfaceUnit(NodeRef unit,NodeRef parent) {
+    movePreservingFrame(std::move(unit),std::move(parent));
+}
+
 Json buildRig(Json state,Json program,Task task) {
     Json result=state;const bool humanoid=stringGet(program,"kind","humanoid")=="humanoid";
     std::optional<hair_surface::Shell> hairShell;
@@ -401,6 +405,38 @@ Json buildRig(Json state,Json program,Task task) {
             auto origin=readNativeMap(origins,nativeString(indexNative(definition,"id")),__LINE__);
             movePreservingFrame(origin,grid);
         }
+        if (humanoid) {
+            std::set<std::uint32_t> preserve;
+            for (const auto& [name,node] : origins) preserve.insert(node->getUUID());
+            for (const auto& parameter : puppet->parameters)
+                for (const auto& binding : parameter->bindings)
+                    if (const auto node = std::dynamic_pointer_cast<nicxlive::core::nodes::Node>(
+                            binding->getTarget().getResource())) preserve.insert(node->getUUID());
+            // A plain folder does not pass GridDeformer filters to its
+            // children. Lift those children within the same rendering scope.
+            const auto lift = [&](auto&& self, const NodeRef& parent, const NodeRef& child, std::size_t& index) -> void {
+                if (child->typeId()=="Node" && !preserve.contains(child->getUUID())) {
+                    std::vector<NodeRef> nested;
+                    for (auto node : child->childrenList()) nested.push_back(node);
+                    for (const auto& node : nested) {
+                        movePreservingFrame(node,parent,index);
+                        self(self,parent,node,index);
+                    }
+                } else if (child->mustPropagate()) {
+                    std::vector<NodeRef> nested;
+                    for (auto node : child->childrenList()) nested.push_back(node);
+                    std::size_t childIndex=0;
+                    for (const auto& node : nested) self(self,child,node,childIndex);
+                }
+                ++index;
+            };
+            for (const auto& [domain,grid] : domainGrids) {
+                std::vector<NodeRef> children;
+                for (auto child : grid->childrenList()) children.push_back(child);
+                std::size_t index=0;
+                for (const auto& child : children) lift(lift,grid,child,index);
+            }
+        }
         if(humanoid&&!indexNative(indexNative(program,"hierarchy"),"face_origin").is_null()) {
             auto origin=puppet->findNodeById(uuid(indexNative(indexNative(program,"hierarchy"),"face_origin")));
             NativeIntegerMap<std::uint32_t, bool> faceParts;NodeRef grid;
@@ -424,58 +460,6 @@ Json buildRig(Json state,Json program,Task task) {
         for(auto& target:targets) {auto part=puppet->findNodeById(uuid(indexNative(target,"part")));
             assignNative(target,"absolute_zsort",static_cast<double>(part->zSortNoOffset()));
             assignNative(target,"relative_zsort",part->relZSort());assignNative(target,"composite_scope",scopeOf(part));}
-        if(humanoid) {
-            NativeIntegerMap<std::uint32_t,framework::Text> assigned;JsonArray sourceGrids;
-            for(auto target:targets) {
-                auto surface=puppet->findNodeById(uuid(indexNative(target,"grid"))),part=puppet->findNodeById(uuid(indexNative(target,"part")));
-                bool reached=false;
-                for(auto node=part->parentPtr();node;node=node->parentPtr()) {
-                    if(node==surface){reached=true;break;}if(node->typeId()!="GridDeformer")continue;
-                    auto domain=nativeString(indexNative(target,"domain_id"));
-                    if(auto previous=assigned.find(node->getUUID());previous!=assigned.end()){
-                        enforceNative(previous->second==domain,"Imported group grid spans incompatible semantic surfaces",1078);continue;}
-                    compat::Slice<Point2> points;
-                    auto deformable=std::dynamic_pointer_cast<nicxlive::core::nodes::Deformable>(node);
-                    const auto sourceVertices=deformable->getVertices();
-                    for(std::size_t i=0;i<sourceVertices.size();++i){auto v=sourceVertices.at(i);points.append(toRoot(node,v.x,v.y));}
-                    auto xs=ngRigNumbers(indexNative(target,"xs")),ys=ngRigNumbers(indexNative(target,"ys"));
-                    const auto x0=readNativeArray(xs,0,1085);
-                    const auto y0=readNativeArray(ys,0,1085);
-                    const auto width=readNativeArray(xs,xs.size()-1,1085)-x0;
-                    const auto height=readNativeArray(ys,ys.size()-1,1085)-y0;
-                    enforceNative(width>0&&height>0,"Semantic surface has degenerate bounds",1086);
-                    const auto scale=ngRigNumber(indexNative(program,"native_depth_scale"));
-                    auto sampled=sampledSurface(target,points,scale);
-                    if (sampled.empty()) {
-                        const auto frame=ngRigNumbers(indexNative(target,"parent_to_root"));
-                        for (auto& point : points) {
-                            point[0]-=readNativeArray(frame,2,1089);point[1]-=readNativeArray(frame,5,1089);
-                        }
-                        sampled=registered::ngRigSampleRegisteredDepth(xs,ys,ngRigNumbers(indexNative(target,"depth")),points);
-                    }
-                    auto depth=createNativeObject<SetDepthsCommand>();depth->target=node;
-                    for(auto v:sampled){enforceNative(std::isfinite(v),"Imported group surface depth is nonfinite",1096);depth->depths.append(static_cast<float>(v));}
-                    commandSource(
-                        [&] {
-                            return depth;
-                        },
-                        [&] {
-                            return editorContext();
-                        });
-                    for(auto bone:indexNative(target,"bones").sourceArrayValue()) {auto add=createNativeObject<AddDepthBoneSourceCommand>();
-                        add->root=root;add->target=node;add->bone=readNativeMap(bones,nativeString(bone),1103);commandSource(
-                            [&] {
-                                return add;
-                            },
-                            [&] {
-                                return editorContext();
-                            });}
-                    assigned[node->getUUID()]=domain;sourceGrids.append(objectEvidence({{stringLiteralEvidence("grid"),node->getUUID()},{stringLiteralEvidence("surface"),indexNative(target,"grid")}}));
-                }
-                enforceNative(reached,"Material escaped its semantic surface",1109);
-            }
-            assignNative(state,"source_group_grids",sourceGrids);
-        }
         // Reparented parts must not keep the old composite's offscreen matrices.
         // Invalidate emptied composites too, otherwise their cached eyes remain visible.
         const auto refreshRendering = [&](auto&& self, NodeRef node) -> void {
@@ -498,41 +482,49 @@ Json buildRig(Json state,Json program,Task task) {
             assignNative(result,"neck_pitch_attachment",*attachment);
         assignNative(result,"program_sha256",indexNative(program,"content_sha256"));
     });
-    // Grid processing is completed below, outside the main-thread callback.
+    // The registered layout already defines the local axes for every surface.
     if(humanoid) {
+        std::array<std::size_t,2> bodyResolution{};
+        for (const auto& target : indexNative(result,"targets").sourceArrayValue()) {
+            if (stringGet(target,"reference_component","")!="face") continue;
+            bodyResolution[0] = std::max(bodyResolution[0],indexNative(target,"xs").sourceArrayValue().size());
+            bodyResolution[1] = std::max(bodyResolution[1],indexNative(target,"ys").sourceArrayValue().size());
+        }
+        const auto denseAxis = [](compat::Slice<double> axis, std::size_t resolution) {
+            if (axis.size()<2 || axis.size()>=resolution) return axis;
+            const auto pitch = (axis[axis.size()-1]-axis[0])/double(resolution-1);
+            compat::Slice<double> result;
+            for (std::size_t i=1; i<axis.size(); ++i) {
+                const auto a = axis[i-1], b = axis[i];
+                const auto cells = std::max(1.,std::ceil((b-a)/pitch));
+                for (std::size_t j=0; j<cells; ++j) result.append(std::lerp(a,b,j/cells));
+            }
+            result.append(axis[axis.size()-1]);
+            return result;
+        };
         NativeIntegerMap<std::uint32_t, bool> processed;
         for(auto target:indexNative(result,"targets").sourceArrayValue()) {
             auto id=uuid(indexNative(target,"grid"));if(processed.contains(id))continue;processed[id]=true;
-            using Processor=viewport::vertex::automesh::grid::GridAutoMeshProcessor;
-            auto processor=createNativeObject<Processor>();processor->maskThreshold=15;processor->margin=0;
-            processor->xSegments=1;processor->ySegments=1;processor->scaleX={0,1};processor->scaleY={0,1};
-            auto applyGrid=[&] {
-                std::shared_ptr<commands::CommandResult> applied;
-                task->runOnMainThread([&] {auto grid=project::incActivePuppet()->findNodeById(id);
-                    applied=commandSource(
-                        [&] {
-                            return createNativeObject<commands::automesh::dynamic::ApplyAutoMeshPT<Processor>>( processor,compat::SharedDelegate<bool()>{[task]{return task->isCanceled();}});
-                        },
-                        [&] {
-                            return editorContext({grid});
-                        });});
-                applied=applied->waitForCompletion();enforceNativeLazy(applied->succeeded,[&] { return applied->message; },1135);
-            };
-            applyGrid();compat::Slice<double> boundsX,boundsY;
-            task->runOnMainThread([&] {auto grid=std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(
-                project::incActivePuppet()->findNodeById(id));auto data=serializedJson(grid);
-                boundsX=ngRigNumbers(indexNative(data,"grid_axis_x"));boundsY=ngRigNumbers(indexNative(data,"grid_axis_y"));});
-            enforceNative(boundsX.size()==2&&boundsY.size()==2&&boundsX[1]>boundsX[0]&&boundsY[1]>boundsY[0],"Grid AutoMesh returned degenerate alpha bounds",1145);
+            ngRigCheckpoint(task);
             const bool headSurface = stringGet(target,"owner","") == "head";
-            processor->scaleX=advanced(ngRigNumbers(indexNative(target,"xs")),boundsX,headSurface);
-            processor->scaleY=advanced(ngRigNumbers(indexNative(target,"ys")),boundsY,headSurface);applyGrid();Json generated;
+            auto desiredX=ngRigNumbers(indexNative(target,"xs")),desiredY=ngRigNumbers(indexNative(target,"ys"));
+            if (!headSurface) {
+                desiredX=denseAxis(desiredX,bodyResolution[0]);
+                desiredY=denseAxis(desiredY,bodyResolution[1]);
+            }
+            const auto axisX=registeredGridAxis(desiredX),axisY=registeredGridAxis(desiredY);
+            enforceNative(axisX.size()>=2&&axisY.size()>=2,"Registered rig grid has degenerate axes",__LINE__);
+            Json generated;
             task->runOnMainThread([&] {
                 auto grid=std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(project::incActivePuppet()->findNodeById(id));
+                using Grid = nicxlive::core::nodes::GridDeformer;
+                grid->setGridAxes(std::vector<float>(axisX.begin(),axisX.end()),std::vector<float>(axisY.begin(),axisY.end()));
                 auto data=serializedJson(grid);auto xs=ngRigNumbers(indexNative(data,"grid_axis_x")),ys=ngRigNumbers(indexNative(data,"grid_axis_y"));
                 compat::Slice<Point2> local,world;
                 const auto sourceVertices=grid->getVertices();
                 for(std::size_t i=0;i<sourceVertices.size();++i){auto p=sourceVertices.at(i);local.append(Point2(p.x,p.y));world.append(toRoot(grid,p.x,p.y));}
-                auto values=[&] {
+                const auto values=[&] {
+                    if (!headSurface) return compat::Slice<double>{};
                     auto sampled=sampledSurface(target,world,1.);
                     if (!sampled.empty()) return sampled;
                     const auto sampleXs=ngRigNumbers(indexNative(target,"xs"));
@@ -540,65 +532,26 @@ Json buildRig(Json state,Json program,Task task) {
                     const auto sampleDepths=ngRigNumbers(indexNative(target,"depth_model_units"));
                     return registered::ngRigSampleRegisteredDepth(sampleXs,sampleYs,sampleDepths,local);
                 }();
-                for(auto& value:values)value=std::rint(value/ngRigNumber(indexNative(program,"native_depth_scale"))*1e6)/1e6;
-                auto depth=createNativeObject<SetDepthsCommand>();depth->target=grid;
-                for(auto v:values)depth->depths.append(static_cast<float>(v));commandSource(
-                    [&] {
-                        return depth;
-                    },
-                    [&] {
-                        return editorContext();
-                    });
-                generated=objectEvidence({{stringLiteralEvidence("xs"),valuesJson(xs)},{stringLiteralEvidence("ys"),valuesJson(ys)},{stringLiteralEvidence("depth"),valuesJson(values)},
-                    {stringLiteralEvidence("points"),ngRigPointsJson(world)},{stringLiteralEvidence("processor"),"grid"},{stringLiteralEvidence("direct_mesh_definition"),false}});
+                compat::Slice<double> normalized;
+                if (headSurface) {
+                    const auto scale=ngRigNumber(indexNative(program,"native_depth_scale"));
+                    auto depth=createNativeObject<SetDepthsCommand>();
+                    depth->target=grid;
+                    for (auto value : values) {
+                        const auto z=std::rint(value/scale*1e6)/1e6;
+                        normalized.append(z);
+                        depth->depths.append(static_cast<float>(z));
+                    }
+                    commandSource([&] { return depth; },[&] { return editorContext(); });
+                }
+                generated=objectEvidence({{stringLiteralEvidence("xs"),valuesJson(xs)},{stringLiteralEvidence("ys"),valuesJson(ys)},{stringLiteralEvidence("depth"),valuesJson(normalized)},
+                    {stringLiteralEvidence("points"),ngRigPointsJson(world)},{stringLiteralEvidence("processor"),"grid"},{stringLiteralEvidence("direct_mesh_definition"),true}});
             });
             for(auto& updated:indexNative(result,"targets").sourceArrayValue())if(uuid(indexNative(updated,"grid"))==id)
                 for(auto key:{"xs","ys","depth","points"})assignNative(updated,key,indexNative(generated,key));
-            task->previewJson(nativeText({"grid-automesh-",ngRigDigest(indexNative(target,"domain_id")).view().substr(0,16)}),generated);
+            task->previewJson(nativeText({"grid-",ngRigDigest(indexNative(target,"domain_id")).view().substr(0,16)}),generated);
         }
-        task->runOnMainThread([&] {
-            auto puppet=project::incActivePuppet();auto root=puppet->findNodeById(uuid(indexNative(result,"rigRoot")));
-            for(auto source:get(state,"source_group_grids",JsonArray{}).sourceArrayValue()) {
-                auto node=std::dynamic_pointer_cast<nicxlive::core::nodes::Deformable>(puppet->findNodeById(uuid(indexNative(source,"grid"))));
-                for(auto target:indexNative(result,"targets").sourceArrayValue())if(uuid(indexNative(target,"grid"))==uuid(indexNative(source,"surface"))) {
-                    const auto frame=ngRigNumbers(indexNative(target,"parent_to_root"));
-                    compat::Slice<Point2> points;
-                    const auto sourceVertices=node->getVertices();
-                    for(std::size_t i=0;i<sourceVertices.size();++i){const auto v=sourceVertices.at(i);
-                        points.append(toRoot(node,v.x,v.y));}
-                    auto values=[&] {
-                        auto sampled=sampledSurface(target,points,ngRigNumber(indexNative(program,"native_depth_scale")));
-                        if (!sampled.empty()) return sampled;
-                        for (auto& p : points) {
-                            p[0]-=readNativeArray(frame,2,1187);
-                            p[1]-=readNativeArray(frame,5,1187);
-                        }
-                        const auto sampleXs=ngRigNumbers(indexNative(target,"xs"));
-                        const auto sampleYs=ngRigNumbers(indexNative(target,"ys"));
-                        const auto sampleDepths=ngRigNumbers(indexNative(target,"depth"));
-                        return registered::ngRigSampleRegisteredDepth(sampleXs,sampleYs,sampleDepths,points);
-                    }();
-                    auto depth=createNativeObject<SetDepthsCommand>();depth->target=node;
-                    for(auto value:values)depth->depths.append(static_cast<float>(value));commandSource(
-                        [&] {
-                            return depth;
-                        },
-                        [&] {
-                            return editorContext();
-                        });
-                    if(auto rule=target.sourceObjectRef().if_contains("bone_influence_rule")) {
-                        auto influence=createNativeObject<SetDepthBoneInfluenceRuleCommand>();influence->root=root;influence->target=node;
-                        influence->rule=compat::ngJsonStringify(*rule);commandSource(
-                            [&] {
-                                return influence;
-                            },
-                            [&] {
-                                return editorContext();
-                            });
-                    }break;
-                }
-            }
-        });
+
     }
     return result;
 }

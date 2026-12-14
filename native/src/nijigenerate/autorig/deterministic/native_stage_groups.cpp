@@ -3,8 +3,6 @@
 #include "detail/evidence.hpp"
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/commands/node/node_commands.hpp>
-#include <nijigenerate/commands/automesh/dynamic.hpp>
-#include <nijigenerate/viewport/vertex/automesh/grid.hpp>
 #include <nodes/projectable.hpp>
 
 namespace nijigenerate::autorig::deterministic::native_detail {
@@ -86,7 +84,7 @@ Json prepareSourceGroups(Json state, Task task) {
         auto desired = hasMaterial && (onlyEyes || onlyMouth) ?
             compat::RetainedString::fromStaticLiteral("DynamicComposite") :
             get(group, "clipping_surface", false).as_bool() ? compat::RetainedString::fromStaticLiteral("Composite") :
-                compat::RetainedString::fromStaticLiteral("GridDeformer");
+                compat::RetainedString::fromStaticLiteral("Node");
         task->runOnMainThread([&] {
             auto node = project::incActivePuppet()->findNodeById(uuid(group.sourceIndexValue("uuid")));
             enforceNative(node && compat::ngRequireObject(node->parentPtr())->getUUID() == uuid(group.sourceIndexValue("parent")),
@@ -96,6 +94,10 @@ Json prepareSourceGroups(Json state, Task task) {
             };
             if (node->typeId() == "Composite")
                 desired = compat::RetainedString::fromStaticLiteral("Composite");
+            // Ordinary source folders preserve ordering and transforms. Their
+            // Parts get a shared semantic grid during build.
+            if (desired.view() == "Node" && node->typeId() == "GridDeformer")
+                desired = compat::RetainedString::fromStaticLiteral("GridDeformer");
             // Source groups are visited parent first. Keep the outer render
             // surface and retain the inner group as a transform-only node.
             if (isSurface(desired.view()) || isSurface(node->typeId().view())) {
@@ -109,14 +111,6 @@ Json prepareSourceGroups(Json state, Task task) {
             NativeVector<std::uint32_t> children;
             for (auto childRange = node->childrenList(); auto child : childRange) children.push_back(child->getUUID());
             if (node->typeId().view() != desired.view()) {
-                if (node->typeId() != "Node" && desired.view() == "GridDeformer")
-                    node = createSourceNode(
-                        [&] {
-                            return createNativeObject<ConvertToCommandT<true>>(compat::RetainedString::fromStaticLiteral("Node"));
-                        },
-                        [&] {
-                            return editorContext({node});
-                        });
                 node = createSourceNode(
                     [&] {
                         return createNativeObject<ConvertToCommandT<true>>(desired);
@@ -135,28 +129,6 @@ Json prepareSourceGroups(Json state, Task task) {
         prepared.append(objectEvidence({{stringLiteralEvidence("uuid"), group.sourceIndexValue("uuid")},
             {stringLiteralEvidence("type"),core::settings::SettingsString(desired)}, {stringLiteralEvidence("active"), hasMaterial},
             {stringLiteralEvidence("feature"), hasMaterial && onlyEyes ? "eye" : hasMaterial && onlyMouth ? "mouth" : ""}}));
-    }
-    for (std::size_t i = prepared.size(); i > 0; --i) {
-        auto group = prepared[i - 1];
-        if (!group.sourceIndexValue("active").as_bool() || group.sourceIndexValue("type").as_string().view() != "GridDeformer") continue;
-        using Grid = viewport::vertex::automesh::grid::GridAutoMeshProcessor;
-        auto processor = createNativeObject<Grid>();
-        processor->maskThreshold = 1; processor->margin = 0; processor->xSegments = 10; processor->ySegments = 10;
-        processor->scaleX = {}; processor->scaleY = {};
-        for (unsigned j = 0; j < 11; ++j) { processor->scaleX.append(j / 10.0f); processor->scaleY.append(j / 10.0f); }
-        compat::SharedDelegate<bool()> canceled = [task] { return task->isCanceled(); };
-        std::shared_ptr<commands::CommandResult> result;
-        task->runOnMainThread([&] {
-            auto node = project::incActivePuppet()->findNodeById(uuid(group.sourceIndexValue("uuid")));
-            result = commandSource(
-                [&] {
-                    return createNativeObject<commands::automesh::dynamic::ApplyAutoMeshPT<Grid>>( processor, canceled);
-                },
-                [&] {
-                    return editorContext({node});
-                });
-        });
-        result = result->waitForCompletion(); enforceNativeLazy(result->succeeded,[&] { return result->message; },631);
     }
     state.sourceIndexAssignSlot(compat::RetainedString::fromStaticLiteral("prepared_groups")) = Json(prepared);
     return state;

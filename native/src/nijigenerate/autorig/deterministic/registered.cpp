@@ -620,69 +620,17 @@ void coupleHeadLookDrivers(SettingsJsonArray& drivers) {
     // Face::Roll is inherited from the neck bone.
 }
 
-double neutralChestRelief(compat::Slice<double> xs, compat::Slice<double> ys,
-        compat::Slice<double> relief, Point2 p, double reference) {
-    // Coordinates are in the registered body frame, in pelvis-to-neck units.
-    constexpr double upper = -1.02;
-    constexpr double lower = -.44;
-    if (p[1] <= upper || p[1] >= lower || std::abs(p[0]) >= .53) return reference;
-    const double across = 1. - head_surface::ease((std::abs(p[0]) - .30) / .23);
-    const double along = head_surface::ease((p[1] - upper) / .14) *
-        head_surface::ease((lower - p[1]) / .12);
-    const double baseline = std::lerp(sample(xs, ys, relief, {p[0], upper}),
-        sample(xs, ys, relief, {p[0], lower}), (p[1] - upper) / (lower - upper));
-    return std::lerp(reference, baseline, across * along);
-}
-
-constexpr double defaultChestRelief = .15;
-
-double projectedChestRelief(double width, double height, double offset, double overhang) {
-    // All input lengths use the torso length as their unit. A taller outline
-    // adds relief independently of its width, offset and overhang.
-    const double linearRelief = .28*width + .12*height + .12*offset + .30*overhang;
-    // Increase the response for larger outlines while keeping the ordinary
-    // scale around the reference relief.
-    constexpr double referenceRelief = .18;
-    constexpr double extraLargePartGain = .75;
-    return linearRelief + extraLargePartGain*std::max(0.,linearRelief-referenceRelief);
-}
-
-double chestLobe(Point2 p, Point2 center, Point2 radius, double relief = defaultChestRelief) {
-    // Mirror two compact volumes around the sternum. Both fall to zero with
-    // zero slope at their edges, so the chest joins the surrounding rib cage.
-    const double x = (p[0]-center[0])/radius[0], y = (p[1]-center[1])/radius[1];
-    const double support = std::max(0., 1. - x*x - y*y);
-    return relief * support * support;
-}
-
 struct ChestArc {
     Point2 center;
     double top, bottom;
     std::vector<head_surface::Row> rows;
     bool positiveSide;
-    double crestDepth{};
-    double relief{};
 
     double sectionCenter(Point2 span) const {
         return std::clamp(center[0],std::lerp(span[0],span[1],.15),std::lerp(span[0],span[1],.85));
     }
 
-    double blendAt(Point2 p, double medialExtension = 0.) const {
-        if (p[1] <= top || p[1] >= bottom) return 0.;
-        const auto span = head_surface::sample(rows,p[1]);
-        const double x = sectionCenter(span);
-        const bool onPositiveSide = p[0]>=x;
-        const double side = onPositiveSide ? span[1]-x : x-span[0];
-        if (side <= 0.) return 0.;
-        // The visible outer rim is a silhouette, not the attachment to the
-        // rib cage. Continue the curve behind that rim before handing off to
-        // the torso field, with the falloff tied to the local contour width.
-        const double radius = onPositiveSide==positiveSide ? 1.5*side : side+medialExtension;
-        const double u = (p[0]-x)/radius;
-        const double v = (p[1]-center[1])/(p[1]<center[1] ? center[1]-top : bottom-center[1]);
-        const double support = std::max(0.,1.-u*u)*std::max(0.,1.-v*v);
-        return support * support;
-    }
+
 };
 
 struct ChestPair {
@@ -690,25 +638,7 @@ struct ChestPair {
 
     explicit operator bool() const { return left && right && left->center[0] < right->center[0]; }
 
-    Point2 weights(Point2 p) const {
-        const double y = p[1];
-        if (y<=std::max(left->top,right->top) || y>=std::min(left->bottom,right->bottom))
-            return {left->blendAt(p),right->blendAt(p)};
-        const auto l = head_surface::sample(left->rows,y), r = head_surface::sample(right->rows,y);
-        const double leftWidth = l[1]-left->sectionCenter(l);
-        const double rightWidth = right->sectionCenter(r)-r[0];
-        const double width = std::min(leftWidth,rightWidth);
-        if (width<=0.) return {left->blendAt(p),right->blendAt(p)};
-        // An observed opening stays open. When the volumes meet, round the
-        // inner shoulders into one saddle instead of tapering to two flat rims.
-        const double gap = std::max(0.,r[0]-l[1]);
-        const double top = std::max(left->top,right->top), bottom = std::min(left->bottom,right->bottom);
-        const double envelope = head_surface::ease((y-top)/(.25*(bottom-top))) *
-            head_surface::ease((bottom-y)/(.25*(bottom-top)));
-        const double extension = (.45*width+.5*gap) * envelope *
-            (1.-head_surface::ease(gap/(.65*width)));
-        return {left->blendAt(p,extension),right->blendAt(p,extension)};
-    }
+
 };
 
 // Fit the free outer/lower rim, avoiding the upper attachment to torso and arm.
@@ -795,123 +725,11 @@ std::optional<ChestArc> fitChestArc(const compat::Slice<Point2>& cloud, double s
 }
 
 struct ChestProfile {
-    Point2 left{-.21,-.72}, right{.21,-.72}, radius{.24,.21};
+    Point2 left{-.21,-.72}, right{.21,-.72};
     bool hasLeft = true, hasRight = true;
     std::optional<ChestArc> leftArc, rightArc;
-    double fallbackRelief = defaultChestRelief;
 
-    double fallbackReliefAt(Point2 p) const {
-        return (hasLeft && !leftArc ? chestLobe(p,left,radius,fallbackRelief) : 0.) +
-            (hasRight && !rightArc ? chestLobe(p,right,radius,fallbackRelief) : 0.);
-    }
 };
-struct NeckSurface {
-    Point2 top;
-    Point2 down;
-    double height;
-    double radius;
-    double topDepth;
-    double baseDepth;
-    std::vector<head_surface::Row> outline;
-
-    double station(Point2 p) const { return dot(sub(p,top),down); }
-    Point2 across() const { return {down[1],-down[0]}; }
-    double distanceToNeck(Point2 p) const {
-        const double y=std::max(dot(p,down),outline.front().y);
-        const double x=dot(p,across());
-        const auto bounds=head_surface::sample(outline,y);
-        if (y<=outline.back().y && x>=bounds[0] && x<=bounds[1]) return 0.;
-        const auto distanceSquared=[&](Point2 a,Point2 b) {
-            const auto edge=sub(b,a);
-            const auto delta=sub(Point2{x,y},a);
-            const auto t=std::clamp(dot(delta,edge)/dot(edge,edge),0.,1.);
-            const auto remainder=sub(delta,{t*edge[0],t*edge[1]});
-            return dot(remainder,remainder);
-        };
-        const auto& last=outline.back();
-        double closest=distanceSquared({last.bounds[0],last.y},{last.bounds[1],last.y});
-        for (std::size_t i=1;i<outline.size();++i) {
-            const auto& a=outline[i-1];
-            const auto& b=outline[i];
-            for (std::size_t side=0;side<2;++side)
-                closest=std::min(closest,distanceSquared({a.bounds[side],a.y},{b.bounds[side],b.y}));
-        }
-        return std::sqrt(closest);
-    }
-    double depth(Point2 p, double original) const {
-        const double outside=std::max(0.,distanceToNeck(p)-.15*radius);
-        // Bound the depth change away from the painted neck in every
-        // direction, including where the lower collar flares to the sides.
-        const double ramp=.5*radius;
-        const double rise=outside<ramp ? outside*outside/(2.*ramp) : outside-.5*ramp;
-        const double limit=std::lerp(topDepth,baseDepth,head_surface::ease(station(p)/height))+.70*rise;
-        return std::min(original,limit);
-    }
-};
-
-void fitNeckSurface(Json& surface, const NeckSurface& neck, const auto& depthAt,
-                    const Json* skin=nullptr) {
-    const auto frame=ngRigNumbers(at(surface,"parent_to_root"));
-    const Point2 origin{frame[2],frame[5]};
-    const auto oldXs=ngRigNumbers(at(surface,"xs")), oldYs=ngRigNumbers(at(surface,"ys"));
-    const auto oldDepths=ngRigNumbers(at(surface,"depth_model_units"));
-    auto xs=oldXs.duplicate(), ys=oldYs.duplicate();
-    const auto add=[&](compat::Slice<double>& axis,double value) {
-        const auto bounds=std::ranges::minmax_element(axis);
-        if (value>*bounds.min && value<*bounds.max &&
-            std::ranges::none_of(axis,[&](double existing) {return std::abs(existing-value)<.015*neck.radius;}))
-            axis.append(value);
-    };
-    if (skin) {
-        // Sample the actual parent Grid's field at the neck, using its rows
-        // and columns so the child Grid does not smooth across that contact.
-        const auto skinFrame=ngRigNumbers(at(*skin,"parent_to_root"));
-        const double reach=2.5*neck.radius;
-        for (const auto x : ngRigNumbers(at(*skin,"xs"))) {
-            const double world=x+skinFrame[2];
-            if (std::abs(world-neck.top[0])<reach) add(xs,world-origin[0]);
-        }
-        const double bottom=neck.top[1]+neck.outline.back().y-dot(neck.top,neck.down);
-        for (const auto y : ngRigNumbers(at(*skin,"ys"))) {
-            const double world=y+skinFrame[5];
-            if (world>=neck.top[1]-neck.radius && world<=bottom+reach) add(ys,world-origin[1]);
-        }
-    } else {
-        const auto across=neck.across();
-        const double first=dot(neck.top,neck.down);
-        const double last=neck.outline.back().y;
-        // Resolve the curved collar edge throughout the painted neck. A
-        // single cell across the lower flare interpolates from the chest.
-        const double length=last-neck.outline.front().y;
-        const auto segments=static_cast<std::size_t>(std::clamp(std::ceil(length/(.4*neck.radius)),1.,24.));
-        for (std::size_t i=1;i<segments;++i) {
-            const double along=std::lerp(neck.outline.front().y,last,static_cast<double>(i)/segments);
-            const auto row=head_surface::sample(neck.outline,along);
-            add(ys,std::midpoint(row[0],row[1])*across[1]+along*neck.down[1]-origin[1]);
-        }
-        for (const double along : {first,first+.5*neck.height,first+neck.height,
-                std::midpoint(first+neck.height,last),last,last+.65*neck.radius,last+1.5*neck.radius}) {
-            const auto row=head_surface::sample(neck.outline,along);
-            const double center=std::midpoint(row[0],row[1]);
-            add(ys,center*across[1]+along*neck.down[1]-origin[1]);
-            for (const double lateral : {row[0]-.7*neck.radius,row[0],center,row[1],row[1]+.7*neck.radius})
-                add(xs,lateral*across[0]+along*neck.down[0]-origin[0]);
-        }
-    }
-    std::ranges::sort(xs);
-    std::ranges::sort(ys);
-    compat::Slice<Point2> points;
-    compat::Slice<double> depths;
-    for (const auto y : ys) for (const auto x : xs) {
-        const Point2 point{x+origin[0],y+origin[1]};
-        points.append(point);
-        depths.append(depthAt(point,sample(oldXs,oldYs,oldDepths,{x,y})));
-    }
-    set(surface,"xs",numbersJson(xs));
-    set(surface,"ys",numbersJson(ys));
-    set(surface,"points",ngRigPointsJson(points));
-    set(surface,"depth_model_units",numbersJson(depths));
-}
 
 }
 Json ngRigRegisterProgram(Json program, Json observation) {
@@ -1064,21 +882,10 @@ Json ngRigRegisterProgram(Json program, Json observation) {
     const bool fitChestDepth = hasChestLayers || contracts::ngRigGet(options,
         literalKey(feminineChestDepthOption), Json(false)).as_bool();
     auto bodyFrame = aa(frames,"body",289);
-    const double bodyWidth = std::hypot(bodyFrame.matrix[0],bodyFrame.matrix[2]);
     const auto chestPoint = [&](Point2 p) -> Point2 {
         const auto& m = bodyFrame.matrix;
         return {bodyFrame.origin[0]+m[0]*p[0]+m[1]*p[1],
             bodyFrame.origin[1]+m[2]*p[0]+m[3]*p[1]};
-    };
-    const auto chestCover = at(at(common,"components"),"topwear/front");
-    const auto chestCoverDepth = at(chestCover,"depth");
-    const auto chestCoverXs = ngRigNumbers(at(chestCover,"axis_x"));
-    const auto chestCoverYs = ngRigNumbers(at(chestCover,"axis_y"));
-    const auto chestCoverRelief = ngRigNumbers(at(chestCoverDepth,"relief"));
-    const double chestCoverPlane = ngRigNumber(at(chestCoverDepth,"plane_offset"));
-    const auto chestBaseDepth = [&](Point2 p) {
-        const double base = sample(chestCoverXs,chestCoverYs,chestCoverRelief,p);
-        return chestCoverPlane + neutralChestRelief(chestCoverXs,chestCoverYs,chestCoverRelief,p,base);
     };
     detail::RegisteredStringAA<ChestProfile> chestProfiles;
     std::array<std::optional<ChestArc>,2> integratedChest;
@@ -1096,17 +903,6 @@ Json ngRigRegisterProgram(Json program, Json observation) {
             }
         }
         const auto torsoRows = head_surface::outlineRows(torsoOutline,head_surface::Frame{},.008);
-        const auto sizeRelief = [&](Point2 center, Point2 span, double height,bool positive) {
-            const double width=(span[1]-span[0])*bodyWidth/torso;
-            const double offset=std::abs(center[0])*bodyWidth/torso;
-            double overhang = 0.;
-            if (!torsoRows.empty() && center[1]>=torsoRows.front().y && center[1]<=torsoRows.back().y) {
-                const auto torsoSpan=head_surface::sample(torsoRows,center[1]);
-                const double excess=positive ? span[1]-torsoSpan[1] : torsoSpan[0]-span[0];
-                overhang=std::max(0.,excess)*bodyWidth/torso;
-            }
-            return projectedChestRelief(width,height,offset,overhang);
-        };
         if (!hasChestLayers) {
             const double shoulderY=std::midpoint(bodyFrame.affineTo(upperArmLeft)[1],
                 bodyFrame.affineTo(upperArmRight)[1]);
@@ -1165,8 +961,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                     }
                     const auto span=head_surface::sample(rows,chestY);
                     const Point2 center{std::midpoint(span[0],span[1]),chestY};
-                    integratedChest[side]=ChestArc{center,top,bottom,std::move(rows),positive,0.,
-                        sizeRelief(center,span,bottom-top,positive)};
+                    integratedChest[side]=ChestArc{center,top,bottom,std::move(rows),positive};
                 }
             }
         }
@@ -1206,25 +1001,12 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                 const double half = (fitted[2]-fitted[0])*(joined ? .25 : .5);
                 profile.left=frame.toFrame(chestPoint({center-(joined ? half : 0.),y}));
                 profile.right=frame.toFrame(chestPoint({center+(joined ? half : 0.),y}));
-                profile.radius={half*1.12,.47*height};
-                profile.fallbackRelief=projectedChestRelief(2.*half*bodyWidth/torso,height,
-                    (joined ? half : std::abs(center))*bodyWidth/torso,0.);
                 const double splitX = joined ? std::clamp(0.,fitted[0]+half,fitted[2]-half) : 0.;
-                const auto fitArc = [&](bool positive) {
-                    auto arc=fitChestArc(primaryOutline,splitX,positive,joined);
-                    if (arc) {
-                        const auto span=head_surface::sample(arc->rows,arc->center[1]);
-                        const double height=arc->rows.back().y-arc->rows.front().y;
-                        const auto point=frame.toFrame(chestPoint(arc->center));
-                        arc->crestDepth=chestBaseDepth(point)+sizeRelief(arc->center,span,height,positive);
-                    }
-                    return arc;
-                };
                 if (profile.hasLeft) {
-                    profile.leftArc=fitArc(false);
+                    profile.leftArc=fitChestArc(primaryOutline,splitX,false,joined);
                 }
                 if (profile.hasRight) {
-                    profile.rightArc=fitArc(true);
+                    profile.rightArc=fitChestArc(primaryOutline,splitX,true,joined);
                 }
             }
             chestProfiles[at(domain,"id").as_string()] = profile;
@@ -1237,11 +1019,6 @@ Json ngRigRegisterProgram(Json program, Json observation) {
     }
     const ChestPair integratedPair{integratedChest[0] ? &*integratedChest[0] : nullptr,
         integratedChest[1] ? &*integratedChest[1] : nullptr};
-    const auto integratedReliefAt = [&](Point2 p) {
-        if (!integratedPair) return 0.;
-        const auto weights = integratedPair.weights(bodyFrame.affineTo(p));
-        return weights[0]*integratedPair.left->relief + weights[1]*integratedPair.right->relief;
-    };
     std::array<double,4> extent={inf,inf,-inf,-inf}; detail::RegisteredStringAA<Json> registered;
     for(auto domain:domains) {
         auto carrier=at(at(program,"carriers"),std::size_t{0});
@@ -1340,92 +1117,20 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                 anchorChestPoint({std::midpoint(left[0],right[0]),std::midpoint(left[1],right[1])},ax,ay);
         }
         auto xs=anchoredAxis(bounds[0],bounds[2],nx,ax),ys=anchoredAxis(bounds[1],bounds[3],ny,ay);
-        // Keep the original validation reads even though evaluation below reads each current component again.
-        auto cx=ngRigNumbers(at(component,"axis_x")),cy=ngRigNumbers(at(component,"axis_y"));
-        auto relief=ngRigNumbers(at(at(component,"depth"),"relief"));
-        auto unit=at(at(component,"depth"),"units").as_string().view()=="face width"?faceBounds[2]-faceBounds[0]:torso;
-        (void)cx; (void)cy; (void)relief; (void)unit;
-        compat::Slice<double> depths; compat::Slice<Point2> points;
-        for(auto y:ys) for(auto x:xs) {
-            Point2 p={x+origin[0],y+origin[1]}; points.append(p); double depth=0,total=0;
-            const auto sides=bilateral?
-                compat::Slice<core::settings::SettingsString>{literalKey("r"),literalKey("l")}:
-                compat::Slice<core::settings::SettingsString>{literalKey("")};
-            for(auto side:sides) {
-                auto current=side.empty()?component:
-                    at(at(common,"components"),joinEnforceMessage(joinEnforceMessage(family,"/"),side.view()));
-                auto field=aa(frames,at(current,"frame").as_string().view(),319); double weight=1;
-                if(bilateral) {
-                    const auto suffix=side.view()=="r"?literalKey("R"):literalKey("L");
-                    const auto names=family=="arm"?
-                        compat::Slice<core::settings::SettingsString>{
-                            literalKey("UpperArm"),literalKey("Forearm"),literalKey("Hand")}:
-                        compat::Slice<core::settings::SettingsString>{
-                            literalKey("Thigh"),literalKey("Shin"),literalKey("Foot")};
-                    const auto boneName=[&](std::size_t index) {
-                        const auto name=indexed(names,index,index==2?324:323);
-                        return joinEnforceMessage(joinEnforceMessage(name.view(),"."),suffix.view());
-                    };
-                    compat::Slice<Point2> line{
-                        get(boneName(0)),get(boneName(1)),get(boneName(2)),get(boneName(2),"tail")};
-                    double distance=inf;
-                    for(std::size_t i=0;i<3;++i) {
-                        const auto next=indexed(line,i+1,327),previous=indexed(line,i,327);
-                        const auto axis=sub(next,previous);
-                        const auto t=clamp(dot(sub(p,indexed(line,i,327)),axis)/dot(axis,axis),0.,1.);
-                        distance=dmin(distance,norm({p[0]-indexed(line,i,328)[0]-t*axis[0],
-                            p[1]-indexed(line,i,328)[1]-t*axis[1]}));
-                    }
-                    auto squared=dmax(distance,torso*.002); squared*=squared; weight=1/(squared*squared);
-                }
-                const auto currentUnit=at(at(current,"depth"),"units").as_string().view()=="face width"?faceBounds[2]-faceBounds[0]:torso;
-                const auto planeOffset = ngRigNumber(at(at(current,"depth"),"plane_offset"));
-                const auto fieldXs = ngRigNumbers(at(current,"axis_x"));
-                const auto fieldYs = ngRigNumbers(at(current,"axis_y"));
-                const auto fieldRelief = ngRigNumbers(at(at(current,"depth"),"relief"));
-                const auto framePoint = field.toFrame(p);
-                auto sampled = sample(fieldXs,fieldYs,fieldRelief,framePoint);
-                if (role.view() == "torso" || role.view() == "topwear/front") {
-                    sampled = neutralChestRelief(fieldXs, fieldYs, fieldRelief, framePoint, sampled);
-                }
-                auto surfaceDepth = (planeOffset + sampled) * currentUnit;
-                double chestRelief = 0.;
-                const auto chestLocal = bodyFrame.affineTo(p);
-                if (useLayeredPair) {
-                    const auto weights = layeredChest.weights(chestLocal);
-                    const double clearance = chestAttachment ? .006 : 0.;
-                    const double left = (layeredChest.left->crestDepth+clearance)*currentUnit;
-                    const double right = (layeredChest.right->crestDepth+clearance)*currentUnit;
-                    // Evaluate both volumes against the same base. Sequential
-                    // interpolation lets the last lobe overwrite the saddle.
-                    surfaceDepth += (weights[0]*(left-surfaceDepth)+weights[1]*(right-surfaceDepth)) /
-                        std::max(1.,weights[0]+weights[1]);
-                } else for (const auto& profile : profiles) {
-                    chestRelief+=profile.fallbackReliefAt(framePoint);
-                    for (const auto* arc : {&profile.leftArc,&profile.rightArc}) {
-                        if (!*arc) continue;
-                        const double weight=(*arc)->blendAt(chestLocal);
-                        const double clearance=splitCover && chestAttachment ? .006 : 0.;
-                        // Blend to a common crest so the underlying torso slope
-                        // cannot pull the fitted peak toward the sternum.
-                        surfaceDepth=std::lerp(surfaceDepth,((*arc)->crestDepth+clearance)*currentUnit,weight);
-                    }
-                }
-                if (chestRelief > 0. && splitCover && chestAttachment) {
-                    // Follow the same underlying surface where the straps pass
-                    // over the bust, and blend back to their own field at its edge.
-                    const double cover = chestBaseDepth(framePoint);
-                    surfaceDepth = std::lerp(surfaceDepth,(cover+.006)*currentUnit,
-                        head_surface::ease(chestRelief/.035));
-                }
-                surfaceDepth += chestRelief * currentUnit;
-                const auto& boneDepths=at(common,"bone_z");
-                const auto originName=at(at(current,"depth"),"origin").as_string();
-                const auto originDepth=ngRigNumber(at(boneDepths,originName.view()));
-                depth += weight * (surfaceDepth + originDepth * torso);
-                total+=weight;
-            }
-            depths.append(depth/total);
+        compat::Slice<double> depths;
+        compat::Slice<Point2> points;
+        for (const double y : ys) for (const double x : xs) {
+            const Point2 p{x+origin[0],y+origin[1]};
+            points.append(p);
+            if (owner.view()!="head") continue;
+            const auto depth=at(component,"depth");
+            const auto unit=at(depth,"units").as_string().view()=="face width" ? faceBounds[2]-faceBounds[0] : torso;
+            const auto originName=at(depth,"origin").as_string();
+            const auto originDepth=ngRigNumber(at(at(common,"bone_z"),originName.view()));
+            const auto plane=ngRigNumber(at(depth,"plane_offset"));
+            const auto surface=sample(ngRigNumbers(at(component,"axis_x")),ngRigNumbers(at(component,"axis_y")),
+                ngRigNumbers(at(depth,"relief")),f.toFrame(p));
+            depths.append((plane+surface)*unit+originDepth*torso);
         }
         if (integratedCover && integratedPair) {
             // Subdivide the sampled surface so the chest peaks are represented
@@ -1446,15 +1151,12 @@ Json ngRigRegisterProgram(Json program, Json observation) {
             auto refinedXs=anchoredAxis(bounds[0],bounds[2],0,xAnchors);
             auto refinedYs=anchoredAxis(bounds[1],bounds[3],0,yAnchors);
             compat::Slice<Point2> refinedPoints;
-            compat::Slice<double> refinedDepths;
             for (double y : refinedYs) for (double x : refinedXs) {
                 const Point2 p{x+origin[0],y+origin[1]};
                 refinedPoints.append(p);
-                // Use one additive field for the body, cloth, and its attachments.
-                refinedDepths.append(sample(xs,ys,depths,{x,y})+integratedReliefAt(p)*torso);
             }
             xs=std::move(refinedXs); ys=std::move(refinedYs);
-            points=std::move(refinedPoints); depths=std::move(refinedDepths);
+            points=std::move(refinedPoints);
         }
         set(carrier,"xs",numbersJson(xs)); set(carrier,"ys",numbersJson(ys)); set(carrier,"points",ngRigPointsJson(points));
         set(carrier,"parent_to_root",array({1.,0.,origin[0],0.,1.,origin[1]}));
@@ -1481,30 +1183,6 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         if (at(domain,"chart").as_string().view() != "neck")
             byRole[at(c,"reference_component").as_string()]=&c;
     }
-    if(auto body=byRole.find("torso");body!=byRole.end())
-        for(auto side:compat::Slice<core::settings::SettingsString>{literalKey("L"),literalKey("R")}) {
-        auto arm=byRole.find(joinEnforceMessage("arm/",lowerString(side).view()));
-        if(arm==byRole.end()) continue;
-        auto shoulder=get(joinEnforceMessage("UpperArm.",side.view())),
-            axis=sub(get(joinEnforceMessage("UpperArm.",side.view()),"tail"),shoulder);
-        auto fieldAt=[](Json c,Point2 p) {
-            const auto matrix = ngRigNumbers(at(c,"parent_to_root"));
-            p = sub(p,{indexed(matrix,2,361),indexed(matrix,5,361)});
-            const auto xs = ngRigNumbers(at(c,"xs"));
-            const auto ys = ngRigNumbers(at(c,"ys"));
-            const auto depths = ngRigNumbers(at(c,"depth_model_units"));
-            return sample(xs,ys,depths,p);
-        };
-        const auto bodyZ=fieldAt(*body->second,shoulder),armZ=fieldAt(*arm->second,shoulder);
-        compat::Slice<double> weights;
-        for(auto p:ngRigPoints(at(*arm->second,"points"))) { auto t=clamp(dot(sub(p,shoulder),axis)/dot(axis,axis),0.,1.); auto remaining=1-t; weights.append((remaining*remaining)*(1+2*t)); }
-        auto matrix=ngRigNumbers(at(*arm->second,"parent_to_root")); auto xs=ngRigNumbers(at(*arm->second,"xs")),ys=ngRigNumbers(at(*arm->second,"ys"));
-        auto anchor=sample(xs,ys,weights,sub(shoulder,{indexed(matrix,2,370),indexed(matrix,5,370)}));
-        enforce(anchor>0,"Arm shoulder is outside its depth field",371);
-        auto z=ngRigNumbers(at(*arm->second,"depth_model_units"));
-        for(std::size_t i=0;i<z.size();++i) indexed(z,i,373)+=(bodyZ-armZ)*indexed(weights,i,373)/anchor;
-        set(*arm->second,"depth_model_units",numbersJson(z));
-    }
     const double faceWidth = faceBounds[2]-faceBounds[0];
     std::optional<hair_surface::Shell> hairShell;
     std::vector<contracts::Point3> facialDepthMesh;
@@ -1515,21 +1193,6 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         std::uint64_t sourceOrder;
     };
     std::map<std::string,std::vector<SideHairLayer>> sideLayers;
-    const auto torsoComponent=at(at(common,"components"),"torso");
-    const auto torsoDepth=at(torsoComponent,"depth");
-    const auto torsoXs=ngRigNumbers(at(torsoComponent,"axis_x"));
-    const auto torsoYs=ngRigNumbers(at(torsoComponent,"axis_y"));
-    const auto torsoRelief=ngRigNumbers(at(torsoDepth,"relief"));
-    auto torsoFrame=aa(frames,at(torsoComponent,"frame").as_string().view(),401);
-    const double torsoPlane=ngRigNumber(at(torsoDepth,"plane_offset"))+
-        ngRigNumber(at(at(common,"bone_z"),at(torsoDepth,"origin").as_string().view()));
-    const auto torsoZ = [&](Point2 p) {
-        const auto point = torsoFrame.toFrame(p);
-        const double reference = sample(torsoXs, torsoYs, torsoRelief, point);
-        const double volume = integratedReliefAt(p);
-        return torso * (torsoPlane + neutralChestRelief(
-            torsoXs, torsoYs, torsoRelief, point, reference) + volume);
-    };
     Json neckMaterial, faceMaterial;
     std::size_t faceArea=0;
     for (const auto& material : at(observation,"materials").sourceArrayValue()) {
@@ -1586,7 +1249,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         auto leftEar=fit.point(head_template::leftEar), rightEar=fit.point(head_template::rightEar);
         auto crown=fit.point(head_template::crown.front());
         double neckCenter=x, neckWidth=sections.front()[1]*w;
-        double neckFront=fit.depth(sections.front()[2]), neckBackDepth=fit.depth(sections.front()[3]);
+        const double neckFront=fit.depth(sections.front()[2]), neckBackDepth=fit.depth(sections.front()[3]);
         const double templateNeckCenterZ=std::midpoint(neckFront,neckBackDepth);
         const double neckHalfDepth=.5*(neckFront-neckBackDepth);
         double neckJunctionY=top+head_surface_reference::nape[1]*h;
@@ -1600,9 +1263,6 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                 if (std::abs(p[1]-chin)<.06*w) {lo=std::min(lo,p[0]);hi=std::max(hi,p[0]);}
             }
             if (hi>lo) { neckCenter=std::midpoint(lo,hi); neckWidth=(hi-lo)*.5; }
-            const double neckSkin=torsoZ({neckCenter,neckTop+.04*w});
-            neckFront=std::min(chinZ-.24*w,neckSkin)-.125*w;
-            neckBackDepth=neckSkin-(.125+.37)*w;
             leftJaw[1]=rightJaw[1]=neckTop+.04*w;
             neckJunctionY=leftJaw[1];
             const Point2 neckTopPoint{neckCenter,neckJunctionY};
@@ -1611,54 +1271,18 @@ Json ngRigRegisterProgram(Json program, Json observation) {
             const head_surface::Frame neckFrame{{down[1],-down[0]},down};
             auto rows=head_surface::outlineRows(neckOutline,neckFrame,
                 ngRigNumber(at(neckContour,"pixel_step")));
-            const auto body=byRole.find("torso");
-            if (neckHeight>.1*radius && radius>0. && !rows.empty() && body!=byRole.end()) {
-                auto& skin=*body->second;
-                const auto frame=ngRigNumbers(at(skin,"parent_to_root"));
-                const auto xs=ngRigNumbers(at(skin,"xs")), ys=ngRigNumbers(at(skin,"ys"));
-                const auto depths=ngRigNumbers(at(skin,"depth_model_units"));
-                const auto offset=Point2{frame[2],frame[5]};
-                const double shoulderDepth=std::midpoint(sample(xs,ys,depths,sub(upperArmLeft,offset)),
-                    sample(xs,ys,depths,sub(upperArmRight,offset)));
-                // The shoulder samples describe the outer torso, while the
-                // neck joins it further back. Keep the upper neck in front
-                // of the fitted nape but behind the base of the neck.
-                const double baseDepth=shoulderDepth-.65*radius;
-                const double topDepth=std::min(neckFront,baseDepth-.65*radius);
-                const NeckSurface profile{neckTopPoint,down,neckHeight,radius,topDepth,
-                    baseDepth,std::move(rows)};
-                fitNeckSurface(skin,profile,[&](Point2 p,double z) {return profile.depth(p,z);});
-                const auto skinFrame=ngRigNumbers(at(skin,"parent_to_root"));
-                const auto skinXs=ngRigNumbers(at(skin,"xs")), skinYs=ngRigNumbers(at(skin,"ys"));
-                const auto skinDepths=ngRigNumbers(at(skin,"depth_model_units"));
+            if (neckHeight>.1*radius && radius>0. && !rows.empty()) {
                 const double pixel=ngRigNumber(at(neckContour,"pixel_step"));
                 double upperLeft=inf, upperRight=-inf;
-                for (const auto p : neckOutline)
-                    if (std::abs(p[1]-neckJunctionY)<=pixel) {
-                        upperLeft=std::min(upperLeft,p[0]);
-                        upperRight=std::max(upperRight,p[0]);
-                    }
+                for (const auto p : neckOutline) if (std::abs(p[1]-neckJunctionY)<=pixel) {
+                    upperLeft=std::min(upperLeft,p[0]);
+                    upperRight=std::max(upperRight,p[0]);
+                }
                 const Point2 attachment{upperRight>upperLeft ? std::midpoint(upperLeft,upperRight) : neckCenter,
                     neckJunctionY};
                 set(program,"neck_pitch_attachment",array({neck[0],neck[1],radius}));
-                const double front=sample(skinXs,skinYs,skinDepths,
-                    sub(attachment,{skinFrame[2],skinFrame[5]}));
-                neckReference=contracts::Point3{attachment[0],attachment[1],front-neckHalfDepth};
-                for (const auto& domain : at(program,"domains").sourceArrayValue()) {
-                    if (at(domain,"owner").as_string().view()!="torso") continue;
-                    const auto chart=at(domain,"chart").as_string().view();
-                    if (chart!="topwear_front" && chart!="attachment:chest") continue;
-                    auto& surface=aa(registered,at(domain,"id").as_string().view(),401);
-                    if (&surface==&skin) continue;
-                    fitNeckSurface(surface,profile,[&](Point2 p,double z) {
-                        const double above=profile.outline.front().y-dot(p,down);
-                        const double distance=profile.distanceToNeck(p);
-                        const double weight=(1.-head_surface::ease(above/radius))*
-                            (1.-head_surface::ease((distance-.60*radius)/(3.5*radius)));
-                        const double depth=sample(skinXs,skinYs,skinDepths,sub(p,{skinFrame[2],skinFrame[5]}));
-                        return std::lerp(z,depth,weight);
-                    },&skin);
-                }
+                neckReference=contracts::Point3{attachment[0],attachment[1],templateNeckCenterZ};
+                set(program,"head_neck_contact",array({(*neckReference)[0],(*neckReference)[1],(*neckReference)[2]}));
             }
             const auto eyes=aa(landmarks,"head",402);
             double eye=std::midpoint(aa(eyes,"eye_l_outer",402)[1],aa(eyes,"eye_r_outer",402)[1]);
@@ -1679,13 +1303,6 @@ Json ngRigRegisterProgram(Json program, Json observation) {
             constexpr double earHeight=(head_template::leftEar[1]+head_template::rightEar[1])*.5;
             constexpr double jawHeight=head_template::leftJaw[1];
             leftEar[1]=rightEar[1]=std::lerp(eye,leftJaw[1],(earHeight-eyeHeight)/(jawHeight-eyeHeight));
-            const double neckAxis=neckSkin-.185*w;
-            const double earZ=std::midpoint(leftEar[2],rightEar[2]);
-            leftEar[2]+=neckAxis-earZ;
-            rightEar[2]+=neckAxis-earZ;
-            const double jawZ=std::midpoint(leftJaw[2],rightJaw[2]);
-            leftJaw[2]+=neckSkin-jawZ;
-            rightJaw[2]+=neckSkin-jawZ;
         }
         const auto savePoint = [](const contracts::Point3& p) {return array({p[0],p[1],p[2]});};
         contracts::Point3 headOffset{0.,0.,0.};
@@ -1760,12 +1377,6 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                     std::midpoint(neckFront,fitted->nape[2])};
                 const auto pivot=neckReference.value_or(fallbackPivot);
                 if (neckReference) {
-                    // The reference origin comes from the standard 3D neck
-                    // section, before the torso field supplies its own
-                    // limits. Using that field on both sides cancels the
-                    // depth correction when the head turns.
-                    // The fitted surface is already registered to the artwork
-                    // in X and Y. The neck sets the pose pivot independently.
                     headOffset[2]=pivot[2]-templateNeckCenterZ;
                     fitted->translate(headOffset);
                     for (const auto& domain : at(program,"domains").sourceArrayValue()) {
@@ -2019,26 +1630,6 @@ Json ngRigRegisterProgram(Json program, Json observation) {
             objectField("crown",placed(crown)),
             objectField("neck_front",neckReference ? (*neckReference)[2]+neckHalfDepth : neckFront),
             objectField("neck_back",neckReference ? (*neckReference)[2]-neckHalfDepth : neckBackDepth)}));
-        for (const auto& domain : at(program,"domains").sourceArrayValue()) {
-            if (at(domain,"chart").as_string().view()!="neck") continue;
-            auto& surface=aa(registered,at(domain,"id").as_string().view(),401);
-            const auto points=ngRigPoints(at(surface,"points"));
-            compat::Slice<double> depths;
-            for (const auto p : points) {
-                const double v=(p[1]-fit.faceTop)/fit.height;
-                const auto next=std::ranges::upper_bound(sections,v,{},[](const auto& section) {return section[0];});
-                const auto i=std::clamp<std::ptrdiff_t>(next-sections.begin(),1,sections.size()-1);
-                const auto& a=sections[i-1];
-                const auto& b=sections[i];
-                const double t=std::clamp((v-a[0])/(b[0]-a[0]),0.,1.);
-                const double radius=neckWidth*std::lerp(a[1],b[1],t)/sections.front()[1];
-                const double u=std::clamp((p[0]-neckCenter)/radius,-1.,1.);
-                const double front=neckFront+w*(std::lerp(a[2],b[2],t)-sections.front()[2]);
-                const double back=neckBackDepth+w*(std::lerp(a[3],b[3],t)-sections.front()[3]);
-                depths.append(std::midpoint(front,back)+(front-back)*.5*std::sqrt(1.-u*u));
-            }
-            set(surface,"depth_model_units",numbersJson(depths));
-        }
     }
     for (const auto& carrier : at(program,"carriers").sourceArrayValue()) {
         const auto domain=at(carrier,"domain_id").as_string();

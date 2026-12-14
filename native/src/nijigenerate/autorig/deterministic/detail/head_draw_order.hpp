@@ -23,7 +23,8 @@ using Cell=std::pair<int,int>;
 struct Projection {
     compat::Slice<double> matrix;
     Point3 view;
-    explicit Projection(const Json& key) : matrix(contracts::ngRigNumbers(indexNative(key,"projection"))),
+    explicit Projection(const Json& key) : matrix(contracts::ngRigNumbers(
+        get(key,"physical_projection",indexNative(key,"projection")))),
         view{matrix[2]*matrix[5]-matrix[4]*matrix[3],
             matrix[4]*matrix[1]-matrix[0]*matrix[5], matrix[0]*matrix[3]-matrix[2]*matrix[1]} {}
     Point3 operator()(Point3 p) const {
