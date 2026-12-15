@@ -8,7 +8,7 @@
 #include <type_traits>
 #include <nijigenerate/compat/slice.hpp>
 #include <nijigenerate/compat/vec2u.hpp>
-#include <nijigenerate/core/tasks.hpp>
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include <algorithm>
 
 namespace nijigenerate::core::math::skeletonize {
@@ -65,8 +65,7 @@ int countTransitions(T image, std::int32_t row, std::int32_t column) {
 }
 }
 
-// Keep the actual view descriptor in the suspended frame; borrowed views still
-// require their caller's actual backing owner throughout the call.
+// Borrowed views require their backing owner throughout the call.
 template<MutableSkeletonView2D T>
 void skeletonizeImage(T image) {
     const auto height = static_cast<std::uint64_t>(image.shape()[0]);
@@ -76,6 +75,7 @@ void skeletonizeImage(T image) {
         compat::Slice<Vec2u> result;
         for (std::int32_t row = 1; static_cast<std::uint64_t>(row) < height - 1;
                 row = detail::addIndex(row, 1)) {
+            processing::ngCheckpoint();
             for (std::int32_t column = 1; static_cast<std::uint64_t>(column) < width - 1;
                     column = detail::addIndex(column, 1)) {
                 if (image(row, column)) {
@@ -144,6 +144,7 @@ void skeletonizeImage(T image) {
     auto candidates = rescan();
     bool changed = true;
     while (changed) {
+        processing::ngCheckpoint();
         const auto firstDeletions = select(candidates, false);
         const auto firstCandidates = apply(firstDeletions);
         const auto secondDeletions = select(firstCandidates, true);
@@ -153,7 +154,6 @@ void skeletonizeImage(T image) {
             candidates = rescan();
             if (candidates.empty()) break;
         }
-        tasks::TaskFiber::yield();
     }
 }
 

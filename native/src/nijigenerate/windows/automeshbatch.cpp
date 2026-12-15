@@ -1,7 +1,7 @@
 #include "automeshbatch.hpp"
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/core/actionstack.hpp>
-#include <nijigenerate/core/tasks.hpp>
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include <nijigenerate/core/translation.hpp>
 #include <nijigenerate/core/typed_format.hpp>
 #include <nijigenerate/compat/native_access_fault.hpp>
@@ -15,7 +15,6 @@
 #include <compat/source_allocator.hpp>
 #include <nijigenerate/core/thread_context.hpp>
 #include <nijigenerate/ext/nodes/node_name.hpp>
-#include <nijigenerate/platform/automesh_batch_stack.hpp>
 #include <nijigenerate/viewport/vertex/package.hpp>
 #include <nijigenerate/io/imageexport_case.hpp>
 #include <nijigenerate/utils.hpp>
@@ -398,33 +397,32 @@ void AutoMeshBatchWindow::runBatch(compat::Slice<std::shared_ptr<Deformable>> ta
     const auto frame = std::allocate_shared<BatchFrame>(
         nicxlive::core::d_runtime::SourceAllocator<BatchFrame>{}, BatchFrame{shared_from_this(), {}});
     const auto callback = [frame](std::shared_ptr<Deformable> deformable, MeshRef mesh) {
-        frame->currentTarget = deformable;
+        core::processing::ngCheckpoint();
         const auto self=frame->self;
-        if (!mesh) self->setStatus(nodeUuid(deformable), Status::Running);
+        if (!mesh) {
+            frame->currentTarget = deformable;
+            self->setStatus(nodeUuid(deformable), Status::Running);
+        }
         else if (mesh->vertices.size() >= 3) {
             if (auto drawable = std::dynamic_pointer_cast<nicxlive::core::nodes::Drawable>(deformable)) {
                 self->setStatus(nodeUuid(deformable), Status::Succeeded);
                 self->setMesh(nodeUuid(drawable), mesh);
             } else self->setStatus(nodeUuid(deformable), Status::Failed);
         } else self->setStatus(nodeUuid(deformable), Status::Failed);
-        bool result = false;
-        synchronizedMutex(self->gcMutex, [&] { result = self->canceled; });
-        return !result;
+        if (mesh) frame->currentTarget.reset();
+        return true;
     };
-    const auto work = [processor, targets, meshList, callback] {
-        compat::ngRequireObject(processor)->autoMesh(targets, meshList, false, 0, false, 0, callback);
-    };
-    core::tasks::TaskFiber fiber(work, platform::ngAutoMeshBatchFiberStackBytes());
-    while (fiber.state() != core::tasks::TaskFiber::State::term) {
-        fiber.call();
+    const core::processing::CancellationScope cancellation([this] {
         bool result = false;
         synchronizedMutex(gcMutex, [&] { result = canceled; });
-        if (result) {
-            if (frame->currentTarget) setStatus(nodeUuid(frame->currentTarget), Status::Failed);
-            break;
-        }
+        return result;
+    });
+    try {
+        core::processing::ngCheckpoint();
+        compat::ngRequireObject(processor)->autoMesh(targets, meshList, false, 0, false, 0, callback);
+    } catch (const core::processing::Canceled&) {
+        if (frame->currentTarget) setStatus(nodeUuid(frame->currentTarget), Status::Failed);
     }
-    // C++ resources are released by their ordinary owners; no collection phase.
 }
 
 void AutoMeshBatchWindow::onBeginUpdate() {

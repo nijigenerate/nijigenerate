@@ -178,6 +178,7 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
                 compat::RetainedString::fromStaticView(key),review::ngRigReviewCompact(*value));
         auto resultReview=objectEvidence({{stringLiteralEvidence("stage"),core::settings::SettingsString(stageValue)},
             {stringLiteralEvidence("changes"),review::ngRigReviewChanges(before,reviewModel(task))},{stringLiteralEvidence("details"),details}});
+        ngRigCheckpoint(task);
         if(stage!="observe-model")task->publishJson("review",resultReview);task->publishBlob("model",snapshot);
         // Capture the D return value before running any scope guards.
         returned=state;

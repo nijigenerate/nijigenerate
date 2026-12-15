@@ -125,9 +125,10 @@ void incUpdate() {
     const auto beforeBegin = profile ? Clock::now() : Clock::time_point{};
     core::ngBeginLoop();
     const auto afterBegin = profile ? Clock::now() : Clock::time_point{};
-    if (core::ngShouldProcess()) {
-        core::shortcut::incHandleShortcuts();
-        api::mcp::task::ngMcpProcessQueue();
+    const bool processUi = core::ngShouldProcess();
+    if (processUi) core::shortcut::incHandleShortcuts();
+    api::mcp::task::ngMcpProcessQueue();
+    if (processUi) {
         panels::autorig::ngAutoRigPollWorker();
         widgets::incMainMenu();
         panels::incUpdatePanels();

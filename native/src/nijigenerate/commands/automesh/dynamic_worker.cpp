@@ -2,7 +2,7 @@
 #include "detail/dynamic_result.hpp"
 #include "detail/dynamic_apply_environment.hpp"
 #include <nijigenerate/api/mcp/task.hpp>
-#include <nijigenerate/core/tasks.hpp>
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include <nijigenerate/core/thread_context.hpp>
 #include <nijigenerate/core/translation.hpp>
 #include <nijigenerate/core/typed_format.hpp>
@@ -145,9 +145,10 @@ Result runApply(std::shared_ptr<Command> self,std::shared_ptr<Context> context,
             String workerError;
             auto environment=create<AutoMeshApplyEnvironment>();
             Processor::Callback callback=[environment,progress](Target target,Mesh value) {
+                core::processing::ngCheckpoint();
                 if(!value) {
                     progress->beginTarget(String(compat::ngRequireObject(target)->getName()));
-                    return !progress->canceled();
+                    return true;
                 }
                 ngMcpEnqueueAction(Action([environment,progress,target,value] {
                     if(!environment->currentApplyError().empty()) return;
@@ -176,51 +177,36 @@ Result runApply(std::shared_ptr<Command> self,std::shared_ptr<Context> context,
                         environment->incrementApplied();
                     }, [&] { progress->completeTarget(); });
                 }));
-                return !progress->canceled();
+                return true;
             };
             try {
+                const core::processing::CancellationScope cancellation([progress] { return progress->canceled(); });
+                core::processing::ngCheckpoint();
                 alpha::setAutoMeshAlphaInputCache(inputs.get());
                 compat::ngRunWithScopeExit([&] {
-                    // FiberBase's real entry stack retains its Fiber until TERM.
-                    // Preserve that owner when cancellation abandons a HOLD stack;
-                    // destroying an automatic Boost fiber here would add an unwind
-                    // and run processor scope exits absent from the original.
-                    auto entryOwner=create<std::weak_ptr<core::tasks::TaskFiber>>();
-                    auto fiber=create<core::tasks::TaskFiber>([chosen,targets,meshes,callback,entryOwner] {
-                        [[maybe_unused]] const auto fiberKeepAlive=compat::ngRequireObject(entryOwner->lock());
-                        auto backgroundTargets=targets;
-                        auto backgroundMeshes=meshes.duplicate();
-                        chosen->autoMesh(backgroundTargets,backgroundMeshes,false,0,false,0,callback);
-                    });
-                    *entryOwner=fiber;
-                    while(fiber->state()!=core::tasks::TaskFiber::State::term) {
-                        if(progress->canceled()) break;
-                        fiber->call();
-                    }
+                    auto backgroundMeshes=meshes.duplicate();
+                    chosen->autoMesh(targets,backgroundMeshes,false,0,false,0,callback);
+                    core::processing::ngCheckpoint();
                 }, [&] { alpha::clearAutoMeshAlphaInputCache(inputs.get()); });
-            } catch(const compat::Throwable& error) { workerError=error.msg; }
-            if(!workerError.empty()) {
-                ngMcpEnqueueAction(Action([job,result,popupId,workerError] {
-                    compat::ngRunWithScopeExit([&] {
-                        widgets::NotificationPopup::instance()->close(popupId);
-                        result->complete(CommandResult::opCall(false,workerError));
-                    }, [&] { retire(job); });
-                }));
-                return;
+            } catch(const core::processing::Canceled&) {
+                progress->requestCancel();
+            } catch(const compat::Throwable& error) {
+                workerError=error.msg;
+            } catch(const std::exception& error) {
+                workerError=String(error.what());
             }
-            ngMcpEnqueueAction(Action([job,result,progress,popupId,environment] {
+            ngMcpEnqueueAction(Action([job,result,progress,popupId,environment,workerError] {
                 compat::ngRunWithScopeExit([&] {
                     compat::ngRunWithScopeExit([&] {
-                        compat::ngRunWithScopeExit([&] {
-                            const auto error=environment->currentApplyError();
-                            const auto applied=environment->appliedCount();
-                            if(!error.empty()) result->complete(CommandResult::opCall(false,error.retainedString()));
-                            else if(progress->canceled())
-                                result->complete(CommandResult::opCall(false,String::fromStaticLiteral("AutoMesh canceled")));
-                            else if(applied==0) result->complete(CommandResult::opCall(false,
-                                String::fromStaticLiteral("AutoMesh generated no applicable meshes")));
-                            else result->complete(CommandResult::opCall(true));
-                        }, [&] { environment->closeActionGroup(); });
+                        environment->closeActionGroup();
+                        const auto error=environment->currentApplyError();
+                        if(!workerError.empty()) result->complete(CommandResult::opCall(false,workerError));
+                        else if(!error.empty()) result->complete(CommandResult::opCall(false,error.retainedString()));
+                        else if(progress->canceled())
+                            result->complete(CommandResult::opCall(false,String::fromStaticLiteral("AutoMesh canceled")));
+                        else if(environment->appliedCount()==0) result->complete(CommandResult::opCall(false,
+                            String::fromStaticLiteral("AutoMesh generated no applicable meshes")));
+                        else result->complete(CommandResult::opCall(true));
                     }, [&] { widgets::NotificationPopup::instance()->close(popupId); });
                 }, [&] { retire(job); });
             }));

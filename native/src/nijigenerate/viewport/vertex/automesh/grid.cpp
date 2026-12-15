@@ -1,4 +1,5 @@
 #include "grid.hpp"
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include "meta.hpp"
 #include "common.hpp"
 #include "nijigenerate/compat/numeric.hpp"
@@ -92,6 +93,7 @@ GridAutoMeshProcessor::Mesh GridAutoMeshProcessor::autoMesh(Target target, Mesh 
             compat::RetainedString::fromStaticLiteral("mir/ndslice/slice.d"), 2292);
 #endif
     for (std::size_t y = 0; y < image.shape()[0]; ++y) {
+        core::processing::ngCheckpoint();
         for (std::size_t x = 0; x < image.shape()[1]; ++x) {
             auto& pixel = image.storage().data()[(y * image.shape()[1] + x) * image.shape()[2] + 3];
             const auto threshold = static_cast<std::uint8_t>(compat::ngFloatToInt32(maskThreshold));
@@ -100,6 +102,7 @@ GridAutoMeshProcessor::Mesh GridAutoMeshProcessor::autoMesh(Target target, Mesh 
     }
     std::int32_t minX = input.w, minY = input.h, maxX = -1, maxY = -1;
     for (std::size_t y = 0; y < image.shape()[0]; ++y) {
+        core::processing::ngCheckpoint();
         for (std::size_t x = 0; x < image.shape()[1]; ++x) {
             if (image.storage().data()[(y * image.shape()[1] + x) * image.shape()[2] + 3] > 0) {
                 const auto xi = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(x));

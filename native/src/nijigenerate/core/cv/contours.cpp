@@ -71,6 +71,7 @@ bool pointInPolygon(Vec2i point, Contour polygon) {
 }
 
 Contour ramerDouglasPeucker(Contour points, double epsilon) {
+    processing::ngCheckpoint();
     if (points.size() < 3) return points.duplicate();
     double maximumDistance = 0;
     std::int32_t index = 0;
@@ -177,6 +178,7 @@ void fillContourInterior(Labels& labels, Contour contour, std::int32_t width, st
         maximumY = std::max(maximumY, point.y);
     }
     for (auto y = minimumY; y <= maximumY; y = add(y, 1)) {
+        processing::ngCheckpoint();
         compat::Slice<double> intersections;
         for (std::size_t index = 0; index < contour.size(); ++index) {
             const auto first = contour[index];

@@ -1,16 +1,8 @@
 #include "framework.hpp"
 #include "detail/framework_runtime.hpp"
 #include <algorithm>
-#include <nijigenerate/core/tasks.hpp>
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include <nijigenerate/core/thread_context.hpp>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <Windows.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace nijigenerate::autorig::framework {
 using namespace detail;
@@ -255,26 +247,23 @@ void AutoRigSession::runTask(Text id, Table<bool>& processed, const Table<bool>&
             { std::lock_guard lock(mutex_); for (const auto& [name, value] : sessionValues) context->sessionValues[name] = ngCopyAutoRigValue(value); }
             bool publishOutputs = false;
             try {
-                Action executeInFiber = [self, context, id] {
-#ifdef _WIN32
-                    SYSTEM_INFO systemInfo{}; GetSystemInfo(&systemInfo);
-                    const auto stackSize = static_cast<std::size_t>(systemInfo.dwPageSize) * 8 * 4;
-#else
-                    const auto stackSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE)) * 4 * 4;
-#endif
-                    core::tasks::TaskFiber fiber([self, context, id] {
-                        compat::ngRequireObject(self->processor)->executeTask(id, context);
-                    }, stackSize);
-                    while (fiber.state() != core::tasks::TaskFiber::State::term) fiber.call();
+                Action executeTask = [self, context, id] {
+                    const core::processing::CancellationScope cancellation([context] { return context->isCanceled(); });
+                    core::processing::ngCheckpoint();
+                    compat::ngRequireObject(self->processor)->executeTask(id, context);
+                    core::processing::ngCheckpoint();
                 };
                 auto boundary = actionBoundary;
-                if (boundary && !spec.ownsActionBoundary) boundary(id, executeInFiber); else executeInFiber();
+                if (boundary && !spec.ownsActionBoundary) boundary(id, executeTask); else executeTask();
                 enforce(!cancelRequested.load(), [&] { return Text("AutoRig run canceled"); }, 766);
                 for (const auto port : spec.outputs)
                     enforce(!port.required || context->outputs.contains(str(port.id)), [&] { return Text("Missing AutoRig output: " + str(port.id)); }, 768);
                 enforce(context->reportedFailure.empty(), [&] { return Text(context->reportedFailure); }, 770);
                 snapshot.state = AutoRigTaskState::Succeeded;
                 publishOutputs = true;
+            } catch (const core::processing::Canceled&) {
+                snapshot.state = AutoRigTaskState::Canceled;
+                snapshot.message = Text::fromStaticLiteral("AutoRig run canceled");
             } catch (const compat::ThrowableException& error) {
                 snapshot.state = cancelRequested.load() ? AutoRigTaskState::Canceled : AutoRigTaskState::Failed;
                 snapshot.message = error.msg;

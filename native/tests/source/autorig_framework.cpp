@@ -1,4 +1,4 @@
-// Whole original tests/autorig_framework.d; no additional test cases.
+// Port of tests/autorig_framework.d with a focused native cancellation check.
 #include "autorig_framework.hpp"
 #include <nijigenerate/autorig/framework.hpp>
 #include <nijigenerate/autorig/workflow.hpp>
@@ -14,6 +14,7 @@
 #include <nijigenerate/compat/scope_exit.hpp>
 #include <nijigenerate/core/thread_context.hpp>
 #include <nijigenerate/core/tasks.hpp>
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include <nijigenerate/core/typed_format.hpp>
 #include <array>
 #include <chrono>
@@ -245,9 +246,9 @@ public:
                 {port("model", AutoRigValueKind::Path)})};
     }
     void executeTask(Text taskId, Ptr<AutoRigTaskContext> context) override {
-        require(147, nijigenerate::core::tasks::TaskFiber::hasCurrent());
+        require(147, !nijigenerate::core::tasks::TaskFiber::hasCurrent());
         if (!threads::ngIsMainThread()) sawWorkerThread = true;
-        nijigenerate::core::tasks::TaskFiber::yield();
+        nijigenerate::core::processing::ngCheckpoint();
         context->runOnMainThread([this] { ++editorCalls; });
         if (taskId == text("prepare")) {
             if (runningWorkflow) require(153, runningWorkflow->snapshot(false).state == AutoRigWorkflowState::Running);
@@ -269,7 +270,12 @@ public:
             ++prepareCalls;
             auto source = integer(context->input("source").json);
             context->previewJson("progress", Json(source));
-            if (cancelPrepare) { cancelSession->cancel(); require(175, context->isCanceled()); return; }
+            if (cancelPrepare) {
+                context->publishJson("data", Json(source + 1));
+                cancelSession->cancel();
+                require(175, context->isCanceled());
+            }
+            nijigenerate::core::processing::ngCheckpoint();
             context->publishJson("data", Json(source + 1));
             context->publishBlob("binary", Bytes{0, 1, 2});
             context->publishFileName("name", "source.txt");
@@ -335,8 +341,8 @@ public:
                 {port("summary", AutoRigValueKind::Json)})};
     }
     void executeTask(Text taskId, Ptr<AutoRigTaskContext> context) override {
-        require(255, nijigenerate::core::tasks::TaskFiber::hasCurrent());
-        nijigenerate::core::tasks::TaskFiber::yield();
+        require(255, !nijigenerate::core::tasks::TaskFiber::hasCurrent());
+        nijigenerate::core::processing::ngCheckpoint();
         ++calls;
         if (taskId == text("inspect-artifacts")) {
             settings::SettingsJsonObject summary;
@@ -351,7 +357,8 @@ public:
         }
         require(267, taskId == text("consume"));
         if (fail) throw compat::ThrowableException(text("expected workflow failure"), text("tests/autorig_framework.d"), 268);
-        if (cancelNow) { activeWorkflow->cancel(); require(271, context->isCanceled()); return; }
+        if (cancelNow) { activeWorkflow->cancel(); require(271, context->isCanceled()); }
+        nijigenerate::core::processing::ngCheckpoint();
         auto value = static_cast<std::uint8_t>(integer(context->input("data").json));
         context->publishBlob("result", Bytes{value});
     }
@@ -742,6 +749,31 @@ bool blobText(AutoRigValue value, std::string_view expected) {
 }
 
 void ngMain(Slice<Text> args) {
+    if (args.size() > 1 && args[1] == text("--processor-cancellation")) {
+        auto processor = create<TestRigProcessor>();
+        auto manager = create<AutoRigSessionManager>(path("out", "autorig-processor-cancellation"));
+        manager->registerProcessor(processor);
+        bool boundaryExited = false;
+        manager->setTaskActionBoundary([&](Text, Action execute) {
+            compat::ngRunWithScopeExit([&] { execute(); }, [&] { boundaryExited = true; });
+        });
+        auto run = manager->create("test-rig");
+        run->setInput("prepare", "source", AutoRigValue::jsonValue(Json(1)));
+        processor->cancelSession = run;
+        processor->cancelPrepare = true;
+        run->execute("prepare");
+        require(747, boundaryExited && !run->isBusy() && !run->hasOutput("prepare", "data") &&
+            run->task("prepare").state == AutoRigTaskState::Canceled,
+            text("Cancel must unwind the action boundary and discard unpublished outputs"));
+        processor->cancelPrepare = false;
+        run->execute("prepare");
+        require(747, run->task("prepare").state == AutoRigTaskState::Succeeded &&
+            integer(run->output("prepare", "data").json) == 2,
+            text("The task must succeed when retried after cancellation"));
+        processor->cancelSession.reset();
+        manager->disposeAll();
+        return;
+    }
     if (args.size() > 1 && args[1] == text("--native-pressure")) { testNativeBlobPressure(); return; }
     testNativeBlobPressure(); testDependencyScratchCollection(); testWorkerBlobRelease();
     testBlobOwnership(); testChangedFailureCheckpoint(); testFailedRequestSetup();

@@ -16,10 +16,17 @@ void testAutoMeshParentCancellation() {
     class CancellationProbe : public GridAutoMeshProcessor {
     public:
         std::atomic<std::int32_t> calls{0};
+        std::atomic<bool> unwound{false};
+        std::atomic<bool> ranOnFiber{false};
         std::shared_ptr<IncMesh> autoMesh(std::shared_ptr<Deformable>, std::shared_ptr<IncMesh> mesh,
             bool = false, float = 0, bool = false, float = 0) override {
+            struct RecordUnwind {
+                std::atomic<bool>& flag;
+                ~RecordUnwind() { flag.store(true); }
+            } record{unwound};
+            ranOnFiber.store(nijigenerate::core::tasks::TaskFiber::hasCurrent());
             calls.store(1, std::memory_order_seq_cst);
-            nijigenerate::core::tasks::TaskFiber::yield();
+            nijigenerate::core::processing::ngCheckpoint();
             calls.store(2, std::memory_order_seq_cst);
             return mesh;
         }
@@ -57,7 +64,9 @@ void testAutoMeshParentCancellation() {
         frame->completed->message.view().find("canceled") != std::string_view::npos,
         RetainedString::fromStaticLiteral("Parent cancellation must be propagated to the AutoMesh result"));
     require(processor->calls.load(std::memory_order_seq_cst) == 1,
-        RetainedString::fromStaticLiteral("Canceled AutoMesh must not resume its suspended computation"));
+        RetainedString::fromStaticLiteral("Canceled AutoMesh must exit at the checkpoint"));
+    require(processor->unwound.load() && !processor->ranOnFiber.load(),
+        RetainedString::fromStaticLiteral("Canceled AutoMesh must unwind on the worker thread without a fiber"));
     require(part->getVertices().size() == 3,
         RetainedString::fromStaticLiteral("Canceled AutoMesh must not apply queued mesh changes"));
 }

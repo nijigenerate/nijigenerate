@@ -1,4 +1,5 @@
 #include "contours.hpp"
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include "common.hpp"
 #include "nijigenerate/compat/numeric.hpp"
 #include "nijigenerate/compat/throwable.hpp"
@@ -152,6 +153,7 @@ void generateContours(ContourAutoMeshProcessor& processor, common::AlphaInput in
     bool mirrorHoriz, float axisHoriz, bool mirrorVert, float axisVert) {
     AlphaChannel binary(input.img);
     for (std::size_t y = 0; y < binary.shape()[0]; ++y) {
+        core::processing::ngCheckpoint();
         for (std::size_t x = 0; x < binary.shape()[1]; ++x) {
             const auto threshold = static_cast<std::uint8_t>(compat::ngFloatToInt32(processor.maskThreshold));
             binary(y, x) = binary(y, x) < threshold ? 0 : 255;
@@ -163,6 +165,7 @@ void generateContours(ContourAutoMeshProcessor& processor, common::AlphaInput in
     compat::Slice<cv::ContourHierarchy> hierarchy;
     cv::findContours(binary, foundContours, hierarchy, cv::RetrievalMode::EXTERNAL, cv::ApproximationMethod::SIMPLE);
     for (const auto contour : foundContours) {
+        core::processing::ngCheckpoint();
         const auto points = contoursToVec2s(contour);
         if (points.empty()) continue;
         const auto scales = processor.SCALES;

@@ -1,9 +1,7 @@
 option(NIJIGENERATE_STACKFUL_TASKS "Build cooperative tasks using installed Boost.Context" OFF)
 if(NIJIGENERATE_STACKFUL_TASKS)
     find_package(Boost CONFIG REQUIRED COMPONENTS context)
-    add_library(nijigenerate_tasks STATIC
-        src/nijigenerate/core/tasks.cpp
-        src/nijigenerate/platform/automesh_batch_stack.cpp)
+    add_library(nijigenerate_tasks STATIC src/nijigenerate/core/tasks.cpp)
     target_link_libraries(nijigenerate_tasks PUBLIC nijigenerate_core Boost::context)
     target_sources(nijigenerate_tasks PUBLIC
         FILE_SET task_headers TYPE HEADERS

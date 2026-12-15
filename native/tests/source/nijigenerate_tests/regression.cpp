@@ -220,6 +220,7 @@
 #include <nijigenerate/viewport/common/spline.hpp>
 #include <nijigenerate/core/colorbleed.hpp>
 #include <nijigenerate/core/tasks.hpp>
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include <nijigenerate/core/actionstack.hpp>
 #include <nijigenerate/atlas/packer.hpp>
 #include <nijigenerate/viewport/depth/camera.hpp>
