@@ -22,6 +22,8 @@ ParameterRef parameterByName(PuppetRef,framework::Text);
 Json verifySourceFrames(Json,Task,bool collectFailures=false);
 Json renderFrame(Task,framework::Text,Json cameraFrame={});
 Json renderValidation(Json,Task);
+compat::RetainedString captureEditorSignatureInput(PuppetRef);
+compat::RetainedString editorSignature(compat::RetainedString);
 compat::RetainedString editorSignature(PuppetRef);
 void settleDepthRefresh(Task);
 Json observeModel(Json,Task);

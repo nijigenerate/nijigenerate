@@ -33,10 +33,21 @@ Json textureMapping(std::shared_ptr<nicxlive::core::nodes::Part> part) {
     for(std::size_t i=0;i<mesh.indices.size()/3;++i)triangles.append(array({mesh.indices[i*3],mesh.indices[i*3+1],mesh.indices[i*3+2]}));
     return objectEvidence({{stringLiteralEvidence("vertices"),coordinates},{stringLiteralEvidence("uv"),texture},{stringLiteralEvidence("triangles"),triangles}});
 }
-compat::RetainedString editorSignature(PuppetRef puppet) {
+compat::RetainedString captureEditorSignatureInput(PuppetRef puppet) {
     enforceNative(core::thread_context::ngIsMainThreadOrUnattached(),"Rig model snapshot requires the main thread",395);
-    auto snapshot=serializedJson(puppet);authoredState(indexNative(snapshot,"nodes"));
+    auto writer = createNativeObject<nicxlive::core::serde::TypedJsonWriter>();
+    writer->serializeValue(puppet);
+    writer->flush();
+    const auto& encoded = writer->str();
+    return compat::RetainedString::retainedView(writer, encoded.data(), encoded.size());
+}
+compat::RetainedString editorSignature(compat::RetainedString encoded) {
+    auto snapshot = json::ngParseAutoRigJson(encoded);
+    authoredState(indexNative(snapshot, "nodes"));
     return contracts::ngRigDigest(snapshot).retainedString();
+}
+compat::RetainedString editorSignature(PuppetRef puppet) {
+    return editorSignature(captureEditorSignatureInput(std::move(puppet)));
 }
 void settleDepthRefresh(Task task) {
     const auto start=std::chrono::steady_clock::now();
