@@ -130,6 +130,14 @@ void evaluate() {
     float y = inY;
     float z = inDepth;
 
+    // Depth snapshots use NaN for vertices where no depth has been assigned.
+    // Such vertices keep their rest position until their depth is available.
+    if (isnan(z)) {
+        outDeformX = 0.0;
+        outDeformY = 0.0;
+        return;
+    }
+
     float scores[16];
     float distances[16];
     uint boneIndices[16];

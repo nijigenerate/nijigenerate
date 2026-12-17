@@ -8,10 +8,27 @@
 #include <nijigenerate/commands/depth/detail/bone_flush.hpp>
 #include <nijigenerate/commands/depth/detail/bone_pivot_cache.hpp>
 #include <nijigenerate/commands/depth/bone_effective_pivots.hpp>
+#include <nijigenerate/viewport/vertex/package.hpp>
+#include <nodes/grid_deformer.hpp>
 #include <serde_json.hpp>
 #include <chrono>
 namespace nijigenerate::autorig::deterministic::native_detail {
 using namespace evidence::detail;
+void setRigGridAxes(std::shared_ptr<nicxlive::core::nodes::GridDeformer> grid,
+        std::span<const float> xs, std::span<const float> ys) {
+    // Apply the new lattice through the editor path so existing deform keys are
+    // resampled before any Depth Bone result can update an individual key.
+    nicxlive::core::math::Vec2Array vertices(xs.size() * ys.size());
+    std::size_t index = 0;
+    for (const float y : ys)
+        for (const float x : xs)
+            vertices[index++] = nicxlive::core::math::Vec2{x, y};
+    compat::RetainedString error;
+    const bool applied = viewport::vertex::ngApplyDeformableVerticesFromCommand(
+        std::move(grid), std::move(vertices), error);
+    enforceNativeLazy(applied, [&] { return error; }, __LINE__);
+}
+
 Json reviewSettings(Task task) {return task->hasInput("review")?task->input("review").json:Json{};}
 std::shared_ptr<commands::Context> editorContext(compat::Slice<NodeRef> nodes) {
     enforceNative(core::thread_context::ngIsMainThreadOrUnattached(),"Rig editor access requires the main thread",223);

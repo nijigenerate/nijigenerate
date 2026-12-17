@@ -771,7 +771,7 @@ bool trimGridToArtwork(const std::shared_ptr<Grid>& grid,bool extend=false) {
     const auto xs=slice(grid->axisX,low[0],high[0]);
     const auto ys=slice(grid->axisY,low[1],high[1]);
     if (std::ranges::equal(xs,grid->axisX) && std::ranges::equal(ys,grid->axisY)) return false;
-    grid->setGridAxes(xs,ys);
+    setRigGridAxes(grid, xs, ys);
     return true;
 }
 

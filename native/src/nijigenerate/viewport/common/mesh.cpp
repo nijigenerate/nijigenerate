@@ -3,7 +3,6 @@
 #include <nijigenerate/core/math/triangulate.hpp>
 #include <nijigenerate/core/math/homogeneous.hpp>
 #include <nijigenerate/compat/native_access_fault.hpp>
-#include <nijigenerate/compat/array_access.hpp>
 #include <nijigenerate/compat/out_of_memory_error.hpp>
 #include <nijigenerate/compat/throwable.hpp>
 #include <common/resource_key_map.hpp>
@@ -232,18 +231,7 @@ MeshData IncMesh::mExport() {
         }
         return false;
     };
-    MeshVertexArray visited;
-    const auto visit = [&](auto&& self, MeshVertex* vertex) -> void {
-        visited.append(vertex);
-        [[maybe_unused]] const auto findFreeIndice = [&]() -> MeshVertex* {
-            for (auto* key : indices.keys()) {
-                if (indices.at(key) != compat::ngArrayAt(newData->indices, newData->indices.size() - 1) &&
-                    indices.at(key) != compat::ngArrayAt(newData->indices, newData->indices.size() - 2) &&
-                    indices.at(key) != compat::ngArrayAt(newData->indices, newData->indices.size() - 3) &&
-                    !contains(visited, key)) return key;
-            }
-            return nullptr;
-        };
+    const auto exportFaces = [&](MeshVertex* vertex) {
         for (auto* connection : vertex->connections) {
             if (connection == vertex) continue;
             for (auto* second : connection->connections) {
@@ -258,9 +246,26 @@ MeshData IncMesh::mExport() {
                 }
             }
         }
-        for (auto* connection : vertex->connections) if (!contains(visited, connection)) self(self, connection);
     };
-    for (auto* vertex : vertices) if (!contains(visited, vertex)) visit(visit, vertex);
+    MeshPointerMap<bool> visited;
+    std::vector<MeshVertex*> pending;
+    pending.reserve(vertices.size());
+    for (auto* root : vertices) {
+        if (visited.contains(root)) continue;
+        pending.push_back(root);
+        while (!pending.empty()) {
+            auto* vertex = pending.back();
+            pending.pop_back();
+            if (visited.contains(vertex)) continue;
+            visited[vertex] = true;
+            exportFaces(vertex);
+            // Reverse insertion preserves the original depth-first connection order.
+            for (std::size_t i = vertex->connections.size(); i > 0; --i) {
+                auto* connection = vertex->connections[i - 1];
+                if (!visited.contains(connection)) pending.push_back(connection);
+            }
+        }
+    }
     if (axes.size() >= 2) newData->gridAxes = axes;
     newData->clearGridIfDirty();
     ownedData_ = newData;

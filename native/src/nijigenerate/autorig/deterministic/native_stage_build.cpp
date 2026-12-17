@@ -174,6 +174,19 @@ void orderPinnaFronts(const PuppetRef& puppet,const Json& state,const Json& prog
 }
 template<class Values> Json valuesJson(const Values& values) {JsonArray out;for(auto v:values)out.append(v);return out;}
 
+compat::Slice<double> densifyRigAxis(compat::Slice<double> axis, std::size_t resolution) {
+    if (axis.size() < 2 || axis.size() >= resolution) return axis;
+    const auto pitch = (axis[axis.size() - 1] - axis[0]) / double(resolution - 1);
+    compat::Slice<double> result;
+    for (std::size_t i = 1; i < axis.size(); ++i) {
+        const auto a = axis[i - 1], b = axis[i];
+        const auto cells = std::max(1., std::ceil((b - a) / pitch));
+        for (std::size_t j = 0; j < cells; ++j) result.append(std::lerp(a, b, j / cells));
+    }
+    result.append(axis[axis.size() - 1]);
+    return result;
+}
+
 // A nested grid samples its parent in pre-process, before it deforms its
 // own children. A post-process face grid would reach the nested grid late.
 bool feedsNestedGrid(const NodeRef& parent) {
@@ -195,9 +208,14 @@ Json buildRig(Json state,Json program,Task task) {
     if (const auto shell=program.sourceObjectRef().if_contains("front_hair_shell"))
         hairShell=hair_surface::decode(*shell);
     NativeIntegerMap<std::uint32_t,Json> registeredFaceFields;
-    for (const auto carrier : indexNative(program,"carriers").sourceArrayValue())
-        if (stringGet(carrier,"reference_component","")=="face")
+    std::array<std::size_t, 2> bodyResolution{};
+    for (const auto carrier : indexNative(program,"carriers").sourceArrayValue()) {
+        if (stringGet(carrier,"reference_component","")=="face") {
             registeredFaceFields[uuid(indexNative(carrier,"part"))]=carrier;
+            bodyResolution[0] = std::max(bodyResolution[0], indexNative(carrier,"xs").sourceArrayValue().size());
+            bodyResolution[1] = std::max(bodyResolution[1], indexNative(carrier,"ys").sourceArrayValue().size());
+        }
+    }
     const auto sampledSurface=[&](const Json& target, compat::Slice<Point2> world, double scale) {
         compat::Slice<double> depth;
         const auto face=registeredFaceFields.find(uuid(indexNative(target,"part")));
@@ -356,6 +374,20 @@ Json buildRig(Json state,Json program,Task task) {
                     const auto frameX=static_cast<float>(readNativeArray(frame,2,998));
                     const auto frameY=static_cast<float>(readNativeArray(frame,5,998));
                     setFrame(grid,gridRootMatrix*Matrix::translation(frameX,frameY,0));
+                    auto desiredX = ngRigNumbers(indexNative(carrier,"xs"));
+                    auto desiredY = ngRigNumbers(indexNative(carrier,"ys"));
+                    if (stringGet(carrier,"owner","") != "head") {
+                        desiredX = densifyRigAxis(desiredX, bodyResolution[0]);
+                        desiredY = densifyRigAxis(desiredY, bodyResolution[1]);
+                    }
+                    const auto axisX = registeredGridAxis(desiredX), axisY = registeredGridAxis(desiredY);
+                    enforceNative(axisX.size() >= 2 && axisY.size() >= 2,
+                        "Registered rig grid has degenerate axes", __LINE__);
+                    // Registering a source schedules key generation. Install the
+                    // final lattice before a source can generate any keys.
+                    std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(grid)->setGridAxes(
+                        std::vector<float>(axisX.begin(), axisX.end()),
+                        std::vector<float>(axisY.begin(), axisY.end()));
                     for(auto bone:indexNative(carrier,"bones").sourceArrayValue()) {auto add=createNativeObject<AddDepthBoneSourceCommand>();
                         add->root=root;add->target=grid;add->bone=readNativeMap(bones,nativeString(bone),1000);commandSource(
                             [&] {
@@ -484,41 +516,14 @@ Json buildRig(Json state,Json program,Task task) {
     });
     // The registered layout already defines the local axes for every surface.
     if(humanoid) {
-        std::array<std::size_t,2> bodyResolution{};
-        for (const auto& target : indexNative(result,"targets").sourceArrayValue()) {
-            if (stringGet(target,"reference_component","")!="face") continue;
-            bodyResolution[0] = std::max(bodyResolution[0],indexNative(target,"xs").sourceArrayValue().size());
-            bodyResolution[1] = std::max(bodyResolution[1],indexNative(target,"ys").sourceArrayValue().size());
-        }
-        const auto denseAxis = [](compat::Slice<double> axis, std::size_t resolution) {
-            if (axis.size()<2 || axis.size()>=resolution) return axis;
-            const auto pitch = (axis[axis.size()-1]-axis[0])/double(resolution-1);
-            compat::Slice<double> result;
-            for (std::size_t i=1; i<axis.size(); ++i) {
-                const auto a = axis[i-1], b = axis[i];
-                const auto cells = std::max(1.,std::ceil((b-a)/pitch));
-                for (std::size_t j=0; j<cells; ++j) result.append(std::lerp(a,b,j/cells));
-            }
-            result.append(axis[axis.size()-1]);
-            return result;
-        };
         NativeIntegerMap<std::uint32_t, bool> processed;
         for(auto target:indexNative(result,"targets").sourceArrayValue()) {
             auto id=uuid(indexNative(target,"grid"));if(processed.contains(id))continue;processed[id]=true;
             ngRigCheckpoint(task);
             const bool headSurface = stringGet(target,"owner","") == "head";
-            auto desiredX=ngRigNumbers(indexNative(target,"xs")),desiredY=ngRigNumbers(indexNative(target,"ys"));
-            if (!headSurface) {
-                desiredX=denseAxis(desiredX,bodyResolution[0]);
-                desiredY=denseAxis(desiredY,bodyResolution[1]);
-            }
-            const auto axisX=registeredGridAxis(desiredX),axisY=registeredGridAxis(desiredY);
-            enforceNative(axisX.size()>=2&&axisY.size()>=2,"Registered rig grid has degenerate axes",__LINE__);
             Json generated;
             task->runOnMainThread([&] {
                 auto grid=std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(project::incActivePuppet()->findNodeById(id));
-                using Grid = nicxlive::core::nodes::GridDeformer;
-                grid->setGridAxes(std::vector<float>(axisX.begin(),axisX.end()),std::vector<float>(axisY.begin(),axisY.end()));
                 auto data=serializedJson(grid);auto xs=ngRigNumbers(indexNative(data,"grid_axis_x")),ys=ngRigNumbers(indexNative(data,"grid_axis_y"));
                 compat::Slice<Point2> local,world;
                 const auto sourceVertices=grid->getVertices();

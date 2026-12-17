@@ -99,6 +99,24 @@ bool applyDepthBoneGpuCompletedBatch(std::uint32_t batchId) {
             removeCompletedBatch(batchId);
             return false;
         }
+        if (!job.packet.writeBinding || !job.packet.parameter) continue;
+        const auto binding = std::dynamic_pointer_cast<DeformationParameterBinding>(
+            job.packet.parameter->getBinding(targetNode,
+                nicxlive::core::common::NullableString::fromStaticLiteral("deform")));
+        if (!binding) continue;
+        const auto vertexCount = job.packet.target->getVertices().size();
+        const auto& flags = binding->getIsSet();
+        const auto& values = binding->values;
+        for (std::size_t x = 0; x < flags.size(); ++x) {
+            for (std::size_t y = 0; y < flags[x].size(); ++y) {
+                if (!flags[x][y] || (x == job.packet.keypoint.x && y == job.packet.keypoint.y)) continue;
+                const auto count = values[x][y].vertexOffsets.size();
+                if (count == vertexCount) continue;
+                failCompletedBatch(completedBatchMessage(
+                    "Depth Bone GPU writeback failed: target=%s existing key=(%s,%s) offsets=%s vertices=%s",
+                    targetNode->getName(), x, y, count, vertexCount), __LINE__);
+            }
+        }
     }
 
     const auto hierarchyBatch = batch.duplicate();
