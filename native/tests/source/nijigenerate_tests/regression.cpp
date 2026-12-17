@@ -31,6 +31,7 @@
 #include <nijigenerate/actions/asyncprogress.hpp>
 #include <nijigenerate/commands/depth/bone_gpu_async.hpp>
 #include <nijigenerate/commands/depth/bone_packet_build.hpp>
+#include <nijigenerate/commands/depth/detail/bone_runtime.hpp>
 #include <nijigenerate/commands/depth/bone_effective_pivots.hpp>
 #include <nijigenerate/commands/depth/bone_gpu_queries.hpp>
 #include <nijigenerate/ext/param.hpp>
@@ -6375,6 +6376,7 @@ void testDepthBoneSourceSettingsActionMerge();
 void testDepthBoneSourceRefreshIgnoresPhysicsParameter();
 void testDepthRigRootFitZToDepth();
 void testDepthBonePlanarRestAxisIgnoresChildZ();
+void testDepthBoneHeadRestAxis();
 void testDepthBoneInspectorCommandsUndoRedo();
 void testMeshDeformerInspectorCommandsUndoRedo();
 void testInspectorCompositeNodePartMeshWorkflow();
@@ -6887,6 +6889,7 @@ bool runAutomatedScenario(nijigenerate::compat::RetainedString id) {
         return true;
     }
     if (id.view() == "depthbone.fit-z") {
+        runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("depthbone-head-rest-axis"), &testDepthBoneHeadRestAxis);
         runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("depthrigroot-fit-z-to-depth"), &testDepthRigRootFitZToDepth);
         runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("depthbone-planar-rest-axis-ignores-child-z"), &testDepthBonePlanarRestAxisIgnoresChildZ);
         return true;
@@ -7480,6 +7483,7 @@ void testPlatformVersionMetadata() {
 #include "detail/actor14_depth_frame_failure.inc"
 #include "detail/actor14_depth_skinning.inc"
 #include "detail/actor14_depth_child_z.inc"
+#include "detail/depth_head_axis.inc"
 #include "detail/actor14_depthmapped_roundtrip.inc"
 #include "detail/actor14_inp_depth_pruning.inc"
 #include "detail/actor14_async_history.inc"
