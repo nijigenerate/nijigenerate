@@ -226,18 +226,19 @@ Json weldShoulders(Json state, Task task) {
             if (count == 0) return;
             const auto retained=actions::node::Indices::retainedView(
                 indices.retentionOwner(), indices.data(), indices.size());
-            if (source->isWeldedBy(target) && target->isWeldedBy(source)) {
-                const auto inverse=actions::node::Indices::retainedView(
-                    reverse.retentionOwner(), reverse.data(), reverse.size());
-                const auto change=actions::node::DrawableChangeWeldingAction::create(
-                    source,target,retained,0.f,inverse);
-                enforceNative(change->valid,"Could not update the existing Welding pair",__LINE__);
-                core::actionstack::incActionPush(change);
-            } else {
+            if (!source->isWeldedBy(target) || !target->isWeldedBy(source)) {
                 core::actionstack::incActionPush(std::allocate_shared<actions::node::DrawableAddWeldingAction>(
                     nicxlive::core::d_runtime::SourceAllocator<actions::node::DrawableAddWeldingAction>{},
                     source, target, retained, 0.f));
             }
+            // The generic add action finds nearby vertices for the inverse.
+            // AutoRig uses the exact inverse of the verified seam correspondence.
+            const auto inverse = actions::node::Indices::retainedView(
+                reverse.retentionOwner(), reverse.data(), reverse.size());
+            const auto change = actions::node::DrawableChangeWeldingAction::create(
+                source, target, retained, 0.f, inverse);
+            enforceNative(change->valid, "Could not set the Welding correspondence", __LINE__);
+            core::actionstack::incActionPush(change);
             const auto otherLinks=target->weldedLinks;
             enforceNative(std::ranges::any_of(otherLinks,[&](const auto& link) {
                 return link.target.lock()==source && link.weight==1.f &&
