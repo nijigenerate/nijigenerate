@@ -16,7 +16,8 @@ option(NIJIGENERATE_BUILD_EDITOR "Build the actual native editor executable" OFF
 option(NIJIGENERATE_EDITOR_HAVE_MCP "Enable the editor's existing MCP service feature" ON)
 option(NIJIGENERATE_EDITOR_IN_NIGHTLY "Enable the editor's nightly-build notice" OFF)
 option(NIJIGENERATE_EDITOR_IN_LITE "Use the editor's lite CRT/subsystem policy" OFF)
-set(NIJIGENERATE_NICXLIVE_SOURCE_DIR "" CACHE PATH "Local nicxlive source tree")
+set(NIJIGENERATE_NICXLIVE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/nicxlive"
+    CACHE PATH "Local nicxlive source tree")
 set(NIJIGENERATE_D_COMPILER "" CACHE FILEPATH "Optional LDC executable for D reference tests")
 set(NIJIGENERATE_PYTHON "" CACHE FILEPATH "Optional Python executable for differential tests")
 set(NIJIGENERATE_INMATH_SOURCE_DIR "" CACHE PATH "Local D inmath source for numeric reference tests")

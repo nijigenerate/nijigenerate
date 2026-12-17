@@ -1,10 +1,9 @@
 option(NIJIGENERATE_EMBED_RESOURCES "Compile the complete res directory as an embedded byte library" OFF)
-option(NIJIGENERATE_ASSET_CATALOG "Expose application shaders and startup font/image resources" ON)
+option(NIJIGENERATE_ASSET_CATALOG "Expose application shaders and startup font/image resources" OFF)
 
 if(NIJIGENERATE_EMBED_RESOURCES)
-    if(NOT NIJIGENERATE_PYTHON)
-        message(FATAL_ERROR "NIJIGENERATE_EMBED_RESOURCES requires NIJIGENERATE_PYTHON")
-    endif()
+    add_executable(nijigenerate_embed_resources EXCLUDE_FROM_ALL tools/embed_resources.cpp)
+    target_link_libraries(nijigenerate_embed_resources PRIVATE nijigenerate_native_options)
     set(resource_input_dir "${PROJECT_SOURCE_DIR}/res")
     set(resource_output_dir "${CMAKE_CURRENT_BINARY_DIR}/embedded-resources")
     file(GLOB_RECURSE resource_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false "${resource_input_dir}/*")
@@ -21,11 +20,10 @@ if(NIJIGENERATE_EMBED_RESOURCES)
     set(resource_stamp "${resource_output_dir}/generated.stamp")
     add_custom_command(OUTPUT "${resource_stamp}"
         BYPRODUCTS ${resource_sources} "${resource_header}" "${resource_output_dir}/manifest.json"
-        COMMAND "${NIJIGENERATE_PYTHON}" "${CMAKE_CURRENT_LIST_DIR}/tools/embed_resources.py"
-            --root "${resource_input_dir}" --output "${resource_output_dir}"
+        COMMAND nijigenerate_embed_resources "${resource_input_dir}" "${resource_output_dir}"
         COMMAND "${CMAKE_COMMAND}" -E touch "${resource_stamp}"
         DEPENDS ${resource_inputs} "${resource_output_dir}/inputs.txt"
-            "${CMAKE_CURRENT_LIST_DIR}/tools/embed_resources.py" "${CMAKE_CURRENT_LIST_FILE}"
+            nijigenerate_embed_resources "${CMAKE_CURRENT_LIST_FILE}"
         COMMENT "Embedding current resource bytes"
         VERBATIM)
     add_custom_target(nijigenerate_generate_resources DEPENDS "${resource_stamp}")
@@ -35,6 +33,9 @@ if(NIJIGENERATE_EMBED_RESOURCES)
     target_include_directories(nijigenerate_resources PUBLIC "${resource_output_dir}/include")
     target_link_libraries(nijigenerate_resources PUBLIC nijigenerate_native_options)
     if(NIJIGENERATE_ASSET_CATALOG)
+        if(NOT NIJIGENERATE_PYTHON)
+            message(FATAL_ERROR "The optional asset inspection catalog requires NIJIGENERATE_PYTHON")
+        endif()
         set(asset_inputs)
         foreach(asset_source IN ITEMS backend/gl.d viewport/depth/renderer.d windows/psddepthmap.d
                 commands/depth/bone_gpu_async.d viewport/depth/draw/gpu.d atlas/atlas.d
@@ -76,7 +77,7 @@ if(NIJIGENERATE_EMBED_RESOURCES)
                         --output "${CMAKE_CURRENT_BINARY_DIR}/shader-source-evidence/$<CONFIG>")
             endif()
         endif()
-        if(WIN32 AND MSVC)
+        if(WIN32 AND MSVC AND NIJIGENERATE_PYTHON)
             add_test(NAME native_resource_rebuild
                 COMMAND "${NIJIGENERATE_PYTHON}" "${CMAKE_CURRENT_LIST_DIR}/tests/check_resource_rebuild.py"
                     --cmake "${CMAKE_COMMAND}" --source-root "${PROJECT_SOURCE_DIR}"

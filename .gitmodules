@@ -7,3 +7,6 @@
 [submodule "vendor/qdldl"]
 	path = vendor/qdldl
 	url = https://github.com/osqp/qdldl.git
+[submodule "vendor/nicxlive"]
+	path = vendor/nicxlive
+	url = https://github.com/nijigenerate/nicxlive.git

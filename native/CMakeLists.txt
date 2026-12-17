@@ -5,7 +5,11 @@ nijigenerate_configure_shortcut_policy(nijigenerate_native_options INTERFACE)
 # when the optional full renderer probe is disabled. No renderer setup is needed.
 set(nijigenerate_common_sdk_root "${NIJIGENERATE_NICXLIVE_SOURCE_DIR}")
 if(NOT nijigenerate_common_sdk_root)
-    set(nijigenerate_common_sdk_root "${PROJECT_SOURCE_DIR}/../nicxlive")
+    set(nijigenerate_common_sdk_root "${PROJECT_SOURCE_DIR}/vendor/nicxlive")
+endif()
+if(NOT EXISTS "${nijigenerate_common_sdk_root}/cmake/NicxliveCommon.cmake")
+    message(FATAL_ERROR
+        "Initialize vendor/nicxlive or set NIJIGENERATE_NICXLIVE_SOURCE_DIR to a local nicxlive checkout.")
 endif()
 include("${nijigenerate_common_sdk_root}/cmake/NicxliveCommon.cmake")
 target_link_libraries(nijigenerate_native_options INTERFACE nicxlive::common)
