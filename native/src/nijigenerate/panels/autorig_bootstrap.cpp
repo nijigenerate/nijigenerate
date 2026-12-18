@@ -1,3 +1,4 @@
+#include <nijigenerate/autorig/worker_model.hpp>
 // Actual manager bootstrap from independently authored panels/autorig.d; BSD-2-Clause.
 #include "autorig.hpp"
 #include "detail/autorig_sessions.hpp"
@@ -79,6 +80,10 @@ std::shared_ptr<::nijigenerate::autorig::framework::AutoRigSessionManager> ngAut
             }});
         detail::sharedSessions->setEditorDispatcher(framework::AutoRigEditorDispatcher{
             [](framework::Action action) {
+                if (::nijigenerate::autorig::workerModelActive) {
+                    commands::ngRunAutoRigEditorAction(std::move(action));
+                    return;
+                }
                 detail::runActionOnMainThread(MainThreadAction(framework::Action{[action] {
                     // Enter the actual command provider's existing permission
                     // TLS boundary; a direct action() would bypass that state.

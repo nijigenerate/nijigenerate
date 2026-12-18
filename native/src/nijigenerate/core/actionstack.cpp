@@ -175,6 +175,12 @@ int ActionStackScope::opCmp(std::shared_ptr<ActionStackScope>) {
         compat::RetainedString::fromStaticLiteral("object.d"), 195);
 }
 
+void ngInitRigActionStack() {
+    // Keep only the current local group. The UI owns the published undo action.
+    maxUndoHistory = 1;
+    resizeLevels();
+    savedStateValid[currentLevel] = true;
+}
 void incActionInit() {
     maxUndoHistory = settings::incSettingsGet<std::size_t>("MaxUndoHistory", 100);
     resizeLevels();

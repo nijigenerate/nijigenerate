@@ -529,6 +529,11 @@ void incAnimationChange(compat::RetainedStringSlice name) {
     const auto emittingProject = compat::ngRequireObject(activeProject);
     emittingProject->AnimationChanged.emit(incAnimationCurrent);
 }
+void ngAttachRigProject(std::shared_ptr<Puppet> puppet) {
+    if (activeProject) throw std::logic_error("AutoRig worker already owns a project");
+    activeProject = std::allocate_shared<Project>(nicxlive::core::d_runtime::SourceAllocator<Project>{});
+    activeProject->puppet = std::move(puppet);
+}
 std::shared_ptr<Project> ngCreateHeadlessRegressionProject() {
     if (activeProject) core::asyncderivedupdate::incAsyncDerivedUpdateClearScope(activeProject->derivedUpdateScope);
     activeProject = std::allocate_shared<Project>(nicxlive::core::d_runtime::SourceAllocator<Project>{});

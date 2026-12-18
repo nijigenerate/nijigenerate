@@ -1,3 +1,4 @@
+#include <nijigenerate/autorig/worker_model.hpp>
 #include "native_stage.hpp"
 #include "detail/native_stage.hpp"
 #include "geometry.hpp"
@@ -554,6 +555,8 @@ Json verifyRig(Json state, Json program, Task task) {
         {stringLiteralEvidence("source_uv_readback"), sourceFrames}, {stringLiteralEvidence("readback_verified"), true},
         {stringLiteralEvidence("program_sha256"), field(program, "content_sha256")}, {stringLiteralEvidence("model_sha256"), field(state, "model_sha256")},
         {stringLiteralEvidence("visual_review_required"), true}});
+    // Viewport rendering requires the committed project and the UI's camera.
+    if (state.sourceObjectRef().if_contains("neutral_render")) ngPublishRigModel();
     auto renders = renderValidation(state, task); assignNative(report, "renders", renders);
     if (field(renders, "applicable").as_bool() && !field(renders, "neutral_passed").as_bool())
         findings.append(objectEvidence({{stringLiteralEvidence("message"), "Neutral render differs from the source"}}));

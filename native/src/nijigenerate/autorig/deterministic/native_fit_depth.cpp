@@ -1,3 +1,5 @@
+#include "detail/worker_snapshot.hpp"
+#include <chrono>
 #include "detail/native_stage.hpp"
 #include "controls_skin.hpp"
 #include "geometry.hpp"
@@ -1204,7 +1206,7 @@ std::vector<XY> projectContourSamples(commands::depth::bone::DepthBoneGpuOffsetP
                 ngRigCheckpoint(task);
                 enforceNativeLazy(gpu::ngPollDepthBoneGpuAsync(job,projected,error),
                     [&] { return nativeText({error.view()}); },__LINE__);
-                if (!projected.ready) std::this_thread::yield();
+                if (!projected.ready) std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
         } catch (...) {
             gpu::ngCancelDepthBoneGpuAsync(job);
@@ -2296,10 +2298,7 @@ Json stabilizeFittedBodyGrids(Json state,Task task) {
 
 Json applyFittedBodyDepth(Json state, Json program, Task task) {
     if (stringGet(state,"kind","humanoid")!="humanoid") return state;
-    compat::Slice<std::uint8_t> bytes;
-    task->runOnMainThread([&] {
-        bytes = compat::Slice<std::uint8_t>(io::ngWriteProjectPuppetMemory(*project::incActivePuppet()));
-    });
+    auto bytes = rigSnapshot(task);
     Json report = Object{};
     fit3d::FittedBody fitted;
     try {

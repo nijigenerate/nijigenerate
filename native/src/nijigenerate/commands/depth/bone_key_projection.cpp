@@ -1,3 +1,4 @@
+#include <nijigenerate/autorig/worker_model.hpp>
 #include "bone_key_projection.hpp"
 #include "detail/bone_runtime.hpp"
 #include <nijigenerate/compat/throwable.hpp>
@@ -28,7 +29,7 @@ namespace {
 compat::Slice<double> ngDepthBoneKeyProjection(std::shared_ptr<ext::nodes::ExDepthRigRoot> root,
         std::uint64_t boneUuid, std::shared_ptr<nicxlive::core::param::Parameter> parameter,
         compat::Vec2u key) {
-    if (!core::thread_context::ngIsMainThreadOrUnattached()) {
+    if (!autorig::workerModelActive && !core::thread_context::ngIsMainThreadOrUnattached()) {
         failProjection("Depth projection requires the editor thread", 1105);
     }
     auto runtime = detail::buildDepthRigRuntime(root, parameter, key);

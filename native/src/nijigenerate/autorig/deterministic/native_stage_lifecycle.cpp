@@ -1,3 +1,5 @@
+#include "detail/worker_snapshot.hpp"
+#include <nijigenerate/autorig/worker_model.hpp>
 #include "detail/native_stage.hpp"
 #include "native_state.hpp"
 #include "observation.hpp"
@@ -105,7 +107,7 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
             signatureInput = captureEditorSignatureInput(current);
             capturedPuppet = current;
         });
-        const auto signature = editorSignature(std::move(signatureInput));
+        const auto signature = editorSignature(signatureInput);
         const auto previousSignature = indexNative(state, "editor_signature").as_string();
         ngRigCheckpoint(task);
         task->runOnMainThread([&] {
@@ -120,9 +122,15 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
                 auto expected=liveRigSignatures.find(task->sessionId());
                 enforceNative(expected!=liveRigSignatures.end()&&signature==expected->second,
                     "Editor model changed since the previous AutoRig stage; regenerate its observation",2056);
-                project::ngRestorePuppetMemory(compat::Slice<std::uint8_t>(model.begin(),model.end()));
+                if (workerModelActive) restoreRigModel(model);
+                else project::ngRestorePuppetMemory(compat::Slice<std::uint8_t>(model.begin(),model.end()));
+                signatureInput = captureEditorSignatureInput(project::incActivePuppet());
             }
         });
+        if (stage == "build-native-rig" || stage == "weld-shoulders" || stage == "apply-rig-controls" ||
+            stage == "validate-depth-inputs" || stage == "bake-depth-angles" || stage == "apply-fixed-foot" ||
+            stage == "apply-rear-hair" || stage == "apply-shape-corrections" || stage == "apply-secondary-physics")
+            beginRigModel(task, std::move(signatureInput));
     }
     if(stage=="verify-saved-rig") {auto result=verifyRig(state,program,task);task->publishJson("review",review::ngRigReviewCompact(result));return result;}
     auto before=reviewModel(task);std::shared_ptr<actions::AsyncGroupAction> owner;
@@ -175,9 +183,8 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
         compat::RetainedString signatureInput;
         task->runOnMainThread([&] {
             auto puppet=project::incActivePuppet();puppet->root->notifyChange(puppet->root,nicxlive::core::nodes::NotifyReason::StructureChanged);
-            snapshot=compat::Slice<std::uint8_t>(io::ngWriteProjectPuppetMemory(*project::incActivePuppet()));
-            signatureInput = captureEditorSignatureInput(puppet);
         });
+        snapshot = rigSnapshot(task, &signatureInput);
         const auto signature = editorSignature(std::move(signatureInput));
         assignNative(state, "editor_signature", core::settings::SettingsString(signature));
         task->runOnMainThread([&] { liveRigSignatures[task->sessionId()] = signature; });
@@ -198,7 +205,8 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
         bodySucceeded=true;
       },[&] {
         if(!bodySucceeded&&!model.empty())task->runOnMainThread([&] {
-            project::ngRestorePuppetMemory(compat::Slice<std::uint8_t>(model.begin(),model.end()));
+            if (workerModelActive) restoreRigModel(model);
+            else project::ngRestorePuppetMemory(compat::Slice<std::uint8_t>(model.begin(),model.end()));
             const auto session = task->sessionId();
             const auto signature = editorSignature(project::incActivePuppet());
             liveRigSignatures[session]=signature;

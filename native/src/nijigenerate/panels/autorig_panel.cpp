@@ -459,11 +459,11 @@ compat::RetainedStringSlice AutoRigPanel::executeImportedModel(
     }
     const auto currentRuns = runs;
     for (auto run : currentRuns) if (compat::ngRequireObject(run)->id().view() == runId.view()) {
-        const auto snapshot = run->snapshot();
+        const auto snapshot = run->snapshot(false);
         JsonArray steps;
         const auto ordered = run->orderedSteps();
         for (auto step : ordered) {
-            const auto state = compat::ngRequireObject(run->session())->task(run->stepTaskId(step.id.retainedString()));
+            const auto& state = snapshot.steps.at(step.id.retainedString());
             JsonObject item;
             item["id"] = Json(JsonString(step.id));
             item["state"] = Json(JsonString(taskStateText(state.state)));

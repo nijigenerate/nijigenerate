@@ -1,3 +1,4 @@
+#include <nijigenerate/autorig/worker_model.hpp>
 // Original panels/autorig.d worker lifecycle; BSD-2-Clause.
 #include "autorig.hpp"
 #include "detail/autorig_worker.hpp"
@@ -59,6 +60,7 @@ bool AutoRigPanel::startRun(
         worker = std::allocate_shared<detail::AutoRigWorker>(WorkerAllocator{},
             [owner, run, stepId, force, scopedPlan = std::move(scopedPlan), taskId = std::move(taskId)] {
                 utils::crashdump::installNativeCrashDumpThreadHandler();
+                ::nijigenerate::autorig::rigWorker = true;
                 if (scopedPlan) {
                     auto report = run->execute(*scopedPlan);
                     const std::lock_guard lock(owner->stateMonitor);
@@ -67,6 +69,7 @@ bool AutoRigPanel::startRun(
                 } else if (!taskId.empty()) run->session()->execute(taskId, force);
                 else if (!stepId.empty()) compat::ngRequireObject(run)->executeStep(stepId.retainedString(), true);
                 else compat::ngRequireObject(run)->execute(force);
+                ::nijigenerate::autorig::ngPublishRigModel();
             });
         api::mcp::task::ngMcpSetExternalCommandsBlocked(true);
         worker->start();

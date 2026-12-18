@@ -288,6 +288,20 @@ void incImportINP(compat::RetainedStringSlice file) {
     detail::installAnimationPlayer(core::animation::AnimationPlayer::create(puppet));
     incFocusCamera(compat::ngRequireObject(incActivePuppet())->root);
 }
+void ngPublishRigPuppet(std::shared_ptr<Puppet> expected, std::shared_ptr<Puppet> puppet) {
+    if (!core::thread_context::ngIsMainThread() || !puppet || !expected || incActivePuppet() != expected)
+        throw std::logic_error("AutoRig target changed before publication");
+    auto action = detail::ngCreateProjectAction<PuppetMemoryRestoreAction>([&] {
+        return std::tuple{expected, puppet};
+    });
+    try {
+        action->redo();
+        core::actionstack::incActionPush(action);
+    } catch (...) {
+        action->rollback();
+        throw;
+    }
+}
 void ngRestorePuppetMemory(compat::Slice<std::uint8_t> data) {
     if (!(core::thread_context::ngHasManagedThread() && core::thread_context::ngIsMainThread()))
         throw compat::ThrowableException(detail::ngDuplicateProjectText(

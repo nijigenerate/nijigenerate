@@ -1,3 +1,4 @@
+#include <nijigenerate/autorig/worker_model.hpp>
 #include "detail/native_stage.hpp"
 #include "native_stage.hpp"
 #include "native_signature.hpp"
@@ -31,7 +32,7 @@ void setRigGridAxes(std::shared_ptr<nicxlive::core::nodes::GridDeformer> grid,
 
 Json reviewSettings(Task task) {return task->hasInput("review")?task->input("review").json:Json{};}
 std::shared_ptr<commands::Context> editorContext(compat::Slice<NodeRef> nodes) {
-    enforceNative(core::thread_context::ngIsMainThreadOrUnattached(),"Rig editor access requires the main thread",223);
+    enforceNative(workerModelActive || core::thread_context::ngIsMainThreadOrUnattached(),"Rig editor access requires the model owner",223);
     auto context=createNativeObject<commands::Context>();context->puppet(project::incActivePuppet());
     if(!nodes.isNull())context->nodes(nodes);return context;
 }
@@ -42,7 +43,7 @@ ParameterRef parameterByName(PuppetRef puppet,framework::Text name) {
         compat::RetainedString::fromStaticLiteral("source/nijigenerate/autorig/deterministic/native.d"),231);
 }
 Json textureMapping(std::shared_ptr<nicxlive::core::nodes::Part> part) {
-    enforceNative(core::thread_context::ngIsMainThreadOrUnattached(),"Rig mesh snapshot requires the main thread",253);
+    enforceNative(workerModelActive || core::thread_context::ngIsMainThreadOrUnattached(),"Rig mesh snapshot requires the model owner",253);
     auto mesh=part->getMesh();core::settings::SettingsJsonArray coordinates,texture,triangles;
     for(auto v:mesh.vertices)coordinates.append(array({v.x,v.y}));
     for(auto uv:mesh.uvs)texture.append(array({uv.x,uv.y}));
@@ -51,7 +52,7 @@ Json textureMapping(std::shared_ptr<nicxlive::core::nodes::Part> part) {
     return objectEvidence({{stringLiteralEvidence("vertices"),coordinates},{stringLiteralEvidence("uv"),texture},{stringLiteralEvidence("triangles"),triangles}});
 }
 compat::RetainedString captureEditorSignatureInput(PuppetRef puppet) {
-    enforceNative(core::thread_context::ngIsMainThreadOrUnattached(),"Rig model snapshot requires the main thread",395);
+    enforceNative(workerModelActive || core::thread_context::ngIsMainThreadOrUnattached(),"Rig model snapshot requires the model owner",395);
     auto writer = createNativeObject<nicxlive::core::serde::TypedJsonWriter>();
     writer->serializeValue(puppet);
     writer->flush();
