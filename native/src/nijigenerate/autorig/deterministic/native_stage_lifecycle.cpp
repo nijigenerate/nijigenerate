@@ -185,7 +185,7 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
             auto puppet=project::incActivePuppet();puppet->root->notifyChange(puppet->root,nicxlive::core::nodes::NotifyReason::StructureChanged);
         });
         snapshot = rigSnapshot(task, &signatureInput);
-        const auto signature = editorSignature(std::move(signatureInput));
+        const auto signature = editorSignature(signatureInput);
         assignNative(state, "editor_signature", core::settings::SettingsString(signature));
         task->runOnMainThread([&] { liveRigSignatures[task->sessionId()] = signature; });
         assignNative(state,"model_sha256",bytesDigest({snapshot.data(),snapshot.size()}));
@@ -200,6 +200,7 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
             {stringLiteralEvidence("changes"),review::ngRigReviewChanges(before,reviewModel(task))},{stringLiteralEvidence("details"),details}});
         ngRigCheckpoint(task);
         if(stage!="observe-model")task->publishJson("review",resultReview);task->publishBlob("model",snapshot);
+        if (workerModelActive) commitRigStage(std::move(signatureInput));
         // Capture the D return value before running any scope guards.
         returned=state;
         bodySucceeded=true;

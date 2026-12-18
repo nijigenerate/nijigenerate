@@ -73,6 +73,7 @@ void ngDepthBoneUpdateFailed(std::shared_ptr<ExDepthRigRoot> root, std::shared_p
     std::shared_ptr<Parameter> parameter, Keypoint keypoint, compat::RetainedString reason,
     compat::RetainedString detail);
 void ngDepthBoneUpdateAbort(compat::RetainedString detail);
+void ngDiscardUnplannedDepthBoneUpdates();
 compat::Slice<DepthBoneUpdateStatus> ngDepthBoneUpdateStatuses(std::shared_ptr<Puppet> puppet,
     bool includeExpired = false);
 bool ngBuildDepthBoneUpdateTargetOutline(std::shared_ptr<Node> targetNode, Outline& lines,

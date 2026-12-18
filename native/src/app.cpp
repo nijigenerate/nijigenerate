@@ -133,9 +133,11 @@ void incUpdate() {
     static unsigned frames{};
     const auto start = profile ? Clock::now() : Clock::time_point{};
     panels::autorig::ngAutoRigPollWorker();
-    project::incAnimationUpdate();
-    nicxlive::core::inUpdate();
-    io::autosave::incCheckAutosave();
+    if (!api::mcp::task::ngMcpExternalCommandsBlocked()) {
+        project::incAnimationUpdate();
+        nicxlive::core::inUpdate();
+        io::autosave::incCheckAutosave();
+    }
     const auto beforeBegin = profile ? Clock::now() : Clock::time_point{};
     core::ngBeginLoop();
     const auto afterBegin = profile ? Clock::now() : Clock::time_point{};
@@ -168,8 +170,10 @@ void incUpdate() {
 }
 void incUpdateNoEv() {
     panels::autorig::ngAutoRigPollWorker();
-    project::incAnimationUpdate();
-    nicxlive::core::inUpdate();
+    if (!api::mcp::task::ngMcpExternalCommandsBlocked()) {
+        project::incAnimationUpdate();
+        nicxlive::core::inUpdate();
+    }
     core::ngBeginLoopNoEv();
     processUiActions();
     if (core::ngShouldProcess()) updateContents();

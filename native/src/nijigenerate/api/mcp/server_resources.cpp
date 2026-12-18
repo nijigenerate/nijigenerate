@@ -1,4 +1,5 @@
 #include "server_resources.hpp"
+#include <nijigenerate/autorig/worker_model.hpp>
 #include "server_internal.hpp"
 #include "task.hpp"
 #include <nijigenerate/project.hpp>
@@ -267,6 +268,10 @@ Json readBindingByDescriptor(std::uint32_t parameterUuid, std::uint32_t targetUu
     };
     const auto snapshot = task::ngRunInMainThread(task::MainThreadAction<Snapshot>([=] {
         Snapshot value;
+        if (autorig::modelOnWorker) {
+            value.error = "AutoRig owns the model; retry after the run";
+            return value;
+        }
         const auto puppet = project::incActivePuppet();
         if (!puppet) {
             value.error = "No active puppet";
@@ -338,6 +343,7 @@ providers::mcp::resources::ResourceContents buildFindResource(String selectorPar
     };
     using Items = std::vector<Item>;
     const auto snapshot = task::ngRunInMainThread(task::MainThreadAction<Items>([selectorParam] {
+        if (autorig::modelOnWorker) throw std::runtime_error("AutoRig owns the model; retry after the run");
         using namespace core::selector;
         auto selector = createMcpObject<Selector>();
         if (!selectorParam.empty()) selector->build(SelectorString(selectorParam));

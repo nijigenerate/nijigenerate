@@ -1,8 +1,8 @@
 #include <texture_binding.hpp>
-#include <render/backend_queue.hpp>
 #include "autorig_worker.hpp"
 #include <nijigenerate/panels/autorig.hpp>
 #include <nijigenerate/core/thread_context.hpp>
+#include <nijigenerate/api/mcp/task/task.hpp>
 #include <stdexcept>
 #include <utility>
 
@@ -17,11 +17,12 @@ void AutoRigWorker::start() {
     try {
         worker_ = std::jthread([this] {
             try {
-                nicxlive::core::inUseWorkerRenderAtlases();
-                nicxlive::core::inUseWorkerRenderBackend(
-                    std::make_shared<nicxlive::core::render::QueueRenderBackend>());
                 core::thread_context::ManagedThreadScope managed;
                 ngInitializeAutoRigPanelModule();
+                nicxlive::core::inDispatchRenderTarget = [](nicxlive::core::RenderTargetAction action) {
+                    api::mcp::task::ngRunInMainThread<void>(api::mcp::task::Action{
+                        [action = std::move(action)] { action(); }});
+                };
                 action_();
             } catch (...) {
                 failure_ = std::current_exception();

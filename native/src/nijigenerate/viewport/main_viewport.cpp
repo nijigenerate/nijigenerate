@@ -3,6 +3,7 @@
 #include "base_controls_internal.hpp"
 #include <nijigenerate/api/mcp/task/task.hpp>
 #include <nijigenerate/core/input.hpp>
+#include <nijigenerate/core/thread_context.hpp>
 #include <nijigenerate/core/window.hpp>
 #include <nijigenerate/compat/numeric.hpp>
 #include <nijigenerate/compat/assert_error.hpp>
@@ -37,12 +38,14 @@ void MainViewport::constructSource() {
     onEditModeChanged(mode);
 }
 void MainViewport::selectionChanged(compat::Slice<std::shared_ptr<Node>> nodes) {
+    if (!core::thread_context::ngIsMainThreadOrUnattached()) return;
     const auto keepAlive = shared_from_this();
     if (ngMcpExternalCommandsBlocked()) { selectionDeferred = true; return; }
     selectionDeferred = false;
     DelegationViewport::selectionChanged(nodes);
 }
 void MainViewport::armedParameterChanged(std::shared_ptr<Parameter> parameter) {
+    if (!core::thread_context::ngIsMainThreadOrUnattached()) return;
     const auto keepAlive = shared_from_this();
     if (ngMcpExternalCommandsBlocked()) { parameterDeferred = true; return; }
     parameterDeferred = false;

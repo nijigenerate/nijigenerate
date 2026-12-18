@@ -1,4 +1,5 @@
 #include "detail/bone_flush.hpp"
+#include "bone_status.hpp"
 #include "detail/bone_action_scope.hpp"
 #include "detail/bone_dirty_providers.hpp"
 #include "detail/bone_debug_log.hpp"
@@ -50,6 +51,7 @@ void flushDepthBoneDirty() {
                 });
                 processed.append(request);
             }
+            if (depthBoneDirtyRequests.empty()) bone_status::ngDiscardUnplannedDepthBoneUpdates();
         } catch (...) {
             // Run scope(failure) outside a noexcept destructor. Preserve the
             // original Throwable if this cleanup throws a collateral Exception;

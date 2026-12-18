@@ -1,4 +1,5 @@
 #include "view_simple_commands.hpp"
+#include <nijigenerate/autorig/worker_model.hpp>
 #include <nijigenerate/commands/context.hpp>
 #include <nijigenerate/core/window.hpp>
 #include <nijigenerate/core/dbg.hpp>
@@ -296,13 +297,16 @@ bool incCaptureLiveViewport(int& width, int& height, runtime::SourceTextureBytes
     if (!puppet) { message = compat::RetainedString::fromStaticLiteral("No active puppet"); return false; }
     runtime::inGetViewport(width, height);
     if (width <= 0 || height <= 0) { message = compat::RetainedString::fromStaticLiteral("Viewport is empty"); return false; }
-    runtime::inSetClearColor(0, 0, 0, 0);
+    const bool usePresentedImage = api::mcp::task::ngMcpExternalCommandsBlocked() && objects.is_null();
     bool captured = false;
     compat::ngRunWithScopeExit([&] {
-        runtime::inBeginScene(); puppet->update(); puppet->draw();
-        const bool ok = drawScreenshotOverlays(puppet, objects, message);
-        runtime::inEndScene();
-        if (!ok) return;
+        if (!usePresentedImage) {
+            runtime::inSetClearColor(0, 0, 0, 0);
+            runtime::inBeginScene(); puppet->update(); puppet->draw();
+            const bool ok = drawScreenshotOverlays(puppet, objects, message);
+            runtime::inEndScene();
+            if (!ok) return;
+        }
         const auto dataLength = runtime::inViewportDataLength();
         try { data = runtime::SourceTextureBytes(dataLength, 0); }
         catch (const std::bad_alloc&) {
@@ -313,7 +317,7 @@ bool incCaptureLiveViewport(int& width, int& height, runtime::SourceTextureBytes
         runtime::inDumpViewport(data);
         runtime::inTexUnPremuliply(data);
         captured = true;
-    }, [] { core::ngResetClearColor(); });
+    }, [usePresentedImage] { if (!usePresentedImage) core::ngResetClearColor(); });
     return captured;
 }
 Json jsonVec2(Vec2 v) { return Json(Array{Json(double(v.x)), Json(double(v.y))}); }
@@ -476,6 +480,9 @@ CaptureLiveScreenshotCommand::CaptureLiveScreenshotCommand(SourceConstructorFram
 }
 void CaptureLiveScreenshotCommand::sourceConstructorBody() {
     overlayObjects = Json(Array{});
+}
+bool CaptureLiveScreenshotCommand::runnable(std::shared_ptr<Context>) {
+    return overlayObjects.is_null() || !::nijigenerate::autorig::modelOnWorker;
 }
 std::shared_ptr<CaptureLiveScreenshotCommand::Result> CaptureLiveScreenshotCommand::run(
         const std::shared_ptr<Context>& context) { return runTyped(context); }

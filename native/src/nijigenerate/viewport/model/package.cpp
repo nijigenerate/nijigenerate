@@ -2,6 +2,7 @@
 #include "deform.hpp"
 #include "depthboneoverlay.hpp"
 #include "onionslice.hpp"
+#include <nijigenerate/api/mcp/task.hpp>
 #include "detail/phobos_stable_part_sort.hpp"
 #include <nijigenerate/viewport/common/package.hpp>
 #include <nijigenerate/viewport/vertex/package.hpp>
@@ -199,7 +200,7 @@ std::uint32_t ModelViewport::asyncDerivedUpdateViewportChannel() {
 ModelViewport::ModelViewport() : activeSubMode(ModelEditSubMode::Layout) { _subView = createSubView(activeSubMode); }
 void ModelViewport::draw(std::shared_ptr<Camera> camera) {
     syncSubView();
-    compat::ngRequireObject(incActivePuppet())->update();
+    if (!api::mcp::task::ngMcpExternalCommandsBlocked()) compat::ngRequireObject(incActivePuppet())->update();
     commands::depth::bone::ngFlushDepthBoneEffectivePivotDirty();
     const auto onion = onionslice::OnionSlice::singleton();
     if (compat::ngRequireObject(onion)->enabled() && incArmedParameter()) {

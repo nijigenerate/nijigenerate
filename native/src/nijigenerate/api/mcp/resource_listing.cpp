@@ -69,6 +69,7 @@ struct ResourceSnapshot {
     std::vector<Resource> resources;
     std::vector<Binding> bindings;
 };
+thread_local std::shared_ptr<const ResourceSnapshot> rigResources;
 ResourceSnapshot captureResources() {
     ResourceSnapshot snapshot;
     const auto puppet = project::incActivePuppet();
@@ -109,8 +110,19 @@ ResourceSnapshot captureResources() {
     return snapshot;
 }
 }
+void ngRefreshRigResources() {
+    rigResources = std::make_shared<ResourceSnapshot>(captureResources());
+}
+void ngClearRigResources() {
+    rigResources.reset();
+}
 SettingsJsonValue buildCurrentResourceList() {
-    const auto snapshot = task::ngRunInMainThread(task::MainThreadAction<ResourceSnapshot>(captureResources));
+    using View = std::shared_ptr<const ResourceSnapshot>;
+    const auto captured = task::ngRunInMainThread(task::MainThreadAction<View>([] () -> View {
+        if (rigResources) return rigResources;
+        return std::make_shared<ResourceSnapshot>(captureResources());
+    }));
+    const auto& snapshot = *captured;
     using compat::RetainedString;
     SettingsJsonArray resources;
     resources.append(detail::resourceEntry(

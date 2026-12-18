@@ -96,6 +96,7 @@ protected:
 public:
     using Result = ExCommandResult<core::settings::SettingsJsonValue>;
     CaptureLiveScreenshotCommand();
+    bool runnable(std::shared_ptr<Context>) override;
     virtual std::shared_ptr<Result> run(const std::shared_ptr<Context>& context);
     virtual std::shared_ptr<Result> runTyped(std::shared_ptr<Context> context);
 };

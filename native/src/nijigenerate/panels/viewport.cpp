@@ -13,6 +13,7 @@
 #include <nijigenerate/core/translation.hpp>
 #include <nijigenerate/core/typed_format.hpp>
 #include <nijigenerate/api/mcp/task.hpp>
+#include <nijigenerate/autorig/worker_model.hpp>
 #include <nijigenerate/commands/viewport/control.hpp>
 #include <nijigenerate/commands/context.hpp>
 #include <nijigenerate/commands/detail/registered_dispatch.hpp>
@@ -140,7 +141,8 @@ void ViewportPanel::onUpdate() {
         const auto viewportOrigin=ImGui::GetCursorScreenPos();
         auto viewport=view::ngViewport();size=ImGui::GetContentRegionAvail();
         size={clampSize(size.x),clampSize(size.y)};
-        if(size.x!=lastSize.x||size.y!=lastSize.y)
+        const bool canRender = !::nijigenerate::autorig::modelOnWorker;
+        if(canRender && (size.x!=lastSize.x||size.y!=lastSize.y))
             nicxlive::core::inSetViewport(integer(size.x*core::dpi::incGetUIScale()),integer(size.y*core::dpi::incGetUIScale()));
         compat::ngRequireObject(viewport)->poll();
         ImGuiHoveredFlags hoverFlags=ImGuiHoveredFlags_None;
@@ -150,8 +152,14 @@ void ViewportPanel::onUpdate() {
             compat::ngRequireObject(viewport)->update(false,!interactionAllowed);
         } else if(interactionAllowed&&(compat::ngRequireObject(view::ngViewport())->alwaysUpdate()||
             (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)&&ImGui::IsKeyPressed(ImGuiKey_Tab)))) compat::ngRequireObject(viewport)->update(true);
-        if(view::shouldMirrorViewport) { compat::ngRequireObject(camera)->scale.x*=-1;compat::ngRequireObject(viewport)->draw();compat::ngRequireObject(camera)->scale.x*=-1; }
-        else compat::ngRequireObject(viewport)->draw();
+        if (canRender) {
+            if (view::shouldMirrorViewport) camera->scale.x *= -1;
+            viewport->draw();
+            if (view::shouldMirrorViewport) camera->scale.x *= -1;
+            renderedPosition = {camera->position.x, camera->position.y};
+            renderedZoom = camera->scale.y;
+            lastSize = size;
+        }
         int width,height;nicxlive::core::inGetViewport(width,height);
         const auto backgroundColor=core::ngViewportGetBackgroundColor();
         compat::ngRequireObject(window);
@@ -159,7 +167,20 @@ void ViewportPanel::onUpdate() {
         // rectangle below the parent window clips the rendered model away.
         ImRect rect(viewportOrigin,{viewportOrigin.x+size.x,viewportOrigin.y+size.y});
         compat::ngRequireObject(drawList)->AddRectFilled(rect.Min,rect.Max,ImGui::GetColorU32(backgroundColor));
-        drawList->AddImage(static_cast<ImTextureID>(nicxlive::core::inGetRenderImage()),rect.Min,rect.Max,
+        ImRect image = rect;
+        if (!canRender && std::isfinite(lastSize.x) && renderedZoom > 0) {
+            // The worker rebuilds the render graph. Pan and zoom the existing GPU
+            // target until the next handoff, without reading or copying the graph.
+            const float scale = camera->scale.y / core::dpi::incGetUIScale();
+            const float ratio = camera->scale.y / renderedZoom;
+            const auto center = rect.GetCenter();
+            const float x = center.x + (camera->position.x - renderedPosition.x) * scale *
+                (view::shouldMirrorViewport ? -1.f : 1.f);
+            const float y = center.y + (camera->position.y - renderedPosition.y) * scale;
+            const float w = lastSize.x * ratio * .5f, h = lastSize.y * ratio * .5f;
+            image = ImRect(x - w, y - h, x + w, y + h);
+        }
+        drawList->AddImage(static_cast<ImTextureID>(nicxlive::core::inGetRenderImage()),image.Min,image.Max,
             {static_cast<float>(0.5/width),static_cast<float>(0.5/height)},
             {static_cast<float>(1-0.5/width),static_cast<float>(1-0.5/height)},0xffffffff);
         compat::ngRequireObject(viewport)->drawOverlay(drawList,
@@ -191,12 +212,16 @@ void ViewportPanel::onUpdate() {
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(6,6));compat::ngRequireObject(viewport)->drawTools();ImGui::PopStyleVar();ngEndViewportToolArea();
         ngBeginViewportToolArea("OptionsArea",ImGuiDir_Right);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(6,6));compat::ngRequireObject(viewport)->drawOptions();ImGui::PopStyleVar();ngEndViewportToolArea();
+        ImGui::EndDisabled();
         ngBeginViewportToolArea("ConfirmArea",ImGuiDir_Left,ImGuiDir_Down,false);
         if(project&&channel!=0) asyncderivedupdatedetails::drawAsyncDerivedUpdateDetailsUi(snapshots);
-        compat::ngRequireObject(viewport)->drawConfirmBar();ngEndViewportToolArea();ImGui::EndDisabled();
+        ImGui::BeginDisabled(!interactionAllowed);
+        compat::ngRequireObject(viewport)->drawConfirmBar();
+        ImGui::EndDisabled();
+        ngEndViewportToolArea();
         if(interactionAllowed&&incEditMode()==EditMode::ModelEdit&&ngModelEditSubMode()==ModelEditSubMode::Layout)
             view::ngViewportTransformHandle();
-        lastSize=size;ImGui::EndChild();
+        ImGui::EndChild();
     }
     compat::ngRequireObject(drawList);
     compat::ngRequireObject(window);

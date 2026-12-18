@@ -1,4 +1,5 @@
 #include "server_registration.hpp"
+#include <nijigenerate/autorig/worker_model.hpp>
 #include "server_internal.hpp"
 #include "server_resources.hpp"
 #include "server_guides.hpp"
@@ -30,6 +31,7 @@ using SeenUuids=nicxlive::core::common::ResourceKeyMap<std::uint32_t,bool,
 Json readUuid(std::uint32_t uuid) {
     struct Snapshot { std::string type, name, data; };
     const auto snapshot = task::ngRunInMainThread(task::MainThreadAction<Snapshot>([uuid] {
+        if (autorig::modelOnWorker) throw std::runtime_error("AutoRig owns the model; retry after the run");
         Snapshot value;
         if (auto puppet = project::incActivePuppet(); puppet && uuid != 0) {
             if (auto node = puppet->findNodeById(uuid)) {

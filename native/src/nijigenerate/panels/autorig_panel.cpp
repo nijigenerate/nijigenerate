@@ -1,5 +1,6 @@
 // Actual class bodies from independently authored panels/autorig.d; BSD-2-Clause.
 #include "autorig.hpp"
+#include <nijigenerate/autorig/worker_model.hpp>
 #include "detail/autorig_resource_store.hpp"
 #include <nijigenerate/compat/source_c_string.hpp>
 #include <nijigenerate/compat/detail/source_c_string_contract.hpp>
@@ -318,6 +319,15 @@ void AutoRigPanel::onInit() {
     ngSetAutoRigCommandHandlers(execute, status, resume, remove);
 }
 
+
+void ngRequestAutoRigCancel() {
+    auto panel = std::dynamic_pointer_cast<AutoRigPanel>(
+        incFindPanelByName(compat::RetainedString::fromStaticLiteral("AutoRig")));
+    if (panel && panel->activeRun && !panel->activeRun->session()->isCanceled())
+        panel->activeRun->cancel();
+}
+
+
 void AutoRigPanel::onUpdate() {
     [[maybe_unused]] const auto owner = weak_from_this().lock();
     finishWorker();
@@ -486,16 +496,17 @@ compat::RetainedStringSlice AutoRigPanel::executeImportedModel(
         members["steps"] = Json(steps);
         members["memory"] = memory;
         Json result(members);
-        const auto puppet = project::incActivePuppet();
+        const bool onWorker = ::nijigenerate::autorig::modelOnWorker;
+        const auto puppet = onWorker ? nullptr : project::incActivePuppet();
         JsonObject editor;
         editor["panel_visible"] = Json(visible);
         editor["worker_active"] = Json(worker != nullptr);
         editor["commands_blocked"] = Json(api::mcp::task::ngMcpExternalCommandsBlocked());
         editor["drivers_enabled"] = Json(puppet && puppet->enableDrivers);
-        editor["armed_parameter"] = Json(project::incArmedParameter()
+        editor["armed_parameter"] = Json(!onWorker && project::incArmedParameter()
             ? compat::ngRequireObject(project::incArmedParameter())->getUUID() : std::uint32_t{0});
         result.sourceIndexAssignSlot("editor") = Json(editor);
-        result.sourceIndexAssignSlot("resource_view") = resource::ngResourcePanelReadback();
+        if (!onWorker) result.sourceIndexAssignSlot("resource_view") = resource::ngResourcePanelReadback();
         const auto diagnostics = ::nijigenerate::autorig::workflow::ngAutoRigWorkflowDiagnostics(run).sourceObjectRef();
         for (const auto& entry : diagnostics) {
             const auto key = entry.name;

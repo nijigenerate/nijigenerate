@@ -1,4 +1,6 @@
 #include <nijigenerate/autorig/worker_model.hpp>
+#include <nijigenerate/api/mcp/resource_listing.hpp>
+#include <nijigenerate/compat/scope_exit.hpp>
 // Original panels/autorig.d worker lifecycle; BSD-2-Clause.
 #include "autorig.hpp"
 #include "detail/autorig_worker.hpp"
@@ -21,6 +23,8 @@ void AutoRigPanel::releaseWorker(std::exception_ptr failure) {
     }
     worker.reset();
     activeRun.reset();
+    ::nijigenerate::autorig::modelOnWorker = false;
+    api::mcp::resource_listing::ngClearRigResources();
     api::mcp::task::ngMcpSetExternalCommandsBlocked(false);
     restoreDriverState();
 }
@@ -61,15 +65,16 @@ bool AutoRigPanel::startRun(
             [owner, run, stepId, force, scopedPlan = std::move(scopedPlan), taskId = std::move(taskId)] {
                 utils::crashdump::installNativeCrashDumpThreadHandler();
                 ::nijigenerate::autorig::rigWorker = true;
-                if (scopedPlan) {
-                    auto report = run->execute(*scopedPlan);
-                    const std::lock_guard lock(owner->stateMonitor);
-                    owner->scopedResultRun = run->id();
-                    owner->scopedResult = std::move(report);
-                } else if (!taskId.empty()) run->session()->execute(taskId, force);
-                else if (!stepId.empty()) compat::ngRequireObject(run)->executeStep(stepId.retainedString(), true);
-                else compat::ngRequireObject(run)->execute(force);
-                ::nijigenerate::autorig::ngPublishRigModel();
+                compat::ngRunWithScopeExit([&] {
+                    if (scopedPlan) {
+                        auto report = run->execute(*scopedPlan);
+                        const std::lock_guard lock(owner->stateMonitor);
+                        owner->scopedResultRun = run->id();
+                        owner->scopedResult = std::move(report);
+                    } else if (!taskId.empty()) run->session()->execute(taskId, force);
+                    else if (!stepId.empty()) run->executeStep(stepId.retainedString(), true);
+                    else run->execute(force);
+                }, [] { ::nijigenerate::autorig::ngFinishRigEdit(); });
             });
         api::mcp::task::ngMcpSetExternalCommandsBlocked(true);
         worker->start();

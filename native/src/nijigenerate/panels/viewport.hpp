@@ -5,6 +5,8 @@
 namespace nijigenerate::panels::viewport {
 class ViewportPanel : public Panel, public std::enable_shared_from_this<ViewportPanel> {
     ImVec2 lastSize{std::numeric_limits<float>::quiet_NaN(),std::numeric_limits<float>::quiet_NaN()};
+    ImVec2 renderedPosition{};
+    float renderedZoom = 1;
     bool actingInViewport = false;
     ImVec2 priorWindowPadding{std::numeric_limits<float>::quiet_NaN(),std::numeric_limits<float>::quiet_NaN()};
 protected:

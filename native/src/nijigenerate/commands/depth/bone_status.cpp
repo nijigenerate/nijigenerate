@@ -13,6 +13,7 @@
 #include <common/object_key_policy.hpp>
 #include <compat/source_allocator.hpp>
 #include <functional>
+#include <vector>
 #include <array>
 
 namespace nijigenerate::commands::depth::bone_status {
@@ -219,11 +220,12 @@ AsyncDerivedUpdateViewportVisual viewportVisual(DepthBoneUpdateAdapterRecord& re
     visual.hasAnchor = record.hasLabelWorld;
     visual.anchorWorld = record.labelWorld;
     auto matrix = compat::ngRequireObject(record.target)->getDynamicMatrix();
-    compat::Slice<Vec3> world;
+    std::vector<Vec3> world;
     const auto outlineLength = record.localOutline.size();
+    world.reserve(outlineLength);
     for (std::size_t i = 0; i < outlineLength; ++i)
-        world.append(core::math::ngTransformHomogeneousPoint(matrix, record.localOutline.viewValue(i)));
-    visual.outlineWorld = AsyncDerivedUpdateOutline(world);
+        world.push_back(core::math::ngTransformHomogeneousPoint(matrix, record.localOutline.viewValue(i)));
+    visual.outlineWorld = AsyncDerivedUpdateOutline(compat::Slice<Vec3>(std::move(world)));
     return visual;
 }
 void removeTargetWork(std::uint64_t key) {
@@ -259,7 +261,7 @@ void beginGeneration(DepthBoneUpdateAdapterRecord& record) {
     desc.sourceRevision = record.generation;
     desc.mergePolicy = AsyncDerivedUpdateMergePolicy::SupersedeRunning;
     desc.visual = viewportVisual(record);
-    record.progressTarget = incAsyncDerivedUpdateTrackTarget(record.run, desc);
+    record.progressTarget = incAsyncDerivedUpdateTrackTarget(record.run, std::move(desc));
 }
 bool currentSnapshot(DepthBoneUpdateAdapterRecord& record, AsyncDerivedUpdateSnapshot& snapshot) {
     snapshot = {};
@@ -453,6 +455,19 @@ void ngDepthBoneUpdateAbort(compat::RetainedString detail) {
         incAsyncDerivedUpdateFailTarget(record->progressTarget, detail);
     }
     updateWork = {};
+}
+void ngDiscardUnplannedDepthBoneUpdates() {
+    // A hierarchy edit can remove a binding between detection and dispatch.
+    std::vector<std::uint64_t> unplanned;
+    for (const auto& [key, record] : updateRecords) {
+        if (!record->detected) continue;
+        AsyncDerivedUpdateSnapshot snapshot;
+        if (!currentSnapshot(*record, snapshot) || snapshot.state != AsyncDerivedUpdateState::Detected ||
+            snapshot.expectedUnits != 0) continue;
+        incAsyncDerivedUpdateForgetTarget(record->progressTarget);
+        unplanned.push_back(key);
+    }
+    for (auto key : unplanned) updateRecords.erase(key);
 }
 compat::Slice<DepthBoneUpdateStatus> ngDepthBoneUpdateStatuses(std::shared_ptr<Puppet> puppet,
     bool includeExpired) {

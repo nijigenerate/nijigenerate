@@ -29,6 +29,7 @@ struct TaskResourceSummary;
 // are not replaced with empty native defaults or a successful worker stub.
 class AutoRigPanel : public Panel, public std::enable_shared_from_this<AutoRigPanel> {
     friend void ngAutoRigPollWorker();
+    friend void ngRequestAutoRigCancel();
     template<class> friend struct nicxlive::core::d_runtime::SourceTypeSpellings;
     // Native backing for this instance's source synchronized(this) monitor.
     std::recursive_mutex stateMonitor;
@@ -191,6 +192,7 @@ std::shared_ptr<::nijigenerate::autorig::framework::AutoRigSessionManager> ngAut
 void ngRegisterAutoRigProcessor(std::shared_ptr<::nijigenerate::autorig::framework::AutoRigProcessor> processor);
 void ngAutoRigStopAll();
 void ngAutoRigPollWorker();
+void ngRequestAutoRigCancel();
 // Explicit native entry for the original module's incPanel!AutoRigPanel mixin.
 // The complete import catalogue calls it before application/thread entry.
 void ngInitializeAutoRigPanelModule();

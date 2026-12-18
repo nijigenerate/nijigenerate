@@ -75,6 +75,14 @@ void testDepthBoneUpdateVisualizationState() {
         nearVec3(gridOutline.at(1), Vec3{34, -24, 0}),
         "DepthBone GridDeformer outline should be a padded four-edge rectangle");
     ngDepthBoneUpdatePlanned(root, grid, param, Vec2u{1, 0}, text("depth edited"), 3);
+    auto removed = ExGridDeformer::createSourceDeferred([] {
+        return ngRequireObject(nijigenerate::project::incActivePuppet())->root;
+    });
+    ngDepthBoneUpdateDetected(root, removed, param, Vec2u{1, 0}, text("hierarchy changed"));
+    ngDiscardUnplannedDepthBoneUpdates();
+    const auto planned = ngDepthBoneUpdateStatuses(nijigenerate::project::incActivePuppet(), true);
+    check(planned.size() == 1 && planned[0].target == grid,
+        "dispatch must retire unplanned detections and keep the scheduled grid");
     status = statusFor(grid);
     check(status.state == DepthBoneUpdateState::Queued && status.expectedWork == 3,
         "planned DepthBone work should report the expected keypoint count");

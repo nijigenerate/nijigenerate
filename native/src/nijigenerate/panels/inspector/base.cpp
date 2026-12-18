@@ -1,4 +1,5 @@
 #include "base.hpp"
+#include <nijigenerate/core/thread_context.hpp>
 #include <nijigenerate/core/translation.hpp>
 #include <nijigenerate/widgets/dummy.hpp>
 #include <nijigenerate/compat/native_access_fault.hpp>
@@ -74,6 +75,7 @@ std::shared_ptr<InspectorHolder<Node>> ngNodeInspector(Selection<Node> targets) 
 }
 
 void InspectorPanel::onChange(std::shared_ptr<Node>, nicxlive::core::nodes::NotifyReason reason) {
+    if (!core::thread_context::ngIsMainThreadOrUnattached()) return;
     using nicxlive::core::nodes::NotifyReason;
     auto owner = shared_from_this();
     if ((reason == NotifyReason::StructureChanged || reason == NotifyReason::AttributeChanged) &&
@@ -84,6 +86,7 @@ void InspectorPanel::onChange(std::shared_ptr<Node>, nicxlive::core::nodes::Noti
 }
 
 void InspectorPanel::onSelectionChanged(compat::Slice<std::shared_ptr<Node>> nodes) {
+    if (!core::thread_context::ngIsMainThreadOrUnattached()) return;
     auto owner = shared_from_this();
     const auto mode = project::ngModelEditSubMode();
     activeNodeInspectors = ngCreateInspector<InspectorHolder<Node>>(Selection<Node>(nodes), mode);
