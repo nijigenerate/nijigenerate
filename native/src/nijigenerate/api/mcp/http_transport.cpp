@@ -519,6 +519,7 @@ struct HttpTransport::Impl {
     struct AccessToken {
         String clientId, subject, scopeId, resource;
         Clock::time_point expiresAt;
+        std::uint64_t grantId;
     };
     HttpTransport& owner;
     detail::HttpSessions sessions;
@@ -543,6 +544,7 @@ struct HttpTransport::Impl {
     std::atomic_bool running{false}, shouldExit{false}, loopExited{false};
     std::atomic_bool auth{true};
     String issuer, canonicalResource;
+    std::uint64_t nextGrantId = 0;
     StringMap<AccessToken> atDb;
     StringMap<AuthCode> codeDb;
     Form rtDb;
@@ -595,11 +597,19 @@ struct HttpTransport::Impl {
             runtime->exitEventLoop();
         });
     }
-    bool checkToken(String token, String resource) {
+    std::optional<std::string> sessionPrincipal(const Connection& c) {
+        if (!owner.authEnabled()) return std::string{};
+        const auto value = header(c, "Authorization");
+        if (!value.view().starts_with("Bearer ")) return std::nullopt;
         std::lock_guard lock(tokenMutex);
-        if (atDb.find(token) == atDb.end()) return false;
-        const auto snapshot = atDb.find(token)->second;
-        return Clock::now() < snapshot.expiresAt && resource.view().starts_with(snapshot.resource.view());
+        const auto found = atDb.find(value.slice(7, value.size()));
+        if (found == atDb.end()) return std::nullopt;
+        const auto& token = found->second;
+        if (Clock::now() >= token.expiresAt || !canonicalResource.view().starts_with(token.resource.view()))
+            return std::nullopt;
+        // A refresh renews the same grant. Independent approvals stay isolated,
+        // even when two local clients use the same client ID and subject.
+        return std::to_string(token.grantId);
     }
     void setUnauthorized(Connection& response) {
         response.status = 401;
@@ -608,20 +618,16 @@ struct HttpTransport::Impl {
         response.headers.set(http::field::content_type, "application/json");
         response.writeBody(stringify(object({{"error", Json(literal("invalid_token"))}})));
     }
-    bool authorized(Connection& c, bool logEventAuthorization = false) {
-        if (!owner.authEnabled()) return true;
-        auto value = header(c, "Authorization");
-        if (logEventAuthorization) detail::httpLog("[MCP/HTTP] checking event authorization");
-        if (value.view().starts_with("Bearer ") && checkToken(value.slice(7, value.size()), canonicalResource)) return true;
-        setUnauthorized(c); return false;
-    }
-    std::string sessionPrincipal(const Connection& c) const {
-        return owner.authEnabled() ? std::string(sha256_b64url(header(c, "Authorization")).view()) : std::string{};
+    std::optional<std::string> authorize(Connection& c) {
+        auto principal = sessionPrincipal(c);
+        if (!principal) setUnauthorized(c);
+        return principal;
     }
     void handleDelete(Connection& c) {
-        if (!authorized(c)) return;
+        const auto principal = authorize(c);
+        if (!principal) return;
         const auto id = sessionId(c);
-        if (!id || !sessions.close(*id, sessionPrincipal(c))) {
+        if (!id || !sessions.close(*id, *principal)) {
             c.status = 404;
             c.writeBody("");
             return;
@@ -631,7 +637,8 @@ struct HttpTransport::Impl {
         c.writeHeader();
     }
     void handlePost(Connection& c) {
-        if (!authorized(c)) return;
+        const auto principal = authorize(c);
+        if (!principal) return;
         auto body = readBodyUTF8(c);
         Json message;
         try {
@@ -646,10 +653,9 @@ struct HttpTransport::Impl {
         }
         const bool initializing = jsonStringEquals(&message, "method", "initialize");
         const bool listing = jsonStringEquals(&message, "method", "resources/list");
-        const auto principal = sessionPrincipal(c);
         const auto session = sessionId(c);
         if ((session || !initializing) &&
-            !sessions.accept(c.routedSession, principal)) {
+            !sessions.accept(c.routedSession, *principal)) {
             c.status = 404;
             c.writeBody("");
             return;
@@ -685,7 +691,7 @@ struct HttpTransport::Impl {
             if (jsonMember(response.get(), "result") && !jsonMember(response.get(), "error")) {
                 if (initializing) {
                     const bool legacy = !session && legacyNjcInitialize(message) && legacyNjcRequest(c);
-                    const auto id = sessions.open(principal, legacy);
+                    const auto id = sessions.open(*principal, legacy);
                     RequestTask::current().adoptSession(id);
                     c.headers.set("Mcp-Session-Id", id);
                 } else if (listing) {
@@ -697,7 +703,8 @@ struct HttpTransport::Impl {
         }
     }
     void handleEvents(std::shared_ptr<Connection> c) {
-        if (!authorized(*c, true)) return;
+        if (owner.authEnabled()) detail::httpLog("[MCP/HTTP] checking event authorization");
+        if (!authorize(*c)) return;
         c->headers.set(http::field::content_type, "text/event-stream");
         c->headers.set(http::field::cache_control, "no-cache");
         c->headers.set(http::field::connection, "keep-alive");
@@ -819,7 +826,7 @@ struct HttpTransport::Impl {
             if (resource != ac.resource) { fail(R"({"error":"invalid_target"})"); return; }
             auto at = randToken(literal("at_")), rt = randToken(literal("rt_"));
             atDb[at] = {ac.clientId, literal("local-user"), ac.scopeId, ac.resource,
-                Clock::now() + std::chrono::seconds(3600)};
+                Clock::now() + std::chrono::seconds(3600), ++nextGrantId};
             rtDb[rt] = at;
             tokenLock.unlock();
             const auto result = object({{"access_token", Json(at)}, {"token_type", Json(literal("Bearer"))},
@@ -836,7 +843,8 @@ struct HttpTransport::Impl {
             auto old = atDb.at(oldAt);
             if (old.resource != resource) { fail(R"({"error":"invalid_target"})"); return; }
             auto at = randToken(literal("at_"));
-            atDb[at] = {old.clientId, old.subject, old.scopeId, old.resource, Clock::now() + std::chrono::seconds(3600)};
+            old.expiresAt = Clock::now() + std::chrono::seconds(3600);
+            atDb[at] = old;
             rtDb[rt] = at;
             tokenLock.unlock();
             const auto result = object({{"access_token", Json(at)}, {"token_type", Json(literal("Bearer"))},
@@ -964,8 +972,9 @@ struct HttpTransport::Impl {
                 if (detail::sourceHTTPRouteMatches(Route::mcp, c->request.method, c->url.path.view()) ||
                     detail::sourceHTTPRouteMatches(Route::mcpDelete, c->request.method, c->url.path.view())) {
                     const auto id = sessionId(*c);
-                    c->routedSession = transport.sessions.resolve(id.value_or(""), transport.sessionPrincipal(*c),
-                        !id && legacyNjcRequest(*c));
+                    if (const auto principal = transport.sessionPrincipal(*c))
+                        c->routedSession = transport.sessions.resolve(id.value_or(""), *principal,
+                            !id && legacyNjcRequest(*c));
                 }
                 auto job = [self = shared_from_this(), c, handler] {
                     self->process(c, handler);

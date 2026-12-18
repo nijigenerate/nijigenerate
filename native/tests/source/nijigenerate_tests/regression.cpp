@@ -139,6 +139,8 @@
 #include <nijigenerate/api/mcp/resource_listing.hpp>
 #include <nijigenerate/api/mcp/helpers.hpp>
 #include <nijigenerate/actions/node_value_action.hpp>
+#include <nijigenerate/autorig/worker_model.hpp>
+#include <serde_json.hpp>
 #include <nijigenerate/actions/package.hpp>
 #include <nijigenerate/core/asyncderivedupdate.hpp>
 #include <nijigenerate/core/shortcut/base.hpp>
@@ -6567,6 +6569,7 @@ void testActionGroupUndoRedo();
 void testAsyncActionGroupUndoRedo();
 void testActionMergeSemantics();
 void testActionHistoryIndexAndModifiedState();
+void testRigCheckpointHistoryTargets();
 void testAutoRigPresentationCommands();
 void testViewportSettingsCommandCompositeWorkflow();
 void testViewportFlipPairCommands();
@@ -7248,6 +7251,8 @@ bool runAutomatedScenario(nijigenerate::compat::RetainedString id) {
     if (id.view() == "viewport.action-history" ||
         id.view() == "panels.action-history") {
         runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("action-history-index-modified-state"), &testActionHistoryIndexAndModifiedState);
+        runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("rig-checkpoint-history-targets"),
+            &testRigCheckpointHistoryTargets);
         return true;
     }
     if (id.view() == "viewport.autorig-presentation") {

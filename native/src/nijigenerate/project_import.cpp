@@ -173,7 +173,7 @@ void activateRestoredPuppet(std::shared_ptr<Puppet> puppet) {
 class PuppetMemoryRestoreAction : public actions::Action {
 public:
     std::shared_ptr<Puppet> before, after;
-    compat::RetainedString rigBefore, rigAfter;
+    compat::RetainedString initialJson;
     PuppetMemoryRestoreAction(const PuppetMemoryRestoreAction&) = delete;
     PuppetMemoryRestoreAction& operator=(const PuppetMemoryRestoreAction&) = delete;
     PuppetMemoryRestoreAction(PuppetMemoryRestoreAction&&) = delete;
@@ -185,18 +185,15 @@ public:
         nicxlive::core::d_runtime::ngRegisterObjectClassName(typeid(PuppetMemoryRestoreAction),
             compat::RetainedString::fromStaticLiteral("nijigenerate.project.PuppetMemoryRestoreAction"));
     }
-    void initialize(compat::RetainedString original, compat::RetainedString edited) {
-        rigBefore = std::move(original);
-        rigAfter = std::move(edited);
-    }
     void rollback() override {
-        if (before) activateRestoredPuppet(before);
-        else ngRestoreRigJson(rigBefore.view());
+        // Only a history with no earlier targets can defer its initial graph.
+        if (!before) {
+            before = ngLoadRigJson(initialJson.view());
+            initialJson = {};
+        }
+        activateRestoredPuppet(before);
     }
-    void redo() override {
-        if (after) activateRestoredPuppet(after);
-        else ngRestoreRigJson(rigAfter.view());
-    }
+    void redo() override { activateRestoredPuppet(after); }
     virtual compat::RetainedString toString() {
         return nicxlive::core::d_runtime::ngObjectClassName(typeid(*this));
     }
@@ -301,11 +298,10 @@ void incImportINP(compat::RetainedStringSlice file) {
     detail::installAnimationPlayer(core::animation::AnimationPlayer::create(puppet));
     incFocusCamera(compat::ngRequireObject(incActivePuppet())->root);
 }
-// AutoRig changes geometry and bindings, not source pixels. Reuse the existing
-// texture objects if an explicit undo, redo or rollback needs to reload JSON.
-void ngRestoreRigJson(std::string_view json) {
+// Metadata and geometry have their own history. Pixel storage stays shared.
+std::shared_ptr<Puppet> ngLoadRigJson(std::string_view json) {
     using namespace nicxlive::core;
-    if (!core::thread_context::ngIsMainThread() || json.empty())
+    if ((!autorig::rigWorker && !core::thread_context::ngIsMainThread()) || json.empty())
         throw std::logic_error("Invalid AutoRig checkpoint restore");
     auto current = incActivePuppet();
     fmt::inpModeFlag() = true;
@@ -317,14 +313,19 @@ void ngRestoreRigJson(std::string_view json) {
     restored->textureSlots = current->textureSlots;
     restored->extData = current->extData;
     restored->enableDrivers = current->enableDrivers;
-    activateRestoredPuppet(std::move(restored));
+    return restored;
 }
 
-void ngRecordRigEdit(compat::RetainedString before, compat::RetainedString after) {
-    // Retain the two existing checkpoint strings. The live puppet is already edited.
+void ngActivateRigPuppet(std::shared_ptr<Puppet> puppet) {
+    if (!core::thread_context::ngIsMainThread()) throw std::logic_error("AutoRig activation requires the editor");
+    activateRestoredPuppet(std::move(puppet));
+}
+
+void ngRecordRigEdit(std::shared_ptr<Puppet> before, compat::RetainedString initialJson) {
     auto action = detail::ngCreateProjectAction<PuppetMemoryRestoreAction>([&] {
-        return std::tuple{std::move(before), std::move(after)};
+        return std::tuple{std::move(before), incActivePuppet()};
     });
+    action->initialJson = std::move(initialJson);
     core::actionstack::incActionPush(action);
 }
 void ngRestorePuppetMemory(compat::Slice<std::uint8_t> data) {

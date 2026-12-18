@@ -200,7 +200,7 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
             {stringLiteralEvidence("changes"),review::ngRigReviewChanges(before,reviewModel(task))},{stringLiteralEvidence("details"),details}});
         ngRigCheckpoint(task);
         if(stage!="observe-model")task->publishJson("review",resultReview);task->publishBlob("model",snapshot);
-        if (workerModelActive) commitRigStage(std::move(signatureInput));
+        if (workerModelActive) commitRigStage();
         // Capture the D return value before running any scope guards.
         returned=state;
         bodySucceeded=true;

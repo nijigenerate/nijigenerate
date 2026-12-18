@@ -1,5 +1,59 @@
 // Existing regression.d1850-1882,17728-17748,18179-18257,19348-19417.
 // Include once inside the original module-private namespace.
+void testRigCheckpointHistoryTargets() {
+    namespace project = nijigenerate::project;
+    using namespace nijigenerate::core::actionstack;
+    using nicxlive::core::common::NullableString;
+    using nicxlive::core::nodes::Node;
+    using NameAction = nijigenerate::actions::node::NodeValueChangeAction<Node, NullableString>;
+    using nijigenerate::compat::RetainedString;
+    const auto rename = [](NullableString name) {
+        const auto node = project::incActivePuppet()->root->children[0];
+        auto previous = node->getName();
+        node->setName(name);
+        incActionPush(std::make_shared<NameAction>(RetainedString::fromStaticLiteral("name"), node,
+            previous, name, std::shared_ptr<NullableString>(node, &node->name)));
+    };
+    const auto original = NullableString::fromStaticLiteral("original");
+    const auto prior = NullableString::fromStaticLiteral("prior edit");
+    const auto rig = NullableString::fromStaticLiteral("rig");
+    const auto edited = NullableString::fromStaticLiteral("later edit");
+    for (bool hasHistory : {false, true}) {
+        resetCase();
+        auto before = project::incActivePuppet();
+        Node::create(before->root)->setName(original);
+        if (hasHistory) rename(prior);
+        nicxlive::core::serde::TypedJsonWriter writer;
+        writer.serializeValue(before);
+        writer.flush();
+        if (hasHistory) project::ngActivateRigPuppet(project::ngLoadRigJson(writer.str()));
+        auto after = project::incActivePuppet();
+        after->root->children[0]->setName(rig);
+        project::ngRecordRigEdit(hasHistory ? before : nullptr,
+            hasHistory ? RetainedString{} : RetainedString(writer.str()));
+        rename(edited);
+        for (int pass = 0; pass < 2; ++pass) {
+            incActionUndo();
+            require(project::incActivePuppet()->root->children[0]->getName() == rig,
+                RetainedString::fromStaticLiteral("undo must edit the active rig"));
+            incActionUndo();
+            require(project::incActivePuppet()->root->children[0]->getName() == (hasHistory ? prior : original),
+                RetainedString::fromStaticLiteral("undo must restore the pre-rig state"));
+            if (hasHistory) {
+                incActionUndo();
+                require(project::incActivePuppet() == before && before->root->children[0]->getName() == original,
+                    RetainedString::fromStaticLiteral("undo before a rig must keep its node target"));
+                incActionRedo();
+                require(before->root->children[0]->getName() == prior, RetainedString::fromStaticLiteral("redo prior edit"));
+            }
+            incActionRedo();
+            incActionRedo();
+            require(project::incActivePuppet() == after && after->root->children[0]->getName() == edited,
+                RetainedString::fromStaticLiteral("redo after a rig must keep its node target"));
+        }
+    }
+}
+
 void testActionHistoryIndexAndModifiedState() {
     using nijigenerate::compat::RetainedString;
     using nicxlive::core::common::NullableString;

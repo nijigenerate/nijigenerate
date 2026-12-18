@@ -4,6 +4,7 @@
 #include <nijigenerate/api/mcp/task/task.hpp>
 #include <nijigenerate/api/mcp/resource_listing.hpp>
 #include <nijigenerate/autorig/worker_model.hpp>
+#include <nijigenerate/core/actionstack.hpp>
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/ext/package.hpp>
 #include <nijigenerate/io/project_writer.hpp>
@@ -23,7 +24,9 @@ struct Workspace {
     Slots slots;
     std::vector<std::uint8_t> images;
     framework::Text session;
-    compat::RetainedString before, committed;
+    std::shared_ptr<nicxlive::core::Puppet> original;
+    compat::RetainedString initialJson;
+    bool committed = false;
 };
 thread_local Workspace workspace;
 
@@ -66,17 +69,20 @@ namespace deterministic::native_detail {
 void beginRigModel(Task task, compat::RetainedString json) {
     if (!rigWorker || workerModelActive) return;
 
-    // Transfer access at a UI queue boundary. The worker binds the same Project,
-    // Puppet, textures and geometry buffers; the editor keeps processing events.
+    // Older actions may hold aliases into the current nodes and parameters.
+    // Preserve that graph only when there is history to replay against it.
     std::shared_ptr<project::Project> active;
+    bool preserveOriginal = false;
     task->runOnMainThread([&] {
         active = project::incActiveProject();
         if (modelOnWorker) throw std::logic_error("AutoRig already owns the editor model");
+        preserveOriginal = core::actionstack::incActionCanUndo() || core::actionstack::incActionCanRedo() ||
+            core::actionstack::ngActionStackGroupDepth() != 0 || core::actionstack::ngActionStackLevel() != 0;
         rigViewBounds = active->puppet->getCombinedBounds();
         api::mcp::resource_listing::ngRefreshRigResources();
         modelOnWorker = true;
     });
-    workspace.before = std::move(json);
+    workspace.committed = false;
     workspace.session = task->sessionId();
     const auto& slots = active->puppet->textureSlots;
     if (workspace.images.empty() || !std::equal(slots.begin(), slots.end(),
@@ -97,10 +103,19 @@ void beginRigModel(Task task, compat::RetainedString json) {
     ext::incInitExt();
     core::actionstack::ngInitRigActionStack();
     project::ngAttachRigProject(std::move(active));
+    if (preserveOriginal) {
+        auto working = project::ngLoadRigJson(json.view());
+        workspace.original = project::incActivePuppet();
+        api::mcp::task::ngRunInMainThread<void>(api::mcp::task::Action{[&] {
+            project::ngActivateRigPuppet(std::move(working));
+        }});
+    } else {
+        workspace.initialJson = std::move(json);
+    }
     workerModelActive = true;
 }
 
-void commitRigStage(compat::RetainedString json) {
+void commitRigStage() {
     // The frame queue takes a fixed batch. Return ownership for one read-only
     // frame between stages, then reclaim it before the next mutation.
     api::mcp::task::ngRunInMainThread<void>(api::mcp::task::Action{[] {
@@ -110,7 +125,7 @@ void commitRigStage(compat::RetainedString json) {
     api::mcp::task::ngRunInMainThread<void>(api::mcp::task::Action{[] {
         modelOnWorker = true;
     }});
-    workspace.committed = std::move(json);
+    workspace.committed = true;
 }
 
 void restoreRigModel(compat::ConstSlice<std::uint8_t> model) {
@@ -119,8 +134,9 @@ void restoreRigModel(compat::ConstSlice<std::uint8_t> model) {
     for (std::size_t i = 8; i < 12; ++i) size = (size << 8) | model[i];
     if (size > model.size() - 12) throw std::runtime_error("Truncated AutoRig checkpoint");
     const auto json = std::string_view(reinterpret_cast<const char*>(model.data() + 12), size);
-    api::mcp::task::ngRunInMainThread<void>(api::mcp::task::Action{[json] {
-        project::ngRestoreRigJson(json);
+    auto restored = project::ngLoadRigJson(json);
+    api::mcp::task::ngRunInMainThread<void>(api::mcp::task::Action{[&] {
+        project::ngActivateRigPuppet(std::move(restored));
         api::mcp::resource_listing::ngRefreshRigResources();
     }});
 }
@@ -184,10 +200,12 @@ void ngFinishRigEdit() {
     auto signature = signatures[session];
     workerModelActive = false;
     api::mcp::task::ngRunInMainThread<void>(api::mcp::task::Action{
-        [session, signature, before = std::move(workspace.before), after = std::move(workspace.committed)] {
+        [session, signature, before = std::move(workspace.original), initial = std::move(workspace.initialJson),
+         committed = workspace.committed]() mutable {
             modelOnWorker = false;
             api::mcp::resource_listing::ngClearRigResources();
-            if (!after.empty()) project::ngRecordRigEdit(before, after);
+            if (committed) project::ngRecordRigEdit(std::move(before), std::move(initial));
+            else if (before) project::ngActivateRigPuppet(std::move(before));
             if (!signature.empty()) deterministic::native_detail::liveRigSignatures[session] = signature;
         }});
 }

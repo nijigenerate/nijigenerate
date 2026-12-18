@@ -4,6 +4,7 @@
 #include <memory>
 #include <string_view>
 
+namespace nicxlive::core { class Puppet; }
 namespace nijigenerate::autorig {
 // Only the worker owns the model between synchronous editor handoffs.
 inline thread_local bool rigWorker = false;
@@ -17,6 +18,7 @@ namespace nijigenerate::core::actionstack { void ngInitRigActionStack(); }
 namespace nijigenerate::project {
 class Project;
 void ngAttachRigProject(std::shared_ptr<Project> project);
-void ngRecordRigEdit(compat::RetainedString before, compat::RetainedString after);
-void ngRestoreRigJson(std::string_view json);
+std::shared_ptr<nicxlive::core::Puppet> ngLoadRigJson(std::string_view json);
+void ngActivateRigPuppet(std::shared_ptr<nicxlive::core::Puppet> puppet);
+void ngRecordRigEdit(std::shared_ptr<nicxlive::core::Puppet> before, compat::RetainedString initialJson);
 }

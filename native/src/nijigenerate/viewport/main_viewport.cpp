@@ -1,4 +1,5 @@
 #include "main_viewport.hpp"
+#include "rendered_frame.hpp"
 #include "base_internal.hpp"
 #include "base_controls_internal.hpp"
 #include <nijigenerate/api/mcp/task/task.hpp>
@@ -60,6 +61,7 @@ void MainViewport::draw() {
     inBeginScene();
     static_cast<Viewport*>(this)->draw(camera);
     inEndScene();
+    renderedFrame.record(camera->matrix());
     if (active) {
         int width = 0, height = 0;
         inGetViewport(width, height);
