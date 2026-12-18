@@ -55,11 +55,21 @@ public:
         return id;
     }
 
-    bool accept(std::string_view id, std::string_view principal, bool legacyNjc = false) {
+    // Routing is a read-only hint. The worker validates again in FIFO order
+    // because a previously queued DELETE may invalidate the session.
+    std::string resolve(std::string_view id, std::string_view principal, bool legacyNjc) {
+        const std::lock_guard lock(mutex_);
+        for (const auto& session : sessions_) {
+            if (session.principal == principal &&
+                (legacyNjc && id.empty() ? session.legacyNjc : session.id == id)) return session.id;
+        }
+        return {};
+    }
+
+    bool accept(std::string_view id, std::string_view principal) {
         const std::lock_guard lock(mutex_);
         const auto match = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& session) {
-            return session.principal == principal &&
-                (legacyNjc && id.empty() ? session.legacyNjc : session.id == id);
+            return session.principal == principal && session.id == id;
         });
         if (match == sessions_.end()) return false;
         sessions_.splice(sessions_.begin(), sessions_, match);

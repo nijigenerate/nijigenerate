@@ -14,9 +14,7 @@ template<class Value> void assignResourceMember(core::settings::SettingsJsonObje
     object[core::settings::SettingsString(key)] = std::move(entry);
 }
 String ngDecodeMcpResourceComponent(String);
-String bindingResourceUri(std::shared_ptr<Parameter>, std::shared_ptr<Binding>);
 bool parseBindingDescriptorPath(String, std::uint32_t&, std::uint32_t&, String&, String&);
-Json bindingToJson(std::shared_ptr<Parameter>, std::shared_ptr<Binding>);
 std::shared_ptr<Parameter> bindingOwnerParameter(std::shared_ptr<Binding>);
 Json readBindingByDescriptor(std::uint32_t, std::uint32_t, String);
 providers::mcp::resources::ResourceContents buildFindResource(String);

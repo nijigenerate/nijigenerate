@@ -104,7 +104,7 @@ void openProject(Arguments args) {
     }
 }
 void processUiActions() {
-    api::mcp::task::ngMcpWaitAndProcessQueue(std::chrono::milliseconds::zero(),
+    api::mcp::task::ngMcpProcessFrame(
         [](std::exception_ptr failure) noexcept {
             auto message = core::ngReportBackgroundFailure("Queued UI action", failure);
             try {

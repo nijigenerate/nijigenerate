@@ -28,6 +28,15 @@ int main() {
         std::fputs("UI queue must report both callback failures and execute the next action\n", stderr);
         return 1;
     }
+    int order = 0;
+    for (int i = 0; i < 17; ++i) {
+        ngMcpEnqueueAction(Action([&, i] { if (i == order) ++order; }));
+    }
+    ngMcpProcessFrame(nullptr);
+    if (order < 1 || order > 8) return 2;
+    ngMcpProcessQueue();
+    if (order != 17) return 3;
+
     constexpr int workerCount = 8;
     constexpr int requests = 64;
     std::atomic<int> remaining{workerCount};

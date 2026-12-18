@@ -3,14 +3,14 @@
 #include <exception>
 #include <mutex>
 #include <utility>
-#include <vector>
+#include <deque>
 
 namespace nijigenerate::api::mcp::task {
 namespace {
 struct MainThreadQueue {
     std::mutex mutex;
     std::condition_variable ready;
-    std::vector<Action> pending;
+    std::deque<Action> pending;
 };
 
 MainThreadQueue& mainQueue() {
@@ -46,27 +46,46 @@ void ngMcpProcessQueue() {
     ngMcpWaitAndProcessQueue(std::chrono::milliseconds::zero());
 }
 
-void ngMcpWaitAndProcessQueue(std::chrono::milliseconds timeout, QueueFailureHandler onFailure) {
+static void processQueue(std::chrono::milliseconds timeout, QueueFailureHandler onFailure, bool frame) {
     auto& queue = mainQueue();
-    std::vector<Action> items;
+    std::size_t remaining;
     {
         std::unique_lock lock(queue.mutex);
         if (timeout > std::chrono::milliseconds::zero()) {
             queue.ready.wait_for(lock, timeout, [&] { return !queue.pending.empty(); });
         }
-        items.swap(queue.pending);
+        remaining = queue.pending.size();
     }
     // Never let a failing fire-and-forget callback strand later synchronous callers.
     std::exception_ptr failure;
-    for (const auto& action : items) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+    if (frame && remaining > 8) remaining = 8;
+    while (remaining) {
+        Action action;
+        {
+            const std::lock_guard lock(queue.mutex);
+            if (queue.pending.empty()) break;
+            action = std::move(queue.pending.front());
+            queue.pending.pop_front();
+        }
+        --remaining;
         try {
             if (action) action();
         } catch (...) {
             if (onFailure) onFailure(std::current_exception());
             else if (!failure) failure = std::current_exception();
         }
+        if (frame && std::chrono::steady_clock::now() >= deadline) break;
     }
     if (failure) std::rethrow_exception(failure);
+}
+
+void ngMcpWaitAndProcessQueue(std::chrono::milliseconds timeout, QueueFailureHandler onFailure) {
+    processQueue(timeout, onFailure, false);
+}
+
+void ngMcpProcessFrame(QueueFailureHandler onFailure) {
+    processQueue(std::chrono::milliseconds::zero(), onFailure, true);
 }
 
 } // namespace nijigenerate::api::mcp::task

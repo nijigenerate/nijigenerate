@@ -1,14 +1,16 @@
 #pragma once
-// A listener owns a bounded set of cancellable connection workers.
+// A listener owns a bounded set of cancellable session workers.
 #include <stop_token>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <nijigenerate/core/thread_context.hpp>
 #include <nijigenerate/compat/assert_error.hpp>
 #include <nijigenerate/compat/throwable.hpp>
 #include <nijigenerate/compat/scope_exit.hpp>
 #include <boost/asio.hpp>
-#include <boost/asio/bind_cancellation_slot.hpp>
-#include <boost/asio/cancellation_signal.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -102,6 +104,7 @@ class SourceTaskScheduler {
     bool exit_ = false;
     std::shared_ptr<SourceNativeWaitRegistry> nativeWaits_ = std::make_shared<SourceNativeWaitRegistry>();
     SourceTaskExit processEvents(bool block);
+    bool start(std::shared_ptr<RequestTask> task, std::function<void()> body);
 public:
     explicit SourceTaskScheduler(asio::io_context& loop) : loop_(loop) {}
     ~SourceTaskScheduler() { shutdown(); }
@@ -109,7 +112,7 @@ public:
     SourceTaskScheduler& operator=(const SourceTaskScheduler&) = delete;
     void requestExit() noexcept { exit_ = true; }
     void clearExit() noexcept { exit_ = false; }
-    void start(std::shared_ptr<RequestTask> task, std::function<void()> body);
+    bool submit(std::string key, std::function<void()> body);
     void reap();
     void shutdown() noexcept;
     SourceTaskExit process() { return processEvents(false); }
@@ -137,47 +140,35 @@ public:
     std::string_view ngThrowableTypeName() const noexcept override { return "vibe.core.task.InterruptException"; }
 };
 
-// The socket and all of its asynchronous completions have one owning thread.
-// A stop request wakes run_one even if the peer never supplies another byte.
+// Session identity, admission and retirement share one lock. An idle worker
+// can never retire between the key check and enqueueing a new request.
 class RequestTask final {
     friend class SourceTaskScheduler;
-    asio::io_context loop_;
     std::stop_token stop_;
     std::atomic_bool finished_{false};
+    std::mutex mutex_;
+    std::condition_variable_any ready_;
+    std::deque<std::function<void()>> pending_;
+    std::string key_;
+    bool retiring_ = false;
+    bool idle_ = false;
+    void run(std::stop_token stop);
     inline static thread_local RequestTask* current_ = nullptr;
 public:
-    enum class AwaitKind { native, socketWrite };
+    void adoptSession(std::string key) {
+        const std::lock_guard lock(mutex_);
+        if (key_.empty()) key_ = std::move(key);
+    }
+    void retire() {
+        const std::lock_guard lock(mutex_);
+        retiring_ = true;
+        ready_.notify_one();
+    }
     static RequestTask& current() {
-        if (!current_) throw std::logic_error("HTTP operation outside a connection worker");
+        if (!current_) throw std::logic_error("HTTP operation outside a request worker");
         return *current_;
     }
     static RequestTask* currentOrNull() noexcept { return current_; }
     std::stop_token stopToken() const noexcept { return stop_; }
-    asio::io_context& context() noexcept { return loop_; }
-
-    template<class Start> void await(Start&& start, AwaitKind kind = AwaitKind::native) {
-        struct WaitState {
-            Error completion;
-            bool fired = false;
-            asio::cancellation_signal cancellation;
-        };
-        if (loop_.stopped()) loop_.restart();
-        if (stop_.stop_requested()) throw SourceTaskInterrupt();
-        const auto state = std::make_shared<WaitState>();
-        compat::ngRunWithScopeExit([&] {
-            start(asio::bind_cancellation_slot(state->cancellation.slot(), [state](Error error) {
-                state->completion = error;
-                state->fired = true;
-            }));
-            while (!state->fired) {
-                if (stop_.stop_requested() || !loop_.run_one()) throw SourceTaskInterrupt();
-            }
-            if (state->completion) failWait(state->completion, kind);
-        }, [&] {
-            if (!state->fired) state->cancellation.emit(asio::cancellation_type::all);
-        });
-    }
-private:
-    static void failWait(Error error, AwaitKind kind);
 };
 }

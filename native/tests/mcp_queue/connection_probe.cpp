@@ -18,25 +18,52 @@ int main() {
     std::weak_ptr<int> lifetime = marker;
     SourceTaskScheduler workers(listener);
 
-    // Leave one connection waiting in the I/O driver while two peers throw.
-    workers.start(std::make_shared<RequestTask>(), [&, marker] {
-        auto& task = RequestTask::current();
-        asio::steady_timer timer(task.context(), 1h);
-        task.await([&](auto done) {
-            timer.async_wait(std::move(done));
-            pending.set_value();
-        });
+    // A session keeps its worker across requests, even when a request throws.
+    // A second session must make progress while the first is blocked.
+    std::promise<void> gate, parallel, finished;
+    auto resume = gate.get_future().share();
+    auto independent = parallel.get_future();
+    auto drained = finished.get_future();
+    std::thread::id sessionThread;
+    int sequence = 0;
+    workers.submit("one", [&] {
+        sessionThread = std::this_thread::get_id();
+        if (resume.wait_for(5s) != std::future_status::ready) return;
+        ++sequence;
+        throw 42;
+    });
+    workers.submit("two", [&] {
+        parallel.set_value();
+        RequestTask::current().retire();
+    });
+    for (int i = 1; i <= 32; ++i) {
+        if (!workers.submit("one", [&, i] {
+            if (sessionThread != std::this_thread::get_id() || sequence != i) return;
+            ++sequence;
+            if (i == 32) {
+                RequestTask::current().retire();
+                finished.set_value();
+            }
+        })) return 5;
+    }
+    if (independent.wait_for(5s) != std::future_status::ready) return 6;
+    gate.set_value();
+    if (drained.wait_for(5s) != std::future_status::ready) return 7;
+
+    // Shutdown must wake an outstanding stop-aware subscription and release
+    // its captured state. Neither exception class may affect other workers.
+    workers.submit({}, [&, marker] {
+        std::mutex mutex;
+        std::condition_variable_any ready;
+        std::unique_lock lock(mutex);
+        pending.set_value();
+        ready.wait(lock, RequestTask::current().stopToken(), [] { return false; });
     });
     if (waiting.wait_for(5s) != std::future_status::ready) return 1;
-    workers.start(std::make_shared<RequestTask>(), [marker] { throw std::runtime_error("worker test"); });
-    workers.start(std::make_shared<RequestTask>(), [marker] { throw 42; });
-    workers.start(std::make_shared<RequestTask>(), [&, marker] {
-        auto& task = RequestTask::current();
+    workers.submit({}, [marker] { throw std::runtime_error("worker test"); });
+    workers.submit({}, [marker] { throw 42; });
+    workers.submit({}, [&, marker] {
         if (nijigenerate::core::thread_context::ngIsMainThread()) return;
-        for (int i = 0; i < 3; ++i) {
-            asio::steady_timer timer(task.context(), 1ms);
-            task.await([&](auto done) { timer.async_wait(std::move(done)); });
-        }
         completed.set_value();
     });
     marker.reset();

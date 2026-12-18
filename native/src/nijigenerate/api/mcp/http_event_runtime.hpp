@@ -23,9 +23,7 @@ class SourceHTTPEventRuntime;
 class SourceHTTPServerContext;
 compat::RetainedString sourceHTTPPeerAddress(const boost::asio::ip::tcp::endpoint& endpoint);
 
-// The connection adapter must be independent of any one registration. It parses
-// through the existing Connection/RequestTask engine, selecting a fresh retained
-// defaultRequestHandler() for each request BEFORE reading/parsing can suspend.
+// The listener owns every socket, including idle keep-alive connections.
 using SourceHTTPRequestHandler = compat::SharedDelegate<void(std::shared_ptr<Connection>)>;
 using SourceHTTPAccept = compat::SharedDelegate<void(boost::asio::ip::tcp::socket,
     std::shared_ptr<SourceHTTPServerContext>)>;
@@ -57,8 +55,8 @@ class SourceHTTPServerContext : public std::enable_shared_from_this<SourceHTTPSe
     SourceHTTPListenLog log_;
     struct PendingAccept {
         std::shared_ptr<SourceHTTPServerContext> receiver;
-        std::shared_ptr<RequestTask> task = std::make_shared<RequestTask>();
-        boost::asio::ip::tcp::socket socket{task->context()};
+        boost::asio::ip::tcp::socket socket;
+        explicit PendingAccept(boost::asio::io_context& loop) : socket(loop) {}
     };
     std::shared_ptr<PendingAccept> pendingAccept_;
     SourceHTTPServerContext(std::shared_ptr<SourceHTTPEventRuntime>, compat::RetainedString,

@@ -18,6 +18,7 @@
 #include <new>
 #include <stdexcept>
 #include <vector>
+#include <optional>
 
 namespace nijigenerate::api::mcp::server::detail {
 using Object = core::settings::SettingsJsonObject;
@@ -159,38 +160,38 @@ std::string encodeComponent(std::string_view input) {
     });
 }
 Json parse(std::string_view input) { return autorig::json::detail::parseJSON(input); }
-struct TargetDescription {
-    std::shared_ptr<nicxlive::core::Resource> resource;
-    std::uint32_t uuid;
-    String typeId;
+struct BindingInfo {
+    std::uint32_t parameter = 0, target = 0;
+    std::string parameterName, targetName, type, name;
 };
-TargetDescription describeTarget(const std::shared_ptr<Binding>& binding) {
-    auto resource = compat::ngRequireObject(binding)->getTarget().getResource();
-    const auto uuid = resource ? resource->getUUID() : binding->getNodeUUID();
-    String typeId=compat::RetainedString::emptyLiteral();
-    if (auto node = std::dynamic_pointer_cast<Node>(resource)) {
-        const auto sourceTypeId=node->typeId();
-        typeId=allocateMcpText([&] {return compat::RetainedString(sourceTypeId);});
-    }
-    else if (std::dynamic_pointer_cast<Parameter>(resource))
-        typeId=compat::RetainedString::fromStaticLiteral("Parameter");
-    return {resource, uuid, typeId};
+BindingInfo captureBinding(const std::shared_ptr<Parameter>& parameter, const std::shared_ptr<Binding>& binding) {
+    BindingInfo info;
+    const auto bound = compat::ngRequireObject(binding)->getTarget();
+    const auto target = bound.getResource();
+    info.parameter = parameter->getUUID();
+    info.parameterName = parameter->getName().view();
+    info.target = target ? target->getUUID() : binding->getNodeUUID();
+    if (target) info.targetName = target->getName().view();
+    if (auto node = std::dynamic_pointer_cast<Node>(target)) info.type = node->typeId();
+    else if (std::dynamic_pointer_cast<Parameter>(target)) info.type = "Parameter";
+    info.name = bound.name.view();
+    return info;
 }
-Json targetJson(const TargetDescription& target) {
-    Object result;
-    result[literal("uuid")] = static_cast<std::int64_t>(target.uuid);
-    if (target.resource) assignResourceMember(result, literal("name"), [&] { return target.resource->getName(); });
-    else result[literal("name")] = core::settings::SettingsString(compat::RetainedString::emptyLiteral());
-    result[literal("typeId")] = core::settings::SettingsString(target.typeId);
-    return result;
+core::settings::SettingsString textValue(std::string text) {
+    return core::settings::SettingsString(compat::RetainedString(std::move(text)));
 }
-Json parameterJson(const std::shared_ptr<Parameter>& parameter) {
-    Object result;
-    assignResourceMember(result, literal("uuid"), [&] {
-        return static_cast<std::int64_t>(compat::ngRequireObject(parameter)->getUUID());
-    });
-    assignResourceMember(result, literal("name"), [&] { return parameter->getName(); });
-    return result;
+void addBindingInfo(Object& result, const BindingInfo& info) {
+    Object parameter, target;
+    parameter[literal("uuid")] = static_cast<std::int64_t>(info.parameter);
+    parameter[literal("name")] = textValue(info.parameterName);
+    target[literal("uuid")] = static_cast<std::int64_t>(info.target);
+    target[literal("name")] = textValue(info.targetName);
+    target[literal("typeId")] = textValue(info.type);
+    result[literal("parameter")] = parameter;
+    result[literal("target")] = target;
+    result[literal("uri")] = textValue("resource://nijigenerate/bindings/get?parameter=" +
+        std::to_string(info.parameter) + "&target=" + std::to_string(info.target) + "&name=" +
+        encodeComponent(info.name));
 }
 String modeName(nicxlive::core::common::InterpolateMode mode) {
     using Mode = nicxlive::core::common::InterpolateMode;
@@ -208,19 +209,6 @@ String modeName(nicxlive::core::common::InterpolateMode mode) {
 }
 }
 String ngDecodeMcpResourceComponent(String value) { return decodeComponent(value.view()); }
-String bindingResourceUri(std::shared_ptr<Parameter> parameter, std::shared_ptr<Binding> binding) {
-    const auto target = compat::ngRequireObject(binding)->getTarget().getResource();
-    const auto uuid = target ? target->getUUID() : binding->getNodeUUID();
-    // Preserve left-to-right source concatenation operands across virtual calls.
-    const auto parameterUuid=compat::ngRequireObject(parameter)->getUUID();
-    const auto parameterText=allocateMcpText([&] {return std::to_string(parameterUuid);});
-    const auto targetText=allocateMcpText([&] {return std::to_string(uuid);});
-    const auto nameText=encodeComponent(binding->getTarget().name);
-    return allocateMcpText([&] {
-        return compat::RetainedString("resource://nijigenerate/bindings/get?parameter="+parameterText+
-            "&target="+targetText+"&name="+nameText);
-    });
-}
 bool parseBindingDescriptorPath(String path, std::uint32_t& parameterUuid, std::uint32_t& targetUuid,
         String& bindingName, String& message) {
     parameterUuid = 0; targetUuid = 0; bindingName.reset(); message.reset();
@@ -262,31 +250,6 @@ bool parseBindingDescriptorPath(String path, std::uint32_t& parameterUuid, std::
     }
     return true;
 }
-Json bindingToJson(std::shared_ptr<Parameter> parameter, std::shared_ptr<Binding> binding) {
-    const auto target = describeTarget(binding);
-    Object result; result[literal("typeId")] = core::settings::SettingsString(literal("Binding"));
-    assignResourceMember(result, literal("parameter"), [&] { return parameterJson(parameter); });
-    assignResourceMember(result, literal("target"), [&] { return targetJson(target); });
-    assignResourceMember(result, literal("name"), [&] { return binding->getTarget().name; });
-    assignResourceMember(result, literal("interpolateMode"), [&] {
-        return core::settings::SettingsString(modeName(binding->interpolateMode()));
-    });
-    assignResourceMember(result, literal("setCount"), [&] { return static_cast<std::int64_t>(binding->getSetCount()); });
-    assignResourceMember(result, literal("uri"), [&] {
-        return core::settings::SettingsString(bindingResourceUri(parameter, binding));
-    });
-    Array axisOffsets, axisValues;
-    for (std::uint32_t axis = 0; axis != 2; ++axis) {
-        Array offsets, values; const auto points = parameter->axisPoints[axis];
-        for (auto offset : points) { offsets.append(static_cast<double>(offset)); values.append(static_cast<double>(parameter->unmapAxis(axis, offset))); }
-        axisOffsets.append(offsets); axisValues.append(values);
-    }
-    result[literal("axisOffsets")] = axisOffsets; result[literal("axisValues")] = axisValues;
-    nicxlive::core::serde::TypedJsonWriter writer;
-    (void)binding->serializeSelf(writer); writer.flush();
-    assignResourceMember(result, literal("data"), [&] { return parse(writer.str()); });
-    return result;
-}
 std::shared_ptr<Parameter> bindingOwnerParameter(std::shared_ptr<Binding> binding) {
     using namespace nicxlive::core::param;
     if (auto value = std::dynamic_pointer_cast<ValueParameterBinding>(binding)) return value->getParameter();
@@ -295,89 +258,152 @@ std::shared_ptr<Parameter> bindingOwnerParameter(std::shared_ptr<Binding> bindin
     return nullptr;
 }
 Json readBindingByDescriptor(std::uint32_t parameterUuid, std::uint32_t targetUuid, String bindingName) {
-    Object result;
-    const auto error = [&](core::settings::SettingsString value) -> Json {
-        result[literal("item")] = nullptr; result[literal("error")] = value; return result;
+    struct Snapshot {
+        BindingInfo info;
+        std::string error, data;
+        nicxlive::core::common::InterpolateMode mode{};
+        std::int64_t count = 0;
+        std::vector<std::pair<double, double>> axes[2];
     };
-    const auto puppet = project::incActivePuppet();
-    if (!puppet) return error(compat::RetainedString::fromStaticLiteral("No active puppet"));
-    const auto parameter = puppet->findParameter(parameterUuid);
-    if (!parameter) return error(allocateMcpText([&] {
-        return compat::RetainedString("Parameter not found: " + std::to_string(parameterUuid));
+    const auto snapshot = task::ngRunInMainThread(task::MainThreadAction<Snapshot>([=] {
+        Snapshot value;
+        const auto puppet = project::incActivePuppet();
+        if (!puppet) {
+            value.error = "No active puppet";
+            return value;
+        }
+        const auto parameter = puppet->findParameter(parameterUuid);
+        if (!parameter) {
+            value.error = "Parameter not found: " + std::to_string(parameterUuid);
+            return value;
+        }
+        std::shared_ptr<nicxlive::core::Resource> target = puppet->findNodeById(targetUuid);
+        if (!target) target = puppet->findParameter(targetUuid);
+        if (!target) {
+            value.error = "Target not found: " + std::to_string(targetUuid);
+            return value;
+        }
+        const auto binding = parameter->getBinding(target, bindingName.retainedString().toNullableString());
+        if (!binding) {
+            value.error = "Binding not found: parameter=" + std::to_string(parameterUuid) + ", target=" +
+                std::to_string(targetUuid) + ", name=" + std::string(bindingName.view());
+            return value;
+        }
+        value.info = captureBinding(parameter, binding);
+        value.mode = binding->interpolateMode();
+        value.count = static_cast<std::int64_t>(binding->getSetCount());
+        for (std::uint32_t axis = 0; axis != 2; ++axis) {
+            const auto points = parameter->axisPoints[axis];
+            for (auto x : points) value.axes[axis].emplace_back(x, parameter->unmapAxis(axis, x));
+        }
+        nicxlive::core::serde::TypedJsonWriter writer;
+        (void)binding->serializeSelf(writer);
+        writer.flush();
+        value.data = writer.str();
+        return value;
     }));
-    std::shared_ptr<nicxlive::core::Resource> target=puppet->findNodeById(targetUuid);
-    if (!target) target=puppet->findParameter(targetUuid);
-    if (!target) return error(allocateMcpText([&] {
-        return compat::RetainedString("Target not found: " + std::to_string(targetUuid));
-    }));
-    const auto binding=parameter->getBinding(target,bindingName.retainedString().toNullableString());
-    if (!binding) return error(allocateMcpText([&] {
-        return compat::RetainedString("Binding not found: parameter=" + std::to_string(parameterUuid) + ", target=" +
-            std::to_string(targetUuid) + ", name=" + std::string(bindingName.view()));
-    }));
-    assignResourceMember(result, literal("item"), [&] { return bindingToJson(parameter, binding); });
+    Object result, item;
+    if (!snapshot.error.empty()) {
+        result[literal("item")] = nullptr;
+        result[literal("error")] = textValue(snapshot.error);
+        return result;
+    }
+    item[literal("typeId")] = core::settings::SettingsString(literal("Binding"));
+    addBindingInfo(item, snapshot.info);
+    item[literal("name")] = textValue(snapshot.info.name);
+    item[literal("interpolateMode")] = core::settings::SettingsString(modeName(snapshot.mode));
+    item[literal("setCount")] = snapshot.count;
+    Array axisOffsets, axisValues;
+    for (const auto& axis : snapshot.axes) {
+        Array offsets, values;
+        for (const auto& [offset, value] : axis) {
+            offsets.append(offset);
+            values.append(value);
+        }
+        axisOffsets.append(offsets);
+        axisValues.append(values);
+    }
+    item[literal("axisOffsets")] = axisOffsets;
+    item[literal("axisValues")] = axisValues;
+    item[literal("data")] = parse(snapshot.data);
+    result[literal("item")] = item;
     return result;
 }
 providers::mcp::resources::ResourceContents buildFindResource(String selectorParam) {
-    auto result = task::ngRunInMainThread(task::MainThreadAction<Json>([selectorParam] {
+    struct Item {
+        std::string type, name, data;
+        std::uint32_t uuid;
+        std::optional<BindingInfo> binding;
+        std::vector<Item> children;
+    };
+    using Items = std::vector<Item>;
+    const auto snapshot = task::ngRunInMainThread(task::MainThreadAction<Items>([selectorParam] {
         using namespace core::selector;
         auto selector = createMcpObject<Selector>();
         if (!selectorParam.empty()) selector->build(SelectorString(selectorParam));
         const auto results=selector->run();
         auto tree = createMcpObject<TreeStore_<false>>(); tree->setResources(results);
-        const auto makeTree = [&](auto&& self,ResourcePtr resource) -> Json {
-            Object value;
-            assignResourceMember(value, literal("typeId"), [&] { return compat::ngRequireObject(resource)->typeId(); });
-            assignResourceMember(value, literal("uuid"), [&] { return static_cast<std::int64_t>(resource->uuid()); });
-            assignResourceMember(value, literal("name"), [&] { return resource->name(); });
-            assignResourceMember(value, literal("uri"), [&] {
-                const auto uuid=resource->uuid();
-                return allocateMcpText([&] {
-                    return compat::RetainedString("resource://nijigenerate/resources/" + std::to_string(uuid));
-                });
-            });
+        const auto makeTree = [&](auto&& self, ResourcePtr resource) -> Item {
+            Item item;
+            item.type = compat::ngRequireObject(resource)->typeId().view();
+            item.uuid = resource->uuid();
+            item.name = resource->name().view();
             if (auto node = to<Node>(resource)) {
                 nicxlive::core::serde::TypedJsonWriter writer; const auto scope = writer.structBegin();
                 node->serializePartial(writer, nicxlive::core::nodes::SerializeNodeFlags::Basics, true);
                 writer.structEnd(scope); writer.flush();
-                assignResourceMember(value, literal("data"), [&] { return parse(writer.str()); });
+                item.data = writer.str();
             }
             if (auto binding = to<Binding>(resource)) {
                 std::shared_ptr<Parameter> parameter;
                 auto source = resource->source;
                 while (source) { parameter = to<Parameter>(source); if (parameter) break; source = source->source; }
                 if (!parameter) parameter = bindingOwnerParameter(binding);
-                if (parameter) {
-                    assignResourceMember(value, literal("uri"), [&] {
-                        return core::settings::SettingsString(bindingResourceUri(parameter, binding));
-                    });
-                    assignResourceMember(value, literal("parameter"), [&] { return parameterJson(parameter); });
-                    assignResourceMember(value, literal("target"), [&] { return targetJson(describeTarget(binding)); });
-                    assignResourceMember(value, literal("bindingName"), [&] { return binding->getTarget().name; });
-                }
+                if (parameter) item.binding = captureBinding(parameter, binding);
             }
-            Array children;
             if (tree->children.contains(resource)) {
                 const auto found = tree->children.find(resource);
                 if (found == tree->children.end()) throw compat::ngStaticError<compat::RangeError>(
                     compat::RetainedString::fromStaticLiteral("source/nijigenerate/api/mcp/server.d"), 495);
                 const auto entries = found->second;
-                for (auto child : entries) children.append(self(self,child));
+                for (auto child : entries) item.children.push_back(self(self, child));
             }
-            value[literal("children")] = children; return value;
+            return item;
         };
-        Array items; const auto roots = tree->roots;
-        for (auto root : roots) items.append(makeTree(makeTree,root));
-        Object value; value[literal("items")] = items;
-        value[literal("selectorSyntax")] = core::settings::SettingsString(literal("nijigenerate.core.selector"));
-        value[literal("recommendedDiscoveryUri")] = core::settings::SettingsString(
-            literal("resource://nijigenerate/resources/find?selector=*"));
-        Array guides{
-            Json(core::settings::SettingsString(literal("resource://nijigenerate/guides/find"))),
-            Json(core::settings::SettingsString(literal("resource://nijigenerate/guides/selectors"))),
-            Json(core::settings::SettingsString(literal("resource://nijigenerate/guides/resources")))};
-        value[literal("guideUris")] = guides; return Json(value);
+        Items items;
+        const auto roots = tree->roots;
+        for (auto root : roots) items.push_back(makeTree(makeTree, root));
+        return items;
     }));
-    return providers::mcp::resources::ResourceContents::makeText(literal("application/json"), compat::ngJsonStringify(result));
+    const auto render = [&](auto&& self, const Items& items) -> Array {
+        Array result;
+        for (const auto& item : items) {
+            Object value;
+            value[literal("typeId")] = textValue(item.type);
+            value[literal("uuid")] = static_cast<std::int64_t>(item.uuid);
+            value[literal("name")] = textValue(item.name);
+            if (item.binding) {
+                addBindingInfo(value, *item.binding);
+                value[literal("bindingName")] = textValue(item.binding->name);
+            } else {
+                value[literal("uri")] = textValue("resource://nijigenerate/resources/" + std::to_string(item.uuid));
+            }
+            if (!item.data.empty()) value[literal("data")] = parse(item.data);
+            value[literal("children")] = self(self, item.children);
+            result.append(Json(value));
+        }
+        return result;
+    };
+    Object value;
+    value[literal("items")] = render(render, snapshot);
+    value[literal("selectorSyntax")] = core::settings::SettingsString(literal("nijigenerate.core.selector"));
+    value[literal("recommendedDiscoveryUri")] = core::settings::SettingsString(
+        literal("resource://nijigenerate/resources/find?selector=*"));
+    Array guides{
+        Json(core::settings::SettingsString(literal("resource://nijigenerate/guides/find"))),
+        Json(core::settings::SettingsString(literal("resource://nijigenerate/guides/selectors"))),
+        Json(core::settings::SettingsString(literal("resource://nijigenerate/guides/resources")))};
+    value[literal("guideUris")] = guides;
+    return providers::mcp::resources::ResourceContents::makeText(literal("application/json"), compat::ngJsonStringify(Json(value)));
 }
 }

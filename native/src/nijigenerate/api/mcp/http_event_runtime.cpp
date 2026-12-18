@@ -338,7 +338,7 @@ SourceHTTPListener SourceHTTPEventRuntime::listen(compat::RetainedString address
 }
 
 void SourceHTTPServerContext::acceptNext() {
-    const auto operation = std::make_shared<PendingAccept>();
+    const auto operation = std::make_shared<PendingAccept>(runtime_->context());
     operation->receiver = shared_from_this();
     pendingAccept_ = operation;
     try {
@@ -348,9 +348,7 @@ void SourceHTTPServerContext::acceptNext() {
                 if (!self) return; // The real listening operation was closed/cancelled.
                 if (self->pendingAccept_ == operation) self->pendingAccept_.reset();
                 if (!error) {
-                    self->runtime_->scheduler().start(operation->task, [operation, self] {
-                        self->accept_(std::move(operation->socket), self);
-                    });
+                    self->accept_(std::move(operation->socket), self);
                 }
                 if (self->socket_.is_open()) self->acceptNext();
             }));

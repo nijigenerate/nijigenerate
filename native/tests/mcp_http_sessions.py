@@ -85,13 +85,39 @@ def run(port, stale_id):
         _, response = request("POST", 200, listing, legacy=True)
         check("resources" in response["result"], "njc compatibility failed")
 
+        reference = response["result"]["resources"]
+
         def list_resources(session):
             _, response = request("POST", 200, listing, session)
-            check("resources" in response["result"], "invalid resources/list result")
+            check(response["result"]["resources"] == reference, "resource values or order differ by session")
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(list_resources, (first, second, first, second)))
-        request("DELETE", 204, session=first)
+        # Keep several sockets open on a single session. The same worker must
+        # remain usable when the request switches between chunked and fixed bodies.
+        sockets = [http.client.HTTPConnection("127.0.0.1", port, timeout=20) for _ in range(8)]
+        try:
+            headers = {"Mcp-Session-Id": first, "Content-Type": "application/json"}
+            token = os.environ.get("NIJIGEN_MCP_BEARER") or os.environ.get("NJC_BEARER")
+            if token:
+                headers["Authorization"] = "Bearer " + token
+
+            def ping(index):
+                data = json.dumps({**rpc("ping"), "id": index}).encode()
+                stream = iter((data[:5], data[5:])) if (index // len(sockets)) % 2 else data
+                peer = sockets[index % len(sockets)]
+                peer.request("POST", "/mcp", stream, headers, encode_chunked=bool((index // len(sockets)) % 2))
+                reply = peer.getresponse()
+                body = reply.read()
+                check(reply.status == 200 and json.loads(body)["id"] == index, "wrong session reply")
+
+            with ThreadPoolExecutor(max_workers=len(sockets)) as pool:
+                list(pool.map(ping, range(len(sockets))))
+                list(pool.map(ping, range(len(sockets), 2 * len(sockets))))
+            request("DELETE", 204, session=first)
+        finally:
+            for peer in sockets:
+                peer.close()
         active.remove(first)
         request("DELETE", 404, session=first)
         request("POST", 404, listing, first)

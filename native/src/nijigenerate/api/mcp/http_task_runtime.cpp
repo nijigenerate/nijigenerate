@@ -235,10 +235,10 @@ template<class Prepare> void sourceLog(SourceLogLevel level, Prepare&& prepare) 
 void reportWorkerError(std::string_view message) noexcept {
     try {
         sourceLog(SourceLogLevel::error, [&] {
-            return [message](auto put) { put("MCP connection worker: "); put(message); };
+            return [message](auto put) { put("MCP request worker: "); put(message); };
         });
     } catch (...) {
-        std::fputs("MCP connection worker failed\n", stderr);
+        std::fputs("MCP request worker failed\n", stderr);
     }
 }
 }
@@ -261,46 +261,100 @@ void ngSourceLogPrepared(SourceLogLevel level, void* context,
         };
     });
 }
-void SourceTaskScheduler::start(std::shared_ptr<RequestTask> task, std::function<void()> body) {
-    reap();
-    constexpr std::size_t maxConnections = 64;
-    if (workers_.size() >= maxConnections) {
-        reportWorkerError("connection limit reached");
-        return;
+void RequestTask::run(std::stop_token stop) {
+    stop_ = stop;
+    for (;;) {
+        std::function<void()> job;
+        {
+            std::unique_lock lock(mutex_);
+            if (pending_.empty() && !key_.empty() && !retiring_) {
+                idle_ = true;
+                ready_.wait_for(lock, stop, std::chrono::seconds(10), [&] {
+                    return retiring_ || !pending_.empty();
+                });
+                idle_ = false;
+            }
+            if (stop.stop_requested() || pending_.empty()) {
+                retiring_ = true;
+                break;
+            }
+            job = std::move(pending_.front());
+            pending_.pop_front();
+        }
+        try {
+            job();
+        } catch (const SourceTaskInterrupt&) {
+            if (!stop.stop_requested()) reportWorkerError("unexpected interruption");
+        } catch (const std::exception& error) {
+            reportWorkerError(error.what());
+        } catch (...) {
+            reportWorkerError("unknown request exception");
+        }
     }
-    auto worker = std::make_unique<Worker>();
-    worker->task = task;
+}
+
+bool SourceTaskScheduler::submit(std::string key, std::function<void()> body) {
+    if (!key.empty()) {
+        for (const auto& worker : workers_) {
+            auto& task = *worker->task;
+            const std::lock_guard lock(task.mutex_);
+            if (task.retiring_ || task.finished_.load() || task.key_ != key) continue;
+            task.pending_.push_back(std::move(body));
+            task.ready_.notify_one();
+            return true;
+        }
+    }
+    auto task = std::make_shared<RequestTask>();
+    task->key_ = std::move(key);
+    return start(std::move(task), std::move(body));
+}
+
+bool SourceTaskScheduler::start(std::shared_ptr<RequestTask> task, std::function<void()> body) {
+    reap();
+    // Old njc clients omit DELETE. Reuse capacity immediately under pressure.
+    if (workers_.size() >= 64) {
+        const auto idle = std::find_if(workers_.begin(), workers_.end(), [](const auto& worker) {
+            auto& task = *worker->task;
+            const std::lock_guard lock(task.mutex_);
+            if (!task.idle_ || !task.pending_.empty()) return false;
+            task.retiring_ = true;
+            return true;
+        });
+        if (idle == workers_.end()) return false;
+        workers_.erase(idle);
+    }
     try {
-        worker->thread = std::jthread([task, body = std::move(body)](std::stop_token stop) noexcept {
+        auto worker = std::make_unique<Worker>();
+        worker->task = task;
+        task->pending_.push_back(std::move(body));
+        worker->thread = std::jthread([task](std::stop_token stop) noexcept {
             try {
                 core::thread_context::ManagedThreadScope managed;
                 RequestTask::current_ = task.get();
-                task->stop_ = stop;
-                std::stop_callback interrupt(stop, [&] { task->loop_.stop(); });
-                if (!stop.stop_requested()) body();
-            } catch (const SourceTaskInterrupt&) {
-                if (!stop.stop_requested()) reportWorkerError("unexpected interruption");
+                task->run(stop);
             } catch (const std::exception& error) {
                 reportWorkerError(error.what());
             } catch (...) {
-                reportWorkerError("unknown exception");
+                reportWorkerError("unknown worker exception");
             }
             RequestTask::current_ = nullptr;
             task->finished_.store(true);
         });
         workers_.push_back(std::move(worker));
+        return true;
     } catch (const std::exception& error) {
         reportWorkerError(error.what());
     } catch (...) {
         reportWorkerError("worker creation failed");
     }
+    return false;
 }
 void SourceTaskScheduler::reap() {
     std::erase_if(workers_, [](const auto& worker) { return worker->task->finished_.load(); });
 }
 void SourceTaskScheduler::shutdown() noexcept {
     for (auto& worker : workers_) worker->thread.request_stop();
-    workers_.clear(); // Each jthread joins before its connection context is destroyed.
+    workers_.clear(); // Each jthread joins before its request state is destroyed.
 }
 
 SourceTaskExit SourceTaskScheduler::processEvents(bool block) {
@@ -308,25 +362,12 @@ SourceTaskExit SourceTaskScheduler::processEvents(bool block) {
     if (block && !nativeWaits_->pending.load()) return SourceTaskExit::outOfWaiters;
     if (loop_.stopped()) loop_.restart();
     auto events = block ? loop_.run_one() : std::size_t{0};
-    // Drain listener completions without polling idle connection workers.
+    // Drain listener completions without polling idle request workers.
     if (!exit_ && !sourceTaskDriverExitRequested()) events += loop_.poll();
     if (exit_ || sourceTaskDriverExitRequested()) return SourceTaskExit::exited;
     if (!nativeWaits_->pending.load()) return SourceTaskExit::outOfWaiters;
     if (events) return SourceTaskExit::idle;
     return loop_.stopped() ? SourceTaskExit::outOfWaiters : SourceTaskExit::timeout;
-}
-void RequestTask::failWait(Error error, AwaitKind kind) {
-    if (kind == AwaitKind::native) throw boost::system::system_error(error);
-    bool disconnected = error == asio::error::shut_down || error == asio::error::connection_reset ||
-        error == asio::error::network_reset || error == asio::error::timed_out;
-#ifdef _WIN32
-    disconnected |= error.value() == WSAEDISCON || error == asio::error::connection_aborted;
-#else
-    disconnected |= error == asio::error::broken_pipe || error == asio::error::not_connected;
-#endif
-    throw compat::ThrowableException(disconnected ? compat::RetainedString::fromStaticLiteral(
-        "Connection closed while writing data.") : compat::RetainedString::fromStaticLiteral("Error writing data to socket."),
-        compat::RetainedString::fromStaticLiteral("vibe/core/net.d"), disconnected ? 943 : 937);
 }
 }
 

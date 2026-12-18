@@ -54,6 +54,7 @@ void ngMcpInitTask();
 void ngMcpEnqueueAction(Action action);
 void ngMcpProcessQueue();
 using QueueFailureHandler = void (*)(std::exception_ptr) noexcept;
+void ngMcpProcessFrame(QueueFailureHandler onFailure);
 void ngMcpWaitAndProcessQueue(std::chrono::milliseconds timeout, QueueFailureHandler onFailure = nullptr);
 
 namespace detail {
