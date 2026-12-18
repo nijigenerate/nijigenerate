@@ -1,6 +1,5 @@
 #include "detail/dynamic_result.hpp"
 #include "detail/dynamic_sync.hpp"
-#include <nijigenerate/core/tasks.hpp>
 #include <nijigenerate/core/translation.hpp>
 #include <compat/source_allocator.hpp>
 
@@ -23,23 +22,14 @@ void AutoMeshApplyResult::complete(std::shared_ptr<CommandResult> result) {
         finalResult=result;
         if(result) { succeeded=result->succeeded; message=result->message; }
         done=true;
-        compat::ngRequireObject(condition)->notify();
+        compat::ngRequireObject(condition)->notifyAll();
     });
 }
 std::shared_ptr<CommandResult> AutoMeshApplyResult::waitForCompletion() {
     auto owner=shared_from_this();
-    if(core::tasks::TaskFiber::isVibeTask()) {
-        for(;;) {
-            bool completed = false;
-            synchronizedMonitor(lock, [&] { completed = done; });
-            if(completed) break;
-            core::tasks::TaskFiber::yield();
-        }
-    } else {
-        synchronizedMonitor(lock, [&] {
-            while(!done) compat::ngRequireObject(condition)->wait();
-        });
-    }
+    synchronizedMonitor(lock, [&] {
+        while(!done) compat::ngRequireObject(condition)->wait();
+    });
     return finalResult?finalResult:owner;
 }
 }

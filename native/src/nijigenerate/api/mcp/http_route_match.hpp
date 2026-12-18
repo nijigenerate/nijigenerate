@@ -7,13 +7,15 @@
 
 namespace nijigenerate::api::mcp::http_transport::detail {
 enum class SourceLiteralRoute {
-    mcp, events, protectedResourceMetadata, authorizationServerMetadata, authorize, token
+    mcp, mcpDelete, mcpGet, events, protectedResourceMetadata, authorizationServerMetadata, authorize, token
 };
 namespace route_match_source {
 struct Literal { SourceHTTPMethod method; std::string_view path; };
 inline constexpr Literal definition(SourceLiteralRoute route) noexcept {
     switch (route) {
     case SourceLiteralRoute::mcp: return {SourceHTTPMethod::POST, "/mcp"};
+    case SourceLiteralRoute::mcpDelete: return {SourceHTTPMethod::DELETE_, "/mcp"};
+    case SourceLiteralRoute::mcpGet: return {SourceHTTPMethod::GET, "/mcp"};
     case SourceLiteralRoute::events: return {SourceHTTPMethod::GET, "/events"};
     case SourceLiteralRoute::protectedResourceMetadata:
         return {SourceHTTPMethod::GET, "/.well-known/oauth-protected-resource/mcp"};
@@ -52,15 +54,14 @@ inline constexpr unsigned char nextMatchChar(std::string_view text, std::size_t&
 }
 } // namespace route_match_source
 
-// Complete predicate for M025's six authored literals, not a general URLRouter.
+// Match only the registered HTTP routes.
 // encodedPath is the actual retained requestPath.toString byte view, not a
 // decoded/normalized URI. No input bytes escape this synchronous operation.
 inline constexpr bool sourceHTTPRouteMatches(SourceLiteralRoute route, SourceHTTPMethod method,
     std::string_view encodedPath) noexcept {
     const auto literal = route_match_source::definition(route);
     if (literal.path.empty()) return false;
-    // There are no registered HEAD routes in this closed registry, so the
-    // source's failed HEAD pass always falls back to the four GET literals.
+    // There are no registered HEAD routes, so HEAD falls back to GET.
     if (method == SourceHTTPMethod::HEAD) method = SourceHTTPMethod::GET;
     if (method != literal.method) return false;
     std::size_t input = 0, matched = 0;

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
@@ -50,14 +51,19 @@ class SourceHTTPServerContext : public std::enable_shared_from_this<SourceHTTPSe
     boost::asio::ip::tcp::acceptor socket_;
     compat::RetainedString bindAddress_;
     std::uint16_t bindPort_;
+    mutable std::mutex hostsMutex_;
     compat::Slice<VirtualHost> hosts_;
     SourceHTTPAccept accept_;
     SourceHTTPListenLog log_;
-    struct PendingAccept { std::shared_ptr<SourceHTTPServerContext> receiver; };
+    struct PendingAccept {
+        std::shared_ptr<SourceHTTPServerContext> receiver;
+        std::shared_ptr<RequestTask> task = std::make_shared<RequestTask>();
+        boost::asio::ip::tcp::socket socket{task->context()};
+    };
     std::shared_ptr<PendingAccept> pendingAccept_;
     SourceHTTPServerContext(std::shared_ptr<SourceHTTPEventRuntime>, compat::RetainedString,
         std::uint16_t, SourceHTTPAccept, SourceHTTPListenLog);
-    void acceptNext(bool initial = false);
+    void acceptNext();
     void closeListener();
     bool removeVirtualHost(std::size_t);
 public:

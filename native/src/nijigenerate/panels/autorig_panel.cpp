@@ -378,7 +378,6 @@ void AutoRigPanel::removeRun(compat::RetainedStringSlice runId) {
     eraseChildren(inputDrafts);
     eraseChildren(inputObserved);
     eraseChildren(inputTextCache);
-    reclaimSessionMemory = true;
 }
 
 compat::RetainedStringSlice AutoRigPanel::resumeWorkflow(
@@ -398,7 +397,7 @@ compat::RetainedStringSlice AutoRigPanel::resumeWorkflow(
         if (existingId.view() == compat::ngRequireObject(run)->id().view()) present = true;
     }
     if (!present) runs.append(run);
-    startRun(run, stepId, false);
+    if (!startRun(run, stepId, false)) throw compat::ThrowableException(lastError.retainedString());
     return compat::ngRequireObject(run)->id();
 }
 
@@ -420,7 +419,7 @@ compat::RetainedStringSlice AutoRigPanel::executeImportedModel(
         compat::RetainedString::fromStaticLiteral("anime-front-view-rig"),
         compat::RetainedString::fromStaticLiteral("model-to-rig"), inputs, context);
     runs.append(run);
-    startRun(run, {}, false);
+    if (!startRun(run, {}, false)) throw compat::ThrowableException(lastError.retainedString());
     return compat::ngRequireObject(run)->id();
 }
 
@@ -479,6 +478,11 @@ compat::RetainedStringSlice AutoRigPanel::executeImportedModel(
         members["run_id"] = Json(JsonString(runId));
         members["state"] = Json(JsonString(workflowStateText(snapshot.state)));
         members["message"] = Json(JsonString(snapshot.message));
+        if (failedWorkerRun.lock() == run &&
+                snapshot.state != ::nijigenerate::autorig::workflow::AutoRigWorkflowState::Canceled) {
+            members["state"] = Json(JsonString(compat::RetainedString::fromStaticLiteral("Failed")));
+            members["message"] = Json(JsonString(workerError));
+        }
         members["steps"] = Json(steps);
         members["memory"] = memory;
         Json result(members);

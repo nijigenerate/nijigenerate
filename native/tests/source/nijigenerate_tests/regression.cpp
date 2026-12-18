@@ -198,6 +198,8 @@
 #include <nijigenerate/platform/autosave_files.hpp>
 #include <nijigenerate_tests/welding.hpp>
 #include <chrono>
+#include <stdexcept>
+#include <thread>
 #include <new>
 #include <tuple>
 #include <string_view>
@@ -2837,9 +2839,11 @@ void resetCase() {
 }
 
 void drainRegressionTasks() {
-    std::size_t guard = 0;
-    while (nijigenerate::core::tasks::ngTaskLength() > 0 && guard++ < 1000)
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (nijigenerate::core::tasks::ngTaskLength() > 0 && std::chrono::steady_clock::now() < limit) {
         nijigenerate::core::tasks::ngTaskUpdate();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     require(nijigenerate::core::tasks::ngTaskLength() == 0,
         nijigenerate::compat::RetainedString::fromStaticLiteral("task queue should drain within guard"));
 }
@@ -3230,13 +3234,19 @@ void testMcpTaskQueueMainThreadDispatch() {
         throw ThrowableException(RetainedString::fromStaticLiteral("direct queued failure"),
             RetainedString::fromStaticLiteral("source/nijigenerate_tests/regression.d"), 19058);
     }));
+    ngMcpEnqueueAction(Action([value] { *value = 9; }));
     try { ngMcpProcessQueue(); }
     catch (const ThrowableException& error) {
         directThrown = error.msg.view().find("direct queued failure") != std::string_view::npos;
     }
     require(directThrown, RetainedString::fromStaticLiteral(
         "MCP task queue should not swallow direct queued action exceptions"));
-    static bool done;
+    require(*value == 9, RetainedString::fromStaticLiteral(
+        "MCP must drain queued actions after an earlier action throws"));
+    ngRunInMainThread<void>({});
+    require(ngRunInMainThread<std::int32_t>({}) == 0, RetainedString::fromStaticLiteral(
+        "An empty MCP action should return its initial value"));
+    static std::atomic<bool> done;
     static bool thrown;
     static std::int32_t result;
     done = false;
@@ -3247,7 +3257,9 @@ void testMcpTaskQueueMainThreadDispatch() {
             try {
                 result = ngRunInMainThread<std::int32_t>(MainThreadAction<std::int32_t>([value] {
                     *value = 11;
-                    return 42;
+                    return ngRunInMainThread<std::int32_t>(MainThreadAction<std::int32_t>([] {
+                        return nijigenerate::core::thread_context::ngIsMainThread() ? 42 : -1;
+                    }));
                 }));
             } catch (const ThrowableException&) { thrown = true; }
             done = true;
@@ -3288,6 +3300,32 @@ void testMcpTaskQueueMainThreadDispatch() {
     failingWorker->join();
     require(done && thrown, RetainedString::fromStaticLiteral(
         "ngRunInMainThread should propagate queued delegate exceptions"));
+    done = false;
+    bool standardThrown = false;
+    bool unknownThrown = false;
+    std::jthread nativeFailureWorker([&] {
+        try {
+            ngRunInMainThread<int>(MainThreadAction<int>([]() -> int {
+                throw std::runtime_error("native queued failure");
+            }));
+        } catch (const std::runtime_error& error) {
+            standardThrown = std::string_view(error.what()) == "native queued failure";
+        } catch (...) {
+            standardThrown = false;
+        }
+        try {
+            ngRunInMainThread<void>(MainThreadAction<void>([] { throw 123; }));
+        } catch (int error) {
+            unknownThrown = error == 123;
+        } catch (...) {
+            unknownThrown = false;
+        }
+        done = true;
+    });
+    while (!done) ngMcpWaitAndProcessQueue(std::chrono::milliseconds(10));
+    nativeFailureWorker.join();
+    require(standardThrown && unknownThrown, RetainedString::fromStaticLiteral(
+        "MCP must return standard and non-standard exceptions to the calling worker"));
 }
 
 void requireSourceContains(nijigenerate::compat::RetainedString path,
@@ -6078,36 +6116,131 @@ void testMeshCommonVertexConnections() {
     check(a.connections.size() == 0 && !isConnectedTo(&a, &c), "disconnectAll should remove every edge symmetrically");
 }
 
-// Original regression.d20455-20482, using the real editor task queue.
+void testQueuedTextureBleeding() {
+    using nicxlive::core::Texture;
+    using nicxlive::core::SourceTextureBytes;
+    using nijigenerate::project::incActivePuppet;
+    using nijigenerate::project::incRebleedTextures;
+    using namespace nijigenerate::core::tasks;
+    struct TestTexture : Texture {
+        SourceTextureBytes pixels{std::vector<std::uint8_t>(3 * 3 * 4)};
+        int uploads = 0;
+        TestTexture() : Texture(3, 3, 4, false, false) { pixels[16] = 200; pixels[19] = 255; }
+        SourceTextureBytes getSourceTextureData(bool = false) override {
+            if (!nijigenerate::core::thread_context::ngIsMainThread())
+                throw std::runtime_error("Off-thread texture read");
+            return pixels;
+        }
+        void setData(SourceTextureBytes updated, int = -1) override {
+            if (!nijigenerate::core::thread_context::ngIsMainThread())
+                throw std::runtime_error("Off-thread texture write");
+            ++uploads;
+            pixels = updated;
+        }
+    };
+    resetCase();
+    auto assigned = std::make_shared<TestTexture>();
+    auto second = std::make_shared<TestTexture>();
+    incActivePuppet()->textureSlots = {assigned, second};
+    incRebleedTextures();
+    ngTaskUpdate();
+    if (assigned->pixels[4] != 0 || assigned->uploads || second->uploads)
+        throw std::runtime_error("Rebleed wrote live pixels before UI apply");
+    drainRegressionTasks();
+    if (assigned->uploads != 1 || second->uploads != 1 || assigned->pixels[4] != 200 ||
+        second->pixels[4] != 200 || assigned->pixels[7] != 0) throw std::runtime_error("Rebleed failed to process each slot once");
+    incRebleedTextures();
+    ngTaskUpdate();
+    assigned->pixels[4] = 57;
+    drainRegressionTasks();
+    if (assigned->uploads != 1 || assigned->pixels[4] != 57) throw std::runtime_error("stale rebleed write");
+    incRebleedTextures();
+    ngTaskUpdate();
+    ngTaskRequestCancel();
+    drainRegressionTasks();
+    if (assigned->uploads != 1 || second->uploads != 1) throw std::runtime_error("applied canceled rebleed");
+    incRebleedTextures();
+    ngTaskUpdate();
+    resetCase();
+    drainRegressionTasks();
+    if (assigned->uploads != 1) throw std::runtime_error("replaced model write");
+}
+
 void testPlatformTaskQueue() {
     using namespace nijigenerate::core::tasks;
+    using nijigenerate::core::processing::ngCheckpoint;
     using nijigenerate::compat::RetainedString;
     const auto check = []<std::size_t N>(bool condition, const char (&message)[N]) {
         require(condition, RetainedString::fromStaticLiteral(message));
     };
-    while (ngTaskLength() > 0) ngTaskUpdate();
-    // The queued Source delegate retains its captured variable even if the
-    // enclosing case exits through require. This is that real captured cell.
-    auto step = std::allocate_shared<std::int32_t>(nicxlive::core::d_runtime::SourceAllocator<std::int32_t>{}, 0);
-    ngTaskAddSource(RetainedString::fromStaticLiteral("regression task"), TaskWorker([step] {
-        *step = 1;
+    drainRegressionTasks();
+    const auto ui = std::this_thread::get_id();
+    std::atomic<bool> started{false}, release{false}, unwound{false};
+    bool prepared = false, applied = false;
+    struct Cleanup {
+        ~Cleanup() { ngTaskCancelAll(); }
+    } cleanup;
+    const auto waitForStart = [&] {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!started.load() && std::chrono::steady_clock::now() < limit) {
+            ngTaskUpdate();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(started.load(), "background worker should start");
+    };
+    const auto name = RetainedString::fromStaticLiteral("regression task");
+    ngTaskAddSource(name, [&] {
+        if (!prepared || std::this_thread::get_id() == ui || !nijigenerate::core::thread_context::ngHasManagedThread())
+            throw std::runtime_error("task did not start on a managed worker after preparation");
         ngTaskStatusSource(RetainedString::fromStaticLiteral("half"));
         ngTaskProgress(0.5f);
-        ngTaskYield();
-        *step = 2;
-    }));
+        started = true;
+        while (!release.load()) {
+            ngCheckpoint();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }, [&] { prepared = std::this_thread::get_id() == ui; },
+       [&] { applied = std::this_thread::get_id() == ui; });
     check(ngTaskLength() == 1, "adding a task should enqueue it");
+    waitForStart();
     ngTaskUpdate();
-    check(*step == 1, "first task update should run until yield");
+    check(ngTaskLength() == 1 && !applied, "an unfinished worker should not block or apply on update");
     check(ngTaskGetStatusSource().view() == "half", "task status should be set by worker");
     check(ngTaskGetProgress() == 0.5f, "task progress should be set by worker");
-    check(ngTaskLength() == 1, "yielded task should remain queued");
-    ngTaskUpdate();
-    check(*step == 2, "second task update should complete worker");
-    ngTaskUpdate();
-    check(ngTaskLength() == 0, "completed task should be removed on update");
+    release = true;
+    drainRegressionTasks();
+    check(applied, "completed work should be applied on the UI thread");
     check(ngTaskGetProgress() == -1, "completed queue should reset progress");
     check(ngTaskGetStatusSource().view() == "No pending tasks...", "empty task queue should reset status");
+
+    applied = false;
+    ngTaskAddSource(name, [] { throw std::runtime_error("worker failure"); }, {}, [&] { applied = true; });
+    bool caught = false;
+    try { drainRegressionTasks(); }
+    catch (const std::runtime_error& error) { caught = std::string_view(error.what()) == "worker failure"; }
+    check(caught && !applied && ngTaskLength() == 0, "worker errors should reach the UI after cleanup without apply");
+
+    started = false;
+    auto resource = std::make_shared<int>(1);
+    std::weak_ptr<int> retained = resource;
+    ngTaskAddSource(name, [&, resource] {
+        struct RecordUnwind {
+            std::atomic<bool>& flag;
+            ~RecordUnwind() { flag = true; }
+        } record{unwound};
+        started = true;
+        for (;;) {
+            ngCheckpoint();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }, {}, [&] { applied = true; });
+    resource.reset();
+    waitForStart();
+    ngTaskRequestCancel();
+    drainRegressionTasks();
+    check(unwound && retained.expired() && !applied && ngTaskLength() == 0,
+        "cancel should unwind, join and release captured resources without applying work");
+    testQueuedTextureBleeding();
 }
 
 void testMaskSourceAddUndoRedo() {

@@ -14,7 +14,6 @@
         "BUILD_TESTING": false,
         "NIJIGENERATE_BUILD_EDITOR": true,
         "NIJIGENERATE_RUNTIME_PROBE": true,
-        "NIJIGENERATE_STACKFUL_TASKS": true,
         "NIJIGENERATE_IMGUI": true,
         "NIJIGENERATE_EMBED_RESOURCES": true,
         "NIJIGENERATE_ASSET_CATALOG": false,
@@ -40,7 +39,6 @@
         "CMAKE_CONFIGURATION_TYPES": "Debug;Release",
         "BUILD_TESTING": true,
         "NIJIGENERATE_RUNTIME_PROBE": true,
-        "NIJIGENERATE_STACKFUL_TASKS": true,
         "NIJIGENERATE_IMGUI": true,
         "NICXLIVE_ENABLE_FAST_MATH": false,
         "NICXLIVE_ENABLE_AVX2": false

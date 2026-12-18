@@ -155,7 +155,7 @@ struct SourceRequestHeader {
 
 // Actual input boundary: peek borrows buffered, UNCONSUMED bytes without waiting.
 // readExact fills/consumes the whole span or propagates the real reader exception;
-// it may suspend the owning request fiber. No partial-success count is accepted.
+// it may block the owning connection worker. No partial-success count is accepted.
 template<class Reader> concept SourceHeaderReader = requires(Reader& reader, std::span<std::uint8_t> bytes) {
     { reader.peek() } -> std::convertible_to<std::span<const std::uint8_t>>;
     { reader.readExact(bytes) } -> std::same_as<void>;

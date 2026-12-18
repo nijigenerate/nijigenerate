@@ -2,6 +2,9 @@
 #include "nijigenerate/core/window_state_internal.hpp"
 #include "nijigenerate/core/asyncderivedupdate.hpp"
 #include "nijigenerate/core/tasks.hpp"
+#include "nijigenerate/commands/automesh/dynamic.hpp"
+#include "background_failure.hpp"
+#include "nijigenerate/windows/automeshbatch.hpp"
 #include "nijigenerate/core/settings.hpp"
 #include "nijigenerate/backend/renderer.hpp"
 #include "nijigenerate/io/save.hpp"
@@ -81,7 +84,14 @@ void ngBeginLoop() {
         if (stepAfterEvent) break;
     }
     asyncderivedupdate::incAsyncDerivedUpdateUpdate();
-    tasks::ngTaskUpdate();
+    try {
+        windows::automeshbatch::ngPollAutoMeshBatches();
+        commands::automesh::dynamic::ngCollectFailedAutoMeshJobs();
+        tasks::ngTaskUpdate();
+    } catch (...) {
+        const auto message = ngReportBackgroundFailure("Editor task", std::current_exception());
+        tasks::ngSetStatus(compat::RetainedStringSlice(message));
+    }
     ngBeginLoopNoEv();
     if (!pendingProject.empty() && !widgets::modal::ngModalIsOpen() &&
         settings::incSettingsGet<bool>("hasDoneQuickSetup", false) &&

@@ -13,7 +13,6 @@
 #include <nijigenerate/compat/thread_exception.hpp>
 #include <nijigenerate/compat/scope_exit.hpp>
 #include <nijigenerate/core/thread_context.hpp>
-#include <nijigenerate/core/tasks.hpp>
 #include <nijigenerate/core/processing_checkpoint.hpp>
 #include <nijigenerate/core/typed_format.hpp>
 #include <array>
@@ -246,7 +245,7 @@ public:
                 {port("model", AutoRigValueKind::Path)})};
     }
     void executeTask(Text taskId, Ptr<AutoRigTaskContext> context) override {
-        require(147, !nijigenerate::core::tasks::TaskFiber::hasCurrent());
+        require(147, threads::ngHasManagedThread());
         if (!threads::ngIsMainThread()) sawWorkerThread = true;
         nijigenerate::core::processing::ngCheckpoint();
         context->runOnMainThread([this] { ++editorCalls; });
@@ -341,7 +340,7 @@ public:
                 {port("summary", AutoRigValueKind::Json)})};
     }
     void executeTask(Text taskId, Ptr<AutoRigTaskContext> context) override {
-        require(255, !nijigenerate::core::tasks::TaskFiber::hasCurrent());
+        require(255, threads::ngHasManagedThread());
         nijigenerate::core::processing::ngCheckpoint();
         ++calls;
         if (taskId == text("inspect-artifacts")) {

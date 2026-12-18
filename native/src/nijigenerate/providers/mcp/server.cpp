@@ -2,6 +2,7 @@
 #include "server.hpp"
 #include <nijigenerate/compat/exception_message.hpp>
 #include <nijigenerate/compat/native_access_fault.hpp>
+#include <atomic>
 #include <new>
 
 namespace nijigenerate::providers::mcp::server {
@@ -47,7 +48,9 @@ struct MCPServer::State:std::enable_shared_from_this<State> {
     std::shared_ptr<resources::ResourceRegistry> resourceRegistry;
     std::shared_ptr<prompts::PromptRegistry> promptRegistry;
     std::weak_ptr<stdio::Transport> transport;
-    bool initialized=false;
+    // The registries are populated before the HTTP listener opens. Do not hold
+    // a server-wide lock while a tool is waiting for a UI or AutoMesh result.
+    std::atomic_bool initialized{false};
     ServerInfo serverInfo;
     ServerCapabilities capabilities;
     void initialize(std::shared_ptr<stdio::Transport> owner,String name,String version) {
@@ -90,6 +93,9 @@ struct MCPServer::State:std::enable_shared_from_this<State> {
                   catch(const std::exception& error) {
                     response=errorResponse(request.id,protocol::ErrorCode::internalError,
                         text("Internal error: "+std::string(messageOf(error).view())));
+                } catch(...) {
+                    response=errorResponse(request.id,protocol::ErrorCode::internalError,
+                        text("Unhandled MCP request exception"));
                 }
                 output->sendMessage(response);
             } else handleNotification(request);

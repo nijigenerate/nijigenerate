@@ -5,7 +5,12 @@
 #include <nijigenerate/compat/shared_delegate.hpp>
 #include <nijigenerate/compat/out_of_memory_error.hpp>
 #include <compat/object_metadata.hpp>
+#include <atomic>
+#include <deque>
+#include <exception>
 #include <functional>
+#include <mutex>
+#include <thread>
 #include <cstddef>
 #include <memory>
 #include <new>
@@ -43,70 +48,53 @@ inline TaskString copyNativeTaskString(compat::RetainedString value) {
 }
 }
 
-class TaskFiber {
-    template<class> friend struct nicxlive::core::d_runtime::SourceAllocator;
-    struct SourceReceiver {};
-    explicit TaskFiber(SourceReceiver) {}
-    void initializeSource(TaskWorker worker);
-public:
-    enum class State { hold, exec, term };
-    enum class Kind { editor, vibe, mcp = vibe };
-    explicit TaskFiber(std::function<void()> worker);
-    TaskFiber(std::function<void()> worker, std::size_t stackBytes);
-    TaskFiber(std::function<void()> worker, Kind kind);
-    TaskFiber(std::function<void()> worker, std::size_t stackBytes, Kind kind);
-    ~TaskFiber();
-    TaskFiber(const TaskFiber&) = delete;
-    TaskFiber& operator=(const TaskFiber&) = delete;
-    template<class Producer> static std::shared_ptr<TaskFiber> createSourceDeferred(Producer&& produce) {
-        auto owner = std::allocate_shared<TaskFiber>(
-            nicxlive::core::d_runtime::SourceAllocator<TaskFiber>{}, SourceReceiver{});
-        owner->initializeSource(TaskWorker(std::invoke(std::forward<Producer>(produce))));
-        return owner;
-    }
-    State state() const;
-    void call();
-    static bool hasCurrent() noexcept;
-    static void yield();
-    static bool isMcpTask();
-    // Query the actual current Vibe task, rather than any core/editor Fiber.
-    static bool isVibeTask();
-private:
-    struct Impl;
-    std::shared_ptr<Impl> impl_;
-};
-
 struct Task {
     compat::RetainedString name;
-    std::shared_ptr<TaskFiber> worker;
+    TaskWorker worker;
+    TaskWorker prepare;
+    TaskWorker apply;
 };
 
-// An instance is driven cooperatively on one thread, like the D UI scheduler.
+// The UI owns update and shutdown. Workers may publish progress and enqueue follow-up work.
 class TaskScheduler {
 public:
     void add(TaskString name, std::function<void()> worker);
-    void addSource(compat::RetainedString name, TaskWorker worker);
+    void addSource(compat::RetainedString name, TaskWorker worker, TaskWorker prepare = {}, TaskWorker apply = {});
     void status(TaskString value) {
         statusSource(detail::retainNativeTaskString(std::move(value)));
     }
-    TaskString status() const {
-        return detail::copyNativeTaskString(status_);
+    TaskString status() const { return detail::copyNativeTaskString(statusSource()); }
+    void statusSource(compat::RetainedString value) {
+        std::lock_guard lock(mutex_);
+        status_ = std::move(value);
     }
-    void statusSource(compat::RetainedString value) { status_ = std::move(value); }
-    compat::RetainedString statusSource() const { return status_; }
+    compat::RetainedString statusSource() const {
+        std::lock_guard lock(mutex_);
+        return status_;
+    }
     void progress(float value) { progress_ = value; }
     float progress() const { return progress_; }
-    std::size_t length() const { return tasks_.size(); }
-    compat::Slice<Task> entries() const { return tasks_; }
+    std::size_t length() const {
+        std::lock_guard lock(mutex_);
+        return tasks_.size();
+    }
     void update();
+    void requestCancel();
+    void cancelAll();
 private:
-    compat::Slice<Task> tasks_;
+    void removeFront();
+    mutable std::mutex mutex_;
+    std::deque<Task> tasks_;
     compat::RetainedString status_ = compat::RetainedString::fromStaticLiteral("No pending tasks...");
-    float progress_ = -1;
+    std::atomic<float> progress_{-1};
+    std::exception_ptr failure_;
+    std::atomic<bool> finished_{false};
+    // Destruction requests stop and joins before any state used by the worker is released.
+    std::jthread worker_;
 };
 
 void ngTaskAdd(TaskString name, std::function<void()> worker);
-void ngTaskAddSource(compat::RetainedString name, TaskWorker worker);
+void ngTaskAddSource(compat::RetainedString name, TaskWorker worker, TaskWorker prepare = {}, TaskWorker apply = {});
 void ngTaskStatus(TaskString status);
 TaskString ngTaskGetStatus();
 void ngTaskStatusSource(compat::RetainedString status);
@@ -114,7 +102,8 @@ compat::RetainedString ngTaskGetStatusSource();
 float ngTaskGetProgress();
 void ngTaskProgress(float progress);
 std::size_t ngTaskLength();
-void ngTaskYield();
+void ngTaskRequestCancel();
+void ngTaskCancelAll();
 void ngTaskUpdate();
 
 inline constexpr double statusTimeSet = 15.0;

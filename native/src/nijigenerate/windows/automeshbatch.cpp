@@ -10,7 +10,8 @@
 #include <nijigenerate/compat/source_c_string.hpp>
 #include <nijigenerate/compat/detail/source_c_string_contract.hpp>
 #include <nijigenerate/compat/array_range_error.hpp>
-#include <nijigenerate/compat/thread_exception.hpp>
+#include <nijigenerate/core/background_failure.hpp>
+#include <nijigenerate/core/tasks.hpp>
 #include <nijigenerate/compat/out_of_memory_error.hpp>
 #include <compat/source_allocator.hpp>
 #include <nijigenerate/core/thread_context.hpp>
@@ -41,13 +42,14 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <system_error>
 #include <utility>
 
 namespace nijigenerate::windows::automeshbatch {
 using namespace widgets;
 using nicxlive::core::nodes::Drawable;
 namespace {
+// UI ownership keeps the last window and thread handles off the worker's teardown path.
+std::vector<std::shared_ptr<AutoMeshBatchWindow>> activeBatches;
 
 template<class Operation> decltype(auto) allocateText(Operation&& operation) {
     // Only pure byte or owner allocation belongs inside this boundary.
@@ -120,27 +122,9 @@ struct AutoMeshBatchWindow::InitialState {
 
 // A real OS worker with ordinary C++ ownership and thread cleanup.
 struct AutoMeshBatchWindow::ProcessingThread {
-    std::thread worker;
     std::atomic<bool> running{false};
     std::exception_ptr failure;
-    ~ProcessingThread() { if (worker.joinable()) worker.detach(); }
-    void join() {
-        if (worker.joinable()) {
-            try {
-                worker.join();
-            }
-            catch(const std::system_error&) {
-                throw compat::ThreadException(compat::RetainedString::fromStaticLiteral("Unable to join thread"),
-                    compat::RetainedString::fromStaticLiteral("core/thread/osthread.d"),
-#if defined(_WIN32)
-                    606);
-#else
-                    617);
-#endif
-            }
-        }
-        if (failure) std::rethrow_exception(failure);
-    }
+    std::jthread worker;
 };
 
 AutoMeshBatchWindow::InitialState AutoMeshBatchWindow::captureInitialState() {
@@ -174,8 +158,6 @@ AutoMeshBatchWindow::AutoMeshBatchWindow(InitialState initial)
     : Modal(tr("Automesh Batching"), true),
       nodes(std::move(initial.nodes)), meshes(std::move(initial.meshes)), selected(std::move(initial.selected)) {
     flags |= ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
-    gcMutex = std::allocate_shared<nicxlive::core::d_runtime::SourceMutex>(
-        nicxlive::core::d_runtime::SourceAllocator<nicxlive::core::d_runtime::SourceMutex>{});
     batchMutex = std::allocate_shared<nicxlive::core::d_runtime::SourceMutex>(
         nicxlive::core::d_runtime::SourceAllocator<nicxlive::core::d_runtime::SourceMutex>{});
 }
@@ -412,11 +394,7 @@ void AutoMeshBatchWindow::runBatch(compat::Slice<std::shared_ptr<Deformable>> ta
         if (mesh) frame->currentTarget.reset();
         return true;
     };
-    const core::processing::CancellationScope cancellation([this] {
-        bool result = false;
-        synchronizedMutex(gcMutex, [&] { result = canceled; });
-        return result;
-    });
+    const core::processing::CancellationScope cancellation([this] { return canceled.load(); });
     try {
         core::processing::ngCheckpoint();
         compat::ngRequireObject(processor)->autoMesh(targets, meshList, false, 0, false, 0, callback);
@@ -438,7 +416,99 @@ void AutoMeshBatchWindow::onBeginUpdate() {
     Modal::onBeginUpdate();
 }
 
+void AutoMeshBatchWindow::startBatch() {
+    compat::Slice<std::shared_ptr<Part>> parts;
+    auto retained = nodes;
+    for (auto node : retained) {
+        const auto presenceKey = nodeUuid(node);
+        const auto presenceMap = selected;
+        if (!presenceMap.contains(presenceKey)) continue;
+        // The original predicate reads uuid again for AA indexing.
+        // Retain that receiver before the virtual getter can reenter.
+        const auto selectedMap = selected;
+        const auto selectedKey = nodeUuid(node);
+        const auto found = selectedMap.find(selectedKey);
+        if (found == selectedMap.end()) {
+            throw compat::ngStaticError<compat::RangeError>(compat::RetainedString::fromStaticLiteral(
+                "nijigenerate/windows/automeshbatch.d"), 412);
+        }
+        if (found->second && isApplicable(node))
+            parts.append(std::dynamic_pointer_cast<Part>(node));
+    }
+    lockedTextures.reserve(parts.size());
+    compat::Slice<std::shared_ptr<Deformable>> targets;
+    compat::Slice<MeshRef> meshList;
+    for (const auto& part : parts) {
+        auto texture = compat::ngRequireObject(compat::ngRequireObject(part)->textures[0]);
+        if (!texture->locked()) {
+            texture->lock();
+            lockedTextures.push_back(texture);
+        }
+        targets.append(part);
+        meshList.append(IncMesh::create(getMesh(nodeUuid(part))));
+    }
+    auto processor = viewport::vertex::ngActiveAutoMeshProcessor();
+    clearStatuses();
+    for (auto target : targets) setStatus(nodeUuid(target), Status::Waiting);
+    auto self = shared_from_this();
+    auto thread = std::allocate_shared<ProcessingThread>(
+        nicxlive::core::d_runtime::SourceAllocator<ProcessingThread>{});
+    activeBatches.push_back(self);
+    processingThread = thread;
+    thread->running.store(true, std::memory_order_release);
+    thread->worker = std::jthread([self, thread, targets, meshList, processor] {
+        try {
+            core::thread_context::ManagedThreadScope managedThread;
+            utils::crashdump::installNativeCrashDumpThreadHandler();
+            self->runBatch(targets, meshList, processor);
+        } catch (...) { thread->failure = std::current_exception(); }
+        thread->running.store(false, std::memory_order_release);
+    });
+}
+
+void AutoMeshBatchWindow::finishBatch(std::exception_ptr failure) {
+    if (processingThread) {
+        if (processingThread->worker.joinable()) processingThread->worker.join();
+        if (!failure) failure = processingThread->failure;
+        processingThread.reset();
+    }
+    std::erase_if(activeBatches, [this](const auto& window) { return window.get() == this; });
+    for (const auto& texture : lockedTextures) {
+        try { texture->unlock(); }
+        catch (...) { if (!failure) failure = std::current_exception(); }
+    }
+    lockedTextures.clear();
+    canceled = false;
+    if (!failure) return;
+    clearStatuses();
+    const auto message = core::ngReportBackgroundFailure("AutoMesh batch", failure);
+    core::tasks::ngSetStatus(compat::RetainedStringSlice(message));
+}
+
+void ngPollAutoMeshBatches() {
+    // A minimized window may not render its modal, but completed jobs must still release textures.
+    for (std::size_t index = 0; index < activeBatches.size();) {
+        auto window = activeBatches[index];
+        if (window->processingThread->running.load(std::memory_order_acquire)) ++index;
+        else window->finishBatch();
+    }
+}
+
+void ngShutdownAutoMeshBatches() {
+    for (const auto& window : activeBatches) window->canceled = true;
+    while (!activeBatches.empty()) {
+        auto window = activeBatches.back();
+        window->finishBatch();
+    }
+}
+
 void AutoMeshBatchWindow::onUpdate() {
+    if (processingThread && !processingThread->running.load(std::memory_order_acquire)) finishBatch();
+    if (!processingThread && closeAfterProcessing) {
+        closeAfterProcessing = false;
+        close();
+        return;
+    }
     const auto space = ngAvailableSpace();
     const float gap = 8, width = space.x / 3 - gap, height = std::floor(space.y - 28 - 6);
     const float preview = height < width ? height : width;
@@ -466,75 +536,13 @@ void AutoMeshBatchWindow::onUpdate() {
         compat::ngRequireObject(viewport::vertex::ngActiveAutoMeshProcessor())->configure();
     ImGui::EndChild();
     ImGui::EndDisabled();
-    if (processingThread && !processingThread->running.load(std::memory_order_acquire)) {
-        processingThread->join(); processingThread.reset();
-        auto retained = lockedParts;
-        for (auto part : retained) compat::ngRequireObject(compat::ngRequireObject(part)->textures[0])->unlock();
-        lockedParts.resize(0); canceled = false;
-        // C++ resources are released by their ordinary owners; no collection phase.
-        if (closeAfterProcessing) { closeAfterProcessing = false; close(); return; }
-    }
     ImGui::BeginChild("###Actions", {width, 40});
     if (ngButtonColored(core::translation::ngTranslateCString(
             processingThread ? "Cancel" : "Run batch").data())) {
         if (!processingThread) {
-            compat::Slice<std::shared_ptr<Part>> parts;
-            auto retained = nodes;
-            for (auto node : retained) {
-                const auto presenceKey = nodeUuid(node);
-                const auto presenceMap = selected;
-                if (!presenceMap.contains(presenceKey)) continue;
-                // The original predicate reads uuid again for AA indexing.
-                // Retain that receiver before the virtual getter can reenter.
-                const auto selectedMap = selected;
-                const auto selectedKey = nodeUuid(node);
-                const auto found = selectedMap.find(selectedKey);
-                if (found == selectedMap.end()) {
-                    throw compat::ngStaticError<compat::RangeError>(compat::RetainedString::fromStaticLiteral(
-                        "nijigenerate/windows/automeshbatch.d"), 412);
-                }
-                if (found->second && isApplicable(node))
-                    parts.append(std::dynamic_pointer_cast<Part>(node));
-            }
-            lockedParts = parts;
-            auto partsToLock = lockedParts;
-            for (auto part : partsToLock)
-                compat::ngRequireObject(compat::ngRequireObject(part)->textures[0])->lock();
-            compat::Slice<std::shared_ptr<Deformable>> targets;
-            // lock() may invoke user code; source map reads the current field.
-            auto currentParts = lockedParts;
-            for (auto part : currentParts)
-                if (auto deformable = std::dynamic_pointer_cast<Deformable>(part)) targets.append(deformable);
-            compat::Slice<MeshRef> meshList;
-            for (auto target : targets)
-                meshList.append(IncMesh::create(getMesh(nodeUuid(target))));
-            auto processor = viewport::vertex::ngActiveAutoMeshProcessor();
-            clearStatuses();
-            for (auto target : targets) setStatus(nodeUuid(target), Status::Waiting);
-            activeProcessor = processor;
-            auto self = shared_from_this();
-            auto thread = std::allocate_shared<ProcessingThread>(
-                nicxlive::core::d_runtime::SourceAllocator<ProcessingThread>{});
-            processingThread = thread;
-            thread->running.store(true, std::memory_order_release);
-            try {
-                thread->worker = std::thread([self, thread, targets, meshList, processor] {
-                    try {
-                        core::thread_context::ManagedThreadScope managedThread;
-                        utils::crashdump::installNativeCrashDumpThreadHandler();
-                        self->runBatch(targets, meshList, processor);
-                    } catch (...) { thread->failure = std::current_exception(); }
-                    thread->running.store(false, std::memory_order_release);
-                });
-            } catch (const std::system_error&) {
-                thread->running.store(false, std::memory_order_release);
-                compat::ngOnThreadError(compat::RetainedString::fromStaticLiteral("Error creating thread"));
-            } catch (...) {
-                // A failed start leaves an unstarted handle, not a running worker.
-                thread->running.store(false, std::memory_order_release);
-                throw;
-            }
-        } else { synchronizedMutex(gcMutex, [&] { canceled = true; }); }
+            try { startBatch(); }
+            catch (...) { finishBatch(std::current_exception()); }
+        } else canceled = true;
     }
     ImGui::EndChild(); ImGui::EndGroup(); ImGui::SameLine(0, gap); ImGui::BeginGroup();
     ngDummy({width, (height - preview) / 2});
@@ -548,7 +556,7 @@ void AutoMeshBatchWindow::onUpdate() {
     ngDummy({-192, 0}); ImGui::SameLine(0, 0);
     if (ngButtonColored(core::translation::ngTranslateCString("Cancel").data(), {96, 24})) {
         if (isProcessing()) {
-            synchronizedMutex(gcMutex, [&] { canceled = true; });
+            canceled = true;
             closeAfterProcessing = true;
         }
         else { canceled = true; close(); }
@@ -562,7 +570,7 @@ void AutoMeshBatchWindow::onUpdate() {
 }
 void AutoMeshBatchWindow::close() {
     if (processingThread) {
-        synchronizedMutex(gcMutex, [&] { canceled = true; });
+        canceled = true;
         closeAfterProcessing = true;
         return;
     }

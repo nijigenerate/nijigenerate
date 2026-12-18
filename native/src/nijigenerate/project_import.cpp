@@ -323,18 +323,56 @@ void incExportINP(compat::RetainedStringSlice file) {
     windows::base::incPushWindow(windows::base::ngCreateWindow<windows::inpexport::ExportWindow>(
         compat::RetainedString(std::move(path))));
 }
+namespace {
+void enqueueRebleed(std::weak_ptr<Puppet> owner, std::size_t index, std::size_t count) {
+    if (index == count) {
+        core::tasks::ngSetStatus(ngTranslate("Texture bleeding completed."));
+        return;
+    }
+    const auto puppet = owner.lock();
+    if (!puppet || puppet != incActivePuppet() || puppet->textureSlots.size() != count) return;
+    const std::weak_ptr<Texture> target = puppet->textureSlots[index];
+    const auto currentTexture = [owner, target, index, count]() -> std::shared_ptr<Texture> {
+        const auto current = owner.lock();
+        if (!current || current != incActivePuppet() || current->textureSlots.size() != count) return {};
+        auto texture = target.lock();
+        if (texture != current->textureSlots[index]) return {};
+        return texture;
+    };
+
+    // Only the detached pixels cross onto the worker. GPU access stays on the UI thread.
+    auto pixels = std::make_shared<nicxlive::core::ShallowTexture>();
+    auto original = std::make_shared<nicxlive::core::ShallowTextureBytes>();
+    core::tasks::ngTaskAddSource(compat::RetainedString::fromStaticLiteral("Rebleed"),
+        [pixels] {
+            if (!pixels->data.empty()) core::colorbleed::incColorBleedPixels(pixels.get());
+        },
+        [currentTexture, index, count, pixels, original] {
+            const auto texture = currentTexture();
+            if (!texture) return;
+            core::tasks::ngTaskStatusSource(compat::RetainedString::fromStaticLiteral("Bleeding textures..."));
+            core::tasks::ngTaskProgress(static_cast<float>(index) / static_cast<float>(count));
+            pixels->width = texture->width();
+            pixels->height = texture->height();
+            const auto source = texture->getSourceTextureData();
+            if (pixels->width <= 0 || pixels->height <= 0 ||
+                source.size() != static_cast<std::size_t>(pixels->width) * pixels->height * 4)
+                throw std::runtime_error("Texture bleeding requires a valid RGBA image");
+            original->assign(source.begin(), source.end());
+            pixels->data.assign(source.begin(), source.end());
+        },
+        [currentTexture, owner, index, count, pixels, original] {
+            const auto texture = currentTexture();
+            if (!texture || texture->width() != pixels->width || texture->height() != pixels->height) return;
+            const auto current = texture->getSourceTextureData();
+            if (!std::equal(current.begin(), current.end(), original->begin(), original->end())) return;
+            texture->setData(static_cast<const nicxlive::core::SourceTextureBytes&>(pixels->data));
+            enqueueRebleed(owner, index + 1, count);
+        });
+}
+}
 void incRebleedTextures() {
-    core::tasks::ngTaskAddSource(compat::RetainedString::fromStaticLiteral("Rebleed"), [] {
-        core::tasks::ngTaskStatusSource(compat::RetainedString::fromStaticLiteral("Bleeding textures..."));
-        const auto slots = compat::ngRequireObject(compat::ngRequireObject(incActiveProject())->puppet)->textureSlots;
-        for (std::size_t i = 0; i < slots.size(); ++i) {
-            auto texture = slots[i];
-            core::tasks::ngTaskProgress(static_cast<float>(i)
-                / compat::ngRequireObject(compat::ngRequireObject(incActiveProject())->puppet)->textureSlots.size());
-            core::tasks::ngTaskYield();
-            core::colorbleed::incColorBleedPixels(texture);
-        }
-    });
-    core::tasks::ngSetStatus(ngTranslate("Texture bleeding completed."));
+    const auto puppet = compat::ngRequireObject(incActivePuppet());
+    enqueueRebleed(puppet, 0, puppet->textureSlots.size());
 }
 }

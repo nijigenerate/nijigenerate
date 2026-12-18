@@ -3,6 +3,7 @@
 #include "nijigenerate/widgets/label.hpp"
 #include "nijigenerate/widgets/window.hpp"
 #include "nijigenerate/core/tasks.hpp"
+#include "nijigenerate/core/translation.hpp"
 #include "nijigenerate/core/window_theme.hpp"
 
 #include <imgui.h>
@@ -43,6 +44,8 @@ void ngStatusbar() {
                 }
                 const auto taskStatus = core::tasks::ngTaskGetStatusSource();
                 ngText(compat::RetainedStringSlice(taskStatus));
+                if (ImGui::SmallButton(core::translation::ngTranslateCString("Cancel").data()))
+                    core::tasks::ngTaskRequestCancel();
                 if (!core::tasks::ngGetStatus().empty()) {
                     ImGui::Spacing();
                     ImGui::Separator();

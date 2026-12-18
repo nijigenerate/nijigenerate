@@ -10,6 +10,7 @@
 #include <compat/phobos_string_hash.hpp>
 #include <compat/object_metadata.hpp>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <array>
 #include <optional>
@@ -64,8 +65,9 @@ class AutoRigPanel : public Panel, public std::enable_shared_from_this<AutoRigPa
     };
     DraftMap<ContextDraft> contextDrafts;
     std::shared_ptr<detail::AutoRigWorker> worker;
-    bool reclaimSessionMemory = false;
     std::shared_ptr<::nijigenerate::autorig::workflow::AutoRigWorkflowRun> activeRun;
+    std::weak_ptr<::nijigenerate::autorig::workflow::AutoRigWorkflowRun> failedWorkerRun;
+    compat::RetainedStringSlice workerError;
     std::uint32_t controlledRoot = 0;
     bool previousDriversEnabled = false;
     compat::RetainedStringSlice lastError;
@@ -113,8 +115,9 @@ class AutoRigPanel : public Panel, public std::enable_shared_from_this<AutoRigPa
     DraftMap<WorkflowOptionsDraft> workflowOptionsDrafts;
     std::shared_ptr<::nijigenerate::autorig::workflow::AutoRigWorkflowManager> workflowManager();
     void finishWorker();
+    void releaseWorker(std::exception_ptr failure);
     void restoreDriverState();
-    void startRun(std::shared_ptr<::nijigenerate::autorig::workflow::AutoRigWorkflowRun> run,
+    bool startRun(std::shared_ptr<::nijigenerate::autorig::workflow::AutoRigWorkflowRun> run,
         compat::RetainedStringSlice stepId = {}, bool force = true,
         std::optional<::nijigenerate::autorig::framework::AutoRigScopedPlan> scopedPlan = {},
         ::nijigenerate::autorig::framework::Text taskId = {});

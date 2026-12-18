@@ -270,19 +270,7 @@ SourceHTTPListener SourceHTTPEventRuntime::listen(compat::RetainedString address
             if (isMaybeIPAddress(addressText)) {
                 resolved = windowsAddress(windowsHostName(addressText), true, port);
             } else {
-                // Selected WinAPI DNS calls GetAddrInfoW synchronously and
-                // invokes its real callback before lookupHost returns.
-                RequestTask::current().await([&](auto done) {
-                    std::wstring name;
-                    try { name = windowsHostName(addressText); }
-                    catch (const compat::UTFException&) {
-                        // The selected driver returns an invalid lookup handle
-                        // here without invoking the supplied completion.
-                        return;
-                    }
-                    resolved = windowsAddress(name, false, port);
-                    done(Error{});
-                });
+                resolved = windowsAddress(windowsHostName(addressText), false, port);
             }
 #else
             auto flags = Tcp::resolver::numeric_service;
@@ -291,22 +279,12 @@ SourceHTTPListener SourceHTTPEventRuntime::listen(compat::RetainedString address
                 flags |= Tcp::resolver::numeric_host;
                 addresses = resolver.resolve(addressText, std::to_string(port), flags);
             } else {
-                auto result = std::make_shared<Tcp::resolver::results_type>();
 #if defined(__linux__)
                 // Selected Eventcore passes null hints for AF_UNSPEC. glibc's
                 // null-hints defaults include these flags; Asio passes hints.
                 flags |= Tcp::resolver::address_configured | Tcp::resolver::v4_mapped;
 #endif
-                RequestTask::current().await([&](auto done) {
-                    const auto cancellation = asio::get_associated_cancellation_slot(done);
-                    resolver.async_resolve(addressText, std::to_string(port), flags,
-                        asio::bind_cancellation_slot(cancellation,
-                        [result, done = std::move(done)](Error error, Tcp::resolver::results_type found) {
-                            if (!error) *result = std::move(found);
-                            done(Error{});
-                        }));
-                });
-                addresses = std::move(*result);
+                addresses = resolver.resolve(addressText, std::to_string(port), flags);
             }
             if (!addresses.empty()) resolved = addresses.begin()->endpoint();
 #endif
@@ -321,7 +299,7 @@ SourceHTTPListener SourceHTTPEventRuntime::listen(compat::RetainedString address
             candidate->socket_.set_option(asio::socket_base::reuse_address(true));
             candidate->socket_.bind(endpoint);
             candidate->socket_.listen(backlogSize());
-            candidate->acceptNext(true);
+            candidate->acceptNext();
             if (!port) candidate->bindPort_ = candidate->socket_.local_endpoint().port();
             if (candidate->log_) candidate->log_(SourceHTTPListenEvent::listening,
                 candidate->bindAddress_.view(), candidate->bindPort_);
@@ -352,32 +330,28 @@ SourceHTTPListener SourceHTTPEventRuntime::listen(compat::RetainedString address
         "Failed to listen for incoming HTTP connections on any of the supplied interfaces."),
         literal("vibe/http/server.d"), 1967);
     const auto id = nextHostID_++;
-    server->hosts_.append({id, std::move(handler), port});
+    {
+        const std::lock_guard lock(server->hostsMutex_);
+        server->hosts_.append({id, std::move(handler), port});
+    }
     return SourceHTTPListener(compat::Slice<std::size_t>{id});
 }
 
-void SourceHTTPServerContext::acceptNext(bool initial) {
-#ifndef _WIN32
-    if (initial) {
-        // Selected POSIX waitForConnections calls onAccept once immediately,
-        // before listenTCP returns and before this context has virtual hosts.
-        Error error;
-        auto socket = socket_.accept(error);
-        if (!error) accept_(std::move(socket), shared_from_this());
-    }
-#else
-    (void)initial;
-#endif
+void SourceHTTPServerContext::acceptNext() {
     const auto operation = std::make_shared<PendingAccept>();
     operation->receiver = shared_from_this();
     pendingAccept_ = operation;
     try {
-        socket_.async_accept(runtime_->scheduler().trackNativeCompletion(
-            [operation](boost::system::error_code error, Tcp::socket socket) {
+        socket_.async_accept(operation->socket, runtime_->scheduler().trackNativeCompletion(
+            [operation](boost::system::error_code error) {
                 const auto self = std::exchange(operation->receiver, {});
                 if (!self) return; // The real listening operation was closed/cancelled.
                 if (self->pendingAccept_ == operation) self->pendingAccept_.reset();
-                if (!error) self->accept_(std::move(socket), self);
+                if (!error) {
+                    self->runtime_->scheduler().start(operation->task, [operation, self] {
+                        self->accept_(std::move(operation->socket), self);
+                    });
+                }
                 if (self->socket_.is_open()) self->acceptNext();
             }));
     } catch (...) {
@@ -395,6 +369,7 @@ void SourceHTTPServerContext::closeListener() {
 }
 
 SourceHTTPRequestHandler SourceHTTPServerContext::defaultRequestHandler() const {
+    const std::lock_guard lock(hostsMutex_);
     if (hosts_.empty()) return {};
     return hosts_[0].handler;
 }
@@ -409,6 +384,7 @@ SourceHTTPRequestHandler SourceHTTPServerContext::selectRequestHandler(std::stri
         rawHost.remove_prefix(2);
         if (rawHost.starts_with(':')) port = urlPort(rawHost.substr(1));
     }
+    const std::lock_guard lock(hostsMutex_);
     const auto visited = hosts_;
     for (const auto& host : visited) {
         if (!port || port == host.settingsPort) return host.handler;
@@ -417,6 +393,7 @@ SourceHTTPRequestHandler SourceHTTPServerContext::selectRequestHandler(std::stri
 }
 
 bool SourceHTTPServerContext::removeVirtualHost(std::size_t id) {
+    const std::lock_guard lock(hostsMutex_);
     for (std::size_t i = 0; i < hosts_.size(); ++i) {
         if (hosts_[i].id != id) continue;
         const auto retained = hosts_[i];
@@ -462,7 +439,6 @@ int SourceHTTPEventRuntime::runEventLoop() {
     }
     armSourceSignalHandlers();
     running_ = true;
-    scheduler_.running(true);
     struct Cleanup {
         SourceHTTPEventRuntime& runtime;
         std::optional<bool> registeredMain;
@@ -470,7 +446,7 @@ int SourceHTTPEventRuntime::runEventLoop() {
         ~Cleanup() {
             if (exitWatch) exitWatch->cancel();
             runtime.running_ = false; runtime.exit_ = false;
-            runtime.scheduler_.running(false); runtime.scheduler_.clearExit();
+            runtime.scheduler_.clearExit();
             directSignalExit = 0;
             if (registeredMain && *registeredMain) processTermination.store(false);
         }
@@ -540,6 +516,7 @@ void SourceHTTPEventRuntime::exitEventLoop() {
 }
 
 void SourceHTTPEventRuntime::releaseThreadListeners() noexcept {
+    scheduler_.shutdown();
     if (signals_) {
         boost::system::error_code ignored;
         signals_->cancel(ignored);
@@ -554,17 +531,8 @@ void SourceHTTPEventRuntime::releaseThreadListeners() noexcept {
         server->runtime_.reset();
     }
     listeners_.clear();
-    scheduler_.shutdown();
 }
 
-SourceTaskScheduler& sourceTaskSchedulerForThread() {
-    return SourceHTTPEventRuntime::current()->scheduler();
-}
 bool sourceTaskGlobalExitRequested() noexcept { return processTermination.load(); }
 bool sourceTaskDriverExitRequested() noexcept { return directSignalExit; }
-SourceTaskScheduler& sourceTaskSchedulerFor(asio::io_context& loop) {
-    auto& scheduler = sourceTaskSchedulerForThread();
-    if (&scheduler.context() != &loop) throw std::logic_error("Task event context belongs to another thread");
-    return scheduler;
-}
 }

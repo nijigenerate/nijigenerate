@@ -1,8 +1,9 @@
 #include "auth.hpp"
 #include "auth_wait.hpp"
-#include "http_auth_time.hpp"
+#include <nijigenerate/compat/scope_exit.hpp>
 #include "task.hpp"
-#include <nijigenerate/compat/phobos_monotime.hpp>
+#include <mutex>
+#include <condition_variable>
 #include <nijigenerate/compat/phobos_stdio.hpp>
 #include <nijigenerate/compat/source_c_string.hpp>
 #include <nijigenerate/compat/detail/source_c_string_contract.hpp>
@@ -23,9 +24,7 @@
 
 namespace nijigenerate::api::mcp::auth {
 namespace {
-using Duration = compat::SourceMonoTime::Duration;
-using Clock = http_transport::detail::SourceAuthClock;
-thread_local Duration approvalTimeout{std::chrono::seconds(120)};
+constexpr auto approvalTimeout = std::chrono::seconds(120);
 template<class Format, class... Args> void authLog(Format&& format, Args&&... args) {
 #if defined(MCP_LOG) || defined(NIJIGENERATE_MCP_LOG)
     using namespace core::translation;
@@ -43,7 +42,16 @@ template<class Format, class... Args> void authLog(Format&& format, Args&&... ar
 #endif
 }
 struct ApprovalState {
+    std::mutex mutex;
+    std::condition_variable_any changed;
     compat::RetainedStringSlice decision;
+    void decide(compat::RetainedStringSlice value) {
+        {
+            std::lock_guard lock(mutex);
+            decision = value;
+        }
+        changed.notify_one();
+    }
     std::uint64_t popupId = 0;
 };
 compat::RetainedString retainMessage(std::string message) {
@@ -73,27 +81,29 @@ compat::RetainedStringSlice ngSimpleAuth(ApprovalRequest request) {
                 ImGui::SameLine();
                 const auto deny = ngTranslateCString(std::string_view("\xEE\x97\x8D Deny"));
                 if (widgets::ngButtonColored(deny.data())) {
-                    state->decision = compat::RetainedString::fromStaticLiteral("deny");
+                    state->decide(compat::RetainedString::fromStaticLiteral("deny"));
                     widgets::NotificationPopup::instance()->close(state->popupId);
                 }
                 ImGui::SameLine();
                 const auto approve = ngTranslateCString(std::string_view("\xEE\x99\xA8 Approve"));
                 if (widgets::ngButtonColored(approve.data())) {
-                    state->decision = compat::RetainedString::fromStaticLiteral("approve");
+                    state->decide(compat::RetainedString::fromStaticLiteral("approve"));
                     widgets::NotificationPopup::instance()->close(state->popupId);
                 }
             }), 120);
     }));
-    authLog("[MCP/auth] wait for close");
-    const auto deadline = Clock::now() + approvalTimeout;
-    while (Clock::now() < deadline) {
-        if (!state->decision.empty()) break;
-        http_transport::ngSleep(std::chrono::milliseconds(200));
-    }
-    task::ngRunInMainThread(task::Action([state] {
-        widgets::NotificationPopup::instance()->close(state->popupId);
-    }));
+    compat::ngRunWithScopeExit([&] {
+        authLog("[MCP/auth] wait for close");
+        std::unique_lock lock(state->mutex);
+        state->changed.wait_for(lock, http_transport::ngRequestStopToken(), approvalTimeout,
+            [&] { return !state->decision.empty(); });
+    }, [&] {
+        task::ngRunInMainThread(task::Action([state] {
+            widgets::NotificationPopup::instance()->close(state->popupId);
+        }));
+    });
     authLog("[MCP/auth] auth done");
+    std::lock_guard lock(state->mutex);
     return state->decision;
 }
 }

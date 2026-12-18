@@ -4,7 +4,6 @@
 // Eventcore socket read/write state: Copyright (c) 2016-2018 Sönke Ludwig.
 // MIT license; full text is retained in port/licenses/mcp-http-transport.txt.
 
-#include <nijigenerate/core/tasks.hpp>
 #include <nijigenerate/compat/throwable.hpp>
 #include <nijigenerate/compat/scope_exit.hpp>
 #include "http_request_url.hpp"
@@ -14,7 +13,6 @@
 #include "http_task_runtime.hpp"
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
-#include <boost/context/detail/exception.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <chrono>
@@ -128,10 +126,11 @@ class SourceResponseHeaders {
     }
 public:
     bool contains(http::field field) const { return fields_.find(name(field)) != nullptr; }
-    void set(http::field field, std::string_view value) {
-        fields_.setFirst(compat::RetainedString(std::string(name(field))),
+    void set(std::string_view key, std::string_view value) {
+        fields_.setFirst(compat::RetainedString(std::string(key)),
             compat::RetainedString(std::string(value)));
     }
+    void set(http::field field, std::string_view value) { set(name(field), value); }
     void erase(http::field field) {
         SourceHTTPHeaders remaining;
         bool removed = false;
@@ -527,7 +526,6 @@ public:
     SourceRequestHeader request;
     std::string body;
     RequestUrl url;
-    std::shared_ptr<RequestTask> task;
     unsigned status = 200;
     SourceResponseHeaders headers;
     bool streaming = false;
@@ -738,10 +736,6 @@ public:
         }
     }
     void close() {
-        // End the actual connection's reverse ownership only at close. The
-        // local owner and real completion callbacks retain the executing task
-        // through cancellation/notification; no live callback is made weak.
-        const auto closingTask = std::exchange(task, {});
         socketState_ = SocketState::closed;
 #ifdef _WIN32
         if (!windowsSocketReleased_) {
@@ -763,8 +757,6 @@ public:
         Error ignored;
         socket.cancel(ignored); socket.shutdown(Tcp::socket::shutdown_both, ignored); socket.close(ignored);
 #endif
-        // The active handler retains its own bytes until socket cancellation completes.
-        if (closingTask) closingTask->cancelTimer();
     }
 };
 } // namespace nijigenerate::api::mcp::http_transport::detail

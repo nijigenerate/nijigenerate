@@ -20,6 +20,8 @@
 #include <compat/source_allocator.hpp>
 #include <nijigenerate/compat/out_of_memory_error.hpp>
 #include <atomic>
+#include <chrono>
+#include <exception>
 #include <array>
 #include <thread>
 #include <algorithm>
@@ -57,11 +59,14 @@ template<class Operation> auto allocateBytes(Operation operation) {
 struct Job {
     std::jthread worker;
     std::shared_ptr<AutoMeshProgressState> progress;
-    std::atomic<bool> workerExited{false};
-};
-struct PublishWorkerExit {
-    std::shared_ptr<Job> job;
-    ~PublishWorkerExit() noexcept { job->workerExited.store(true,std::memory_order_release); }
+    std::shared_ptr<AutoMeshApplyEnvironment> environment;
+    std::shared_ptr<AutoMeshApplyResult> result;
+    Result fallback;
+    std::uint64_t popupId{};
+    std::exception_ptr workerFailure;
+    std::exception_ptr applyFailure;
+    std::atomic<bool> discardPending{false};
+    std::atomic<bool> deliveryFailed{false};
 };
 std::vector<std::shared_ptr<Job>> jobs;
 bool shuttingDown=false;
@@ -73,9 +78,38 @@ template<class... Args> String format(std::string_view pattern,Args&&...values) 
 template<std::size_t N> String tr(const char (&text)[N]) {
     return core::translation::ngTranslateRetained(String::fromStaticLiteral(text));
 }
-void retire(const std::shared_ptr<Job>& job) {
+Result jobResult(const std::shared_ptr<Job>& job) {
+    try {
+        job->environment->closeActionGroup();
+        if(job->workerFailure) std::rethrow_exception(job->workerFailure);
+        if(job->applyFailure) std::rethrow_exception(job->applyFailure);
+        const auto error=job->environment->currentApplyError();
+        if(!error.empty()) return CommandResult::opCall(false,error.retainedString());
+        if(job->progress->canceled())
+            return CommandResult::opCall(false,String::fromStaticLiteral("AutoMesh canceled"));
+        if(job->environment->appliedCount()==0) return CommandResult::opCall(false,
+            String::fromStaticLiteral("AutoMesh generated no applicable meshes"));
+        return CommandResult::opCall(true);
+    } catch(const core::processing::Canceled&) {
+        return CommandResult::opCall(false,String::fromStaticLiteral("AutoMesh canceled"));
+    } catch(const compat::Throwable& error) {
+        return CommandResult::opCall(false,error.msg);
+    } catch(const std::exception& error) {
+        return CommandResult::opCall(false,String(error.what()));
+    } catch(...) {
+        return job->fallback;
+    }
+}
+void finishJob(std::shared_ptr<Job> job) {
     if(job->worker.joinable()) job->worker.join();
     std::erase(jobs,job);
+    widgets::NotificationPopup::instance()->close(job->popupId);
+    try {
+        job->result->complete(jobResult(job));
+    } catch(...) {
+        // The fallback is allocated before launch, including for errors while formatting a failure.
+        job->result->complete(job->fallback);
+    }
 }
 }
 namespace detail {
@@ -115,10 +149,13 @@ Result runApply(std::shared_ptr<Command> self,std::shared_ptr<Context> context,
         const auto input=alpha::getAlphaInput(target);
         (*inputs)[id]=input;
     }
-    auto result=create<AutoMeshApplyResult>();
-    auto progress=create<AutoMeshProgressState>(targets.size(),parentCanceled);
+    auto job=create<Job>();
+    auto result=job->result=create<AutoMeshApplyResult>();
+    job->environment=create<AutoMeshApplyEnvironment>();
+    job->fallback=CommandResult::opCall(false,String::fromStaticLiteral("AutoMesh worker failed"));
+    auto progress=job->progress=create<AutoMeshProgressState>(targets.size(),parentCanceled);
     auto name=chosen->displayName();
-    const auto popupId=widgets::NotificationPopup::instance()->popup([progress,name](ImGuiIO*) {
+    job->popupId=widgets::NotificationPopup::instance()->popup([progress,name](ImGuiIO*) {
         std::size_t done,total; compat::RetainedStringSlice current; bool canceled;
         progress->snapshot(done,total,current,canceled);
         const float ratio=total>0?static_cast<float>(done)/static_cast<float>(total):0.f;
@@ -135,51 +172,53 @@ Result runApply(std::shared_ptr<Command> self,std::shared_ptr<Context> context,
         else if(widgets::ngButtonColored(core::translation::ngTranslateCString("Cancel").data(),ImVec2(96,24)))
             progress->requestCancel();
     },-1.f);
-    auto job=create<Job>(); job->progress=progress;
-    allocateBytes([&] { jobs.push_back(job); });
     try {
-        job->worker=std::jthread([job,chosen,targets,meshes,inputs,result,progress,popupId] {
-            core::thread_context::ManagedThreadScope threadScope;
-            const PublishWorkerExit publishExit{job};
-            utils::crashdump::installNativeCrashDumpThreadHandler();
-            String workerError;
-            auto environment=create<AutoMeshApplyEnvironment>();
-            Processor::Callback callback=[environment,progress](Target target,Mesh value) {
-                core::processing::ngCheckpoint();
-                if(!value) {
-                    progress->beginTarget(String(compat::ngRequireObject(target)->getName()));
-                    return true;
-                }
-                ngMcpEnqueueAction(Action([environment,progress,target,value] {
-                    if(!environment->currentApplyError().empty()) return;
-                    compat::ngRunWithScopeExit([&] {
-                        if(progress->canceled()) return;
-                        if(value->vertices.empty()) {
-                            environment->recordApplyError(format(tr("AutoMesh generated empty mesh for %s").view(),
-                                compat::ngRequireObject(target)->getName()));
-                            return;
-                        }
-                        const auto drawable=std::dynamic_pointer_cast<nicxlive::core::nodes::Drawable>(target);
-                        if(drawable && value->vertices.size()<3) {
-                            environment->recordApplyError(format(tr("AutoMesh generated too few drawable vertices for %s").view(),
-                                compat::ngRequireObject(target)->getName()));
-                            return;
-                        }
-                        String message;
-                        environment->ensureActionGroupOpen();
-                        if(drawable) {
-                            if(!ngApplyDrawableMeshFromCommand(drawable,value,message)) {
-                                environment->recordApplyError(message); return;
-                            }
-                        } else if(!ngApplyDeformableVerticesFromCommand(target,mesh::ngMeshPositions(value),message)) {
-                            environment->recordApplyError(message); return;
-                        }
-                        environment->incrementApplied();
-                    }, [&] { progress->completeTarget(); });
-                }));
-                return true;
-            };
+        allocateBytes([&] { jobs.push_back(job); });
+        job->worker=std::jthread([job,chosen,targets,meshes,inputs,progress] {
             try {
+                core::thread_context::ManagedThreadScope threadScope;
+                utils::crashdump::installNativeCrashDumpThreadHandler();
+                const auto environment=job->environment;
+                Processor::Callback callback=[job,environment,progress](Target target,Mesh value) {
+                    core::processing::ngCheckpoint();
+                    if(!value) {
+                        progress->beginTarget(String(compat::ngRequireObject(target)->getName()));
+                        return true;
+                    }
+                    ngMcpEnqueueAction(Action([job,environment,progress,target,value] {
+                        if(job->discardPending.load(std::memory_order_acquire) || job->applyFailure) return;
+                        try {
+                            if(!environment->currentApplyError().empty()) return;
+                            compat::ngRunWithScopeExit([&] {
+                                if(progress->canceled()) return;
+                                if(value->vertices.empty()) {
+                                    environment->recordApplyError(format(tr("AutoMesh generated empty mesh for %s").view(),
+                                        compat::ngRequireObject(target)->getName()));
+                                    return;
+                                }
+                                const auto drawable=std::dynamic_pointer_cast<nicxlive::core::nodes::Drawable>(target);
+                                if(drawable && value->vertices.size()<3) {
+                                    environment->recordApplyError(format(tr("AutoMesh generated too few drawable vertices for %s").view(),
+                                        compat::ngRequireObject(target)->getName()));
+                                    return;
+                                }
+                                String message;
+                                environment->ensureActionGroupOpen();
+                                if(drawable) {
+                                    if(!ngApplyDrawableMeshFromCommand(drawable,value,message)) {
+                                        environment->recordApplyError(message); return;
+                                    }
+                                } else if(!ngApplyDeformableVerticesFromCommand(target,mesh::ngMeshPositions(value),message)) {
+                                    environment->recordApplyError(message); return;
+                                }
+                                environment->incrementApplied();
+                            }, [&] { progress->completeTarget(); });
+                        } catch(...) {
+                            job->applyFailure=std::current_exception();
+                        }
+                    }));
+                    return true;
+                };
                 const core::processing::CancellationScope cancellation([progress] { return progress->canceled(); });
                 core::processing::ngCheckpoint();
                 alpha::setAutoMeshAlphaInputCache(inputs.get());
@@ -188,52 +227,49 @@ Result runApply(std::shared_ptr<Command> self,std::shared_ptr<Context> context,
                     chosen->autoMesh(targets,backgroundMeshes,false,0,false,0,callback);
                     core::processing::ngCheckpoint();
                 }, [&] { alpha::clearAutoMeshAlphaInputCache(inputs.get()); });
-            } catch(const core::processing::Canceled&) {
-                progress->requestCancel();
-            } catch(const compat::Throwable& error) {
-                workerError=error.msg;
-            } catch(const std::exception& error) {
-                workerError=String(error.what());
+            } catch(...) {
+                job->workerFailure=std::current_exception();
+                job->discardPending.store(true,std::memory_order_release);
             }
-            ngMcpEnqueueAction(Action([job,result,progress,popupId,environment,workerError] {
-                compat::ngRunWithScopeExit([&] {
-                    compat::ngRunWithScopeExit([&] {
-                        environment->closeActionGroup();
-                        const auto error=environment->currentApplyError();
-                        if(!workerError.empty()) result->complete(CommandResult::opCall(false,workerError));
-                        else if(!error.empty()) result->complete(CommandResult::opCall(false,error.retainedString()));
-                        else if(progress->canceled())
-                            result->complete(CommandResult::opCall(false,String::fromStaticLiteral("AutoMesh canceled")));
-                        else if(environment->appliedCount()==0) result->complete(CommandResult::opCall(false,
-                            String::fromStaticLiteral("AutoMesh generated no applicable meshes")));
-                        else result->complete(CommandResult::opCall(true));
-                    }, [&] { widgets::NotificationPopup::instance()->close(popupId); });
-                }, [&] { retire(job); });
-            }));
+            try {
+                ngMcpEnqueueAction(Action([job] { finishJob(job); }));
+            } catch(...) {
+                // Wake synchronous callers even if the UI queue cannot allocate its last item.
+                job->workerFailure=std::current_exception();
+                job->discardPending.store(true,std::memory_order_release);
+                job->deliveryFailed.store(true,std::memory_order_release);
+                try { job->result->complete(job->fallback); }
+                catch(...) { /* The UI retries completion after joining this worker. */ }
+            }
         });
-    } catch(...) { std::erase(jobs,job); throw; }
+    } catch(...) {
+        std::erase(jobs,job);
+        widgets::NotificationPopup::instance()->close(job->popupId);
+        throw;
+    }
     return result;
 }
+}
+void ngCollectFailedAutoMeshJobs() {
+    for(std::size_t index=0;index<jobs.size();) {
+        const auto job=jobs[index];
+        if(job->deliveryFailed.load(std::memory_order_acquire)) finishJob(job);
+        else ++index;
+    }
 }
 void ngShutdownAutoMeshJobs() {
     if(!core::thread_context::ngIsMainThread()) throw std::logic_error("AutoMesh shutdown requires UI thread");
     shuttingDown=true;
     for(const auto& job:jobs) job->progress->requestCancel();
+    std::exception_ptr failure;
     while(!jobs.empty()) {
-        api::mcp::task::ngMcpProcessQueue();
-        bool retired=false;
-        for(std::size_t index=0;index<jobs.size();) {
-            const auto job=jobs[index];
-            if(job->workerExited.load(std::memory_order_acquire)) { retire(job); retired=true; }
-            else ++index;
+        try {
+            api::mcp::task::ngMcpWaitAndProcessQueue(std::chrono::milliseconds(5));
+        } catch(...) {
+            if(!failure) failure=std::current_exception();
         }
-        // A released terminal publication means the worker has already queued
-        // its final action. Drain it even when the native job list became empty.
-        // If an earlier queue failure discarded that closure, only join/retire;
-        // do not invent/replay application or Undo callbacks.
-        if(retired) api::mcp::task::ngMcpProcessQueue();
-        // UI completions retire their workers only after all earlier apply actions.
-        if(!jobs.empty()) std::this_thread::yield();
+        ngCollectFailedAutoMeshJobs();
     }
+    if(failure) std::rethrow_exception(failure);
 }
 }

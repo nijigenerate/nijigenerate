@@ -1,45 +1,24 @@
 #include "task.hpp"
-#include <nijigenerate/compat/slice.hpp>
-#include <nijigenerate/compat/native_access_fault.hpp>
-#include <compat/source_mutex.hpp>
-#include <compat/source_condition.hpp>
 
+#include <exception>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace nijigenerate::api::mcp::task {
-namespace detail {
-std::shared_ptr<SourceMutex> ngCreateSourceMutex() {
-    return std::allocate_shared<SourceMutex>(nicxlive::core::d_runtime::SourceAllocator<SourceMutex>{});
-}
-std::shared_ptr<SourceCondition> ngCreateSourceCondition(std::shared_ptr<SourceMutex> mutex) {
-    return std::allocate_shared<SourceCondition>(
-        nicxlive::core::d_runtime::SourceAllocator<SourceCondition>{},std::move(mutex));
-}
-void ngLockSourceMonitor(const std::shared_ptr<SourceMutex>& mutex) {
-    compat::ngRequireObject(mutex)->lock_nothrow();
-}
-void ngUnlockSourceMonitor(const std::shared_ptr<SourceMutex>& mutex) {
-    compat::ngRequireObject(mutex)->unlock_nothrow();
-}
-void ngNotifySourceCondition(const std::shared_ptr<SourceCondition>& condition) {
-    compat::ngRequireObject(condition)->notify();
-}
-void ngWaitSourceCondition(const std::shared_ptr<SourceCondition>& condition) {
-    compat::ngRequireObject(condition)->wait();
-}
-}
 namespace {
-struct EnqueuedCommand { Action action; };
-compat::Slice<EnqueuedCommand> queue;
-std::shared_ptr<detail::SourceMutex> queueMutex;
-std::mutex initializationMutex;
-thread_local bool externalCommandsBlocked = false;
+struct MainThreadQueue {
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::vector<Action> pending;
+};
 
-std::shared_ptr<detail::SourceMutex> currentMutex() {
-    const std::lock_guard lock(initializationMutex);
-    return queueMutex;
+MainThreadQueue& mainQueue() {
+    static MainThreadQueue queue;
+    return queue;
 }
+
+thread_local bool externalCommandsBlocked = false;
 } // namespace
 
 void ngMcpSetExternalCommandsBlocked(bool blocked) {
@@ -51,34 +30,43 @@ bool ngMcpExternalCommandsBlocked() {
 }
 
 void ngMcpInitTask() {
-    const std::lock_guard lock(initializationMutex);
-    if (!queueMutex) queueMutex = detail::ngCreateSourceMutex();
+    (void)mainQueue();
 }
 
 void ngMcpEnqueueAction(Action action) {
-    auto mutex = currentMutex();
-    if (!mutex) {
-        ngMcpInitTask();
-        mutex = currentMutex();
+    auto& queue = mainQueue();
+    {
+        const std::lock_guard lock(queue.mutex);
+        queue.pending.push_back(std::move(action));
     }
-    detail::withSourceMonitor(mutex, [&] {
-        queue.append(EnqueuedCommand{std::move(action)});
-    });
+    queue.ready.notify_one();
 }
 
 void ngMcpProcessQueue() {
-    auto mutex = currentMutex();
-    if (!mutex) return;
-    compat::Slice<EnqueuedCommand> items;
-    detail::withSourceMonitor(mutex, [&] {
-        if (queue.empty()) return;
-        items = queue;
-        queue.clear();
-    });
-    // Detached work runs without the queue lock, including reentrant dispatch.
-    for (auto item : items) {
-        if (item.action) item.action();
+    ngMcpWaitAndProcessQueue(std::chrono::milliseconds::zero());
+}
+
+void ngMcpWaitAndProcessQueue(std::chrono::milliseconds timeout, QueueFailureHandler onFailure) {
+    auto& queue = mainQueue();
+    std::vector<Action> items;
+    {
+        std::unique_lock lock(queue.mutex);
+        if (timeout > std::chrono::milliseconds::zero()) {
+            queue.ready.wait_for(lock, timeout, [&] { return !queue.pending.empty(); });
+        }
+        items.swap(queue.pending);
     }
+    // Never let a failing fire-and-forget callback strand later synchronous callers.
+    std::exception_ptr failure;
+    for (const auto& action : items) {
+        try {
+            if (action) action();
+        } catch (...) {
+            if (onFailure) onFailure(std::current_exception());
+            else if (!failure) failure = std::current_exception();
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
 }
 
 } // namespace nijigenerate::api::mcp::task

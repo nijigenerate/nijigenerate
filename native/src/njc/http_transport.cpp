@@ -19,6 +19,7 @@
 #include <compat/object_metadata.hpp>
 #include <compat/source_allocator.hpp>
 #include <nijigenerate/compat/out_of_memory_error.hpp>
+#include <boost/beast/core/string.hpp>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -304,7 +305,26 @@ Value parseJson(std::string_view text) {
     // Default parseJSON intentionally accepts trailing input; strictParsing is not set.
     return reader.parseRoot();
 }
-Value parseJsonResponse(std::string_view raw) {
+std::string readSessionId(std::string_view header) {
+    std::string_view id;
+    for (auto end = header.find("\r\n"); end != std::string_view::npos; end = header.find("\r\n")) {
+        header.remove_prefix(end + 2);
+        const auto line = header.substr(0, header.find("\r\n"));
+        const auto colon = line.find(':');
+        if (colon == std::string_view::npos ||
+            !boost::beast::iequals({line.data(), colon}, "Mcp-Session-Id")) continue;
+        const auto value = strip(line.substr(colon + 1));
+        // Only a single, visible ASCII value can be copied into the next request.
+        if (!id.empty() || value.empty() || !std::all_of(value.begin(), value.end(),
+                [](unsigned char byte) { return byte >= 0x21 && byte <= 0x7e; })) {
+            throw HttpTransportException(RetainedString::fromStaticLiteral("invalid MCP session ID"));
+        }
+        id = value;
+    }
+    // Older servers do not issue session IDs.
+    return allocateMemory([&] { return std::string(id); });
+}
+Value parseJsonResponse(std::string_view raw, std::string* initializedSession) {
     const auto separator = raw.find("\r\n\r\n");
     enforce(separator != std::string_view::npos, "invalid HTTP response", 68);
     const auto header = raw.substr(0, separator);
@@ -318,7 +338,12 @@ Value parseJsonResponse(std::string_view raw) {
     std::string decoded;
     if (chunked(header)) { decoded = decodeChunked(body); body = decoded; }
     if (strip(body).empty()) return parseJson(R"({"jsonrpc":"2.0","result":null})");
-    return parseJson(body);
+    auto response = parseJson(body);
+    if (initializedSession && response.is_object() && response.as_object().if_contains("result") &&
+        !response.as_object().if_contains("error")) {
+        *initializedSession = readSessionId(header);
+    }
+    return response;
 }
 } // namespace
 
@@ -359,15 +384,18 @@ std::string HttpTransport::buildRequest(config::Text body) const {
             "\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: " +
             std::to_string(body.size()) + "\r\nConnection: close\r\n";
         if (endpoint.bearer.size()) request += "Authorization: Bearer " + std::string(endpoint.bearer.view()) + "\r\n";
+        request += "User-Agent: njc/0.1.0\r\n";
+        if (!sessionId.empty()) request += "Mcp-Session-Id: " + sessionId + "\r\n";
         request += "\r\n";
         request += body.view();
         return request;
     });
 }
-Value HttpTransport::postJson(config::Text body) {
+Value HttpTransport::postJson(config::Text body, bool initializing) {
+    if (initializing) sessionId.clear();
     auto socket = std::allocate_shared<Socket>(nicxlive::core::d_runtime::SourceAllocator<Socket>{});
     connect(*socket, endpoint);
     sendAll(*socket, buildRequest(body));
-    return parseJsonResponse(readAll(*socket));
+    return parseJsonResponse(readAll(*socket), initializing ? &sessionId : nullptr);
 }
 } // namespace njc::http_transport
