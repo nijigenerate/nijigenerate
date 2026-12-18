@@ -112,6 +112,35 @@ void testAsyncDerivedUpdateRegistry() {
     registryOwner->redo();
     require(registryToken.canceled() && registryOwner->asyncToken().active(),
         RetainedString::fromStaticLiteral("redo must issue a fresh async token without reactivating the canceled generation"));
+    // A UI frame can separate registration from publication on the worker.
+    const auto workerScope = incAsyncDerivedUpdateCreateScope();
+    auto workerOrigin = origin;
+    workerOrigin.projectScope = workerScope;
+    const auto workerRun = incAsyncDerivedUpdateBeginRun(workerOrigin);
+    incAsyncDerivedUpdateUpdate();
+    AsyncDerivedUpdateWorkHandle workerWork;
+    const Vec3* publishedOutline = nullptr;
+    std::jthread([&] {
+        auto update = desc;
+        update.key.scopeId = workerScope.id;
+        update.visual.outlineWorld = AsyncDerivedUpdateOutline(producerOutline.duplicate());
+        publishedOutline = update.visual.outlineWorld.data();
+        const auto handle = incAsyncDerivedUpdateTrackTarget(workerRun, std::move(update));
+        incAsyncDerivedUpdateSetOwnerToken(workerRun, registryOwner->asyncToken());
+        workerWork = incAsyncDerivedUpdateQueue(handle);
+        incAsyncDerivedUpdateStart(workerWork);
+    }).join();
+    auto updates = incAsyncDerivedUpdateSnapshots(workerScope, desc.visual.viewportChannel);
+    require(updates.size() == 1 && updates[0].state == AsyncDerivedUpdateState::Running
+        && updates[0].visual.outlineWorld.data() == publishedOutline,
+        RetainedString::fromStaticLiteral("the viewport must see worker progress and retain its original outline"));
+    registryOwner->rollback();
+    require(incAsyncDerivedUpdateTargetSnapshot(updates[0].target, snapshot)
+        && snapshot.state == AsyncDerivedUpdateState::Canceled,
+        RetainedString::fromStaticLiteral("the viewport must observe cancellation after the producer exits"));
+    incAsyncDerivedUpdateClearScope(workerScope);
+    require(incAsyncDerivedUpdateSnapshots(workerScope).empty() && updates[0].visual.outlineWorld[0].x == 30,
+        RetainedString::fromStaticLiteral("an in-flight frame must retain its outline after scope cleanup"));
     const std::array sourceSegments{regressionRepoRoot(), RetainedString::fromStaticLiteral("source"),
         RetainedString::fromStaticLiteral("nijigenerate"), RetainedString::fromStaticLiteral("viewport"),
         RetainedString::fromStaticLiteral("vertex"), RetainedString::fromStaticLiteral("automesh"),

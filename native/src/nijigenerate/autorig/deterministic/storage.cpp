@@ -141,7 +141,9 @@ Json RigStateStorage::snapshot(Json state, bool freshSource) {
         if (runtimeField) runtime[member.name] = framework::detail::copyJson(member.item);
         else references[member.name] = SettingsString(retain(member.name.retainedString(),member.item));
     }
-    runtime["storage_schema"] = "rig-native-state-d/2"; runtime["artifact_refs"] = references; return runtime;
+    runtime["storage_schema"] = "rig-native-state-d/2"; runtime["artifact_refs"] = references;
+    publishMetrics();
+    return runtime;
 }
 Json RigStateStorage::restore(Json state) {
     [[maybe_unused]] const auto receiverLifetime = weak_from_this().lock();
@@ -194,7 +196,16 @@ Json RigStateStorage::artifact(Json state, compat::RetainedString name) {
 }
 Json RigStateStorage::memoryInfo() {
     [[maybe_unused]] const auto receiverLifetime = weak_from_this().lock();
-    std::lock_guard lock(mutex_); std::uint64_t jsonBytes = 0, cpuBytes = 0; SettingsJsonArray entries;
+    Json metrics;
+    {
+        std::lock_guard lock(metricsMutex_);
+        metrics = publishedMetrics_;
+    }
+    return framework::detail::copyJson(metrics);
+}
+void RigStateStorage::publishMetrics() {
+    std::uint64_t jsonBytes = 0, cpuBytes = 0;
+    SettingsJsonArray entries;
     for (const auto& [id, archived] : artifacts) {
         jsonBytes += archived.bytes; SettingsJsonObject entry;
         entry["id"] = SettingsString(id); entry["name"] = SettingsString(tableValue(names,id,145));
@@ -208,13 +219,16 @@ Json RigStateStorage::memoryInfo() {
     }
     SettingsJsonObject result; result["json_bytes"] = Json(jsonBytes); result["cpu_bytes"] = Json(cpuBytes);
     result["source_support_count"] = Json(static_cast<std::uint64_t>(supports.size())); result["artifacts"] = entries;
-    return result;
+    std::lock_guard lock(metricsMutex_);
+    publishedMetrics_ = std::move(result);
 }
 void RigStateStorage::dispose() {
     [[maybe_unused]] const auto receiverLifetime = weak_from_this().lock();
     std::lock_guard lock(mutex_); supports={}; artifacts={}; names={}; currentSupports={};
+    publishMetrics();
 }
 RigStateStorage::RigStateStorage() {
+    publishMetrics();
     nicxlive::core::d_runtime::ngRegisterObjectClassName(typeid(RigStateStorage),
         compat::RetainedString::fromStaticLiteral(
             "nijigenerate.autorig.deterministic.storage.RigStateStorage"));

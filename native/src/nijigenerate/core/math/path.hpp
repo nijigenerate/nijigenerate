@@ -5,7 +5,7 @@
 #include <nijigenerate/compat/assert_error.hpp>
 #include <nijigenerate/compat/range_error.hpp>
 #include <nijigenerate/compat/native_access_fault.hpp>
-#include <nijigenerate/core/tasks.hpp>
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include <common/resource_key_map.hpp>
 #include <algorithm>
 #include <array>
@@ -113,6 +113,7 @@ compat::Slice<Vec2u> extractPath(T skeleton, std::int32_t width, std::int32_t he
         queue.append(seed);
         visited.at(seed.y, seed.x, true) = 1;
         while (head < queue.size()) {
+            processing::ngCheckpoint();
             const auto current = detail::arrayAt(queue, head, 34);
             ++head;
             result.append(current);
@@ -162,6 +163,7 @@ compat::Slice<Vec2u> extractPath(T skeleton, std::int32_t width, std::int32_t he
         queue.append(seed);
         detail::arrayAt(distances, static_cast<std::size_t>(encode(seed)), 78) = 0;
         while (static_cast<std::size_t>(head) < queue.size()) {
+            processing::ngCheckpoint();
             const auto current = detail::arrayAt(queue, static_cast<std::size_t>(head), 80);
             head = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(head) + 1U);
             for (const auto next : neighbors(current, members)) {
@@ -184,7 +186,6 @@ compat::Slice<Vec2u> extractPath(T skeleton, std::int32_t width, std::int32_t he
                 maximum = distance;
                 farthest = point;
             }
-            tasks::TaskFiber::yield();
         }
         compat::Slice<Vec2u> reversed;
         auto current = farthest;
@@ -203,6 +204,7 @@ compat::Slice<Vec2u> extractPath(T skeleton, std::int32_t width, std::int32_t he
         return std::pair{farthest, path};
     };
     for (std::int32_t row = 0; row < height; ++row) {
+        processing::ngCheckpoint();
         for (std::int32_t column = 0; column < width; ++column) {
             if (!skeleton(row, column) || visited.at(row, column)) continue;
             const auto points = component({static_cast<std::uint32_t>(column), static_cast<std::uint32_t>(row)});
@@ -212,11 +214,9 @@ compat::Slice<Vec2u> extractPath(T skeleton, std::int32_t width, std::int32_t he
                     || point.y >= static_cast<std::uint32_t>(height)) continue;
                 members[encode(point)] = true;
             }
-            tasks::TaskFiber::yield();
             compat::Slice<Vec2u> endpoints;
             for (const auto point : points) {
                 if (neighbors(point, members).size() == 1) endpoints.append(point);
-                tasks::TaskFiber::yield();
             }
             const auto seed = endpoints.empty() ? detail::arrayAt(points, 0, 137)
                 : detail::arrayAt(endpoints, 0, 137);

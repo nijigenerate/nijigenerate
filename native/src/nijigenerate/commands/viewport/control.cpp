@@ -1,4 +1,6 @@
 #include "control_commands.hpp"
+#include <nijigenerate/autorig/worker_model.hpp>
+#include <nijigenerate/api/mcp/task/task.hpp>
 #include "control.hpp"
 #include "control_pair_commands.hpp"
 #include "control_table.hpp"
@@ -311,6 +313,9 @@ std::shared_ptr<CommandResult> ResetViewportPositionCommand::run(std::shared_ptr
     [[maybe_unused]] const auto commandOwner = weak_from_this().lock();
     view::viewportTargetPosition = {0, 0}; return CommandResult::opCall(true);
 }
+bool FitViewportToModelCommand::runnable(std::shared_ptr<Context>) {
+    return project::incActivePuppet() != nullptr;
+}
 std::shared_ptr<CommandResult> FitViewportToModelCommand::run(std::shared_ptr<Context> ctx) {
     [[maybe_unused]] const auto commandOwner = weak_from_this().lock();
     ctx = compat::ngRequireObject(ctx);
@@ -319,8 +324,9 @@ std::shared_ptr<CommandResult> FitViewportToModelCommand::run(std::shared_ptr<Co
     int width, height; nicxlive::core::inGetViewport(width, height);
     if (width <= 0 || height <= 0) return CommandResult::opCall(false,
         compat::RetainedString::fromStaticLiteral("Viewport is empty"));
-    puppet->update();
-    const auto bounds = puppet->getCombinedBounds<true>();
+    if (!api::mcp::task::ngMcpExternalCommandsBlocked()) puppet->update();
+    const auto bounds = ::nijigenerate::autorig::modelOnWorker ?
+        ::nijigenerate::autorig::rigViewBounds : puppet->getCombinedBounds<true>();
     const float boundsWidth = bounds[2] - bounds[0], boundsHeight = bounds[3] - bounds[1];
     if (!std::isfinite(boundsWidth) || !std::isfinite(boundsHeight) || boundsWidth <= 0 || boundsHeight <= 0)
         return CommandResult::opCall(false, compat::RetainedString::fromStaticLiteral("Puppet bounds are empty"));

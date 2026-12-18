@@ -64,6 +64,16 @@ void effectiveDepthBoneRest(std::shared_ptr<ExDepthRigRoot> root, std::shared_pt
     head = {nan, nan, nan};
     tail = {nan, nan, nan};
     head = depthBoneNodeRestPosition(root, bone);
+    // The fitted neck can sit almost on the head pivot. Keep the authored
+    // head axis so seating that joint cannot turn yaw into an oblique motion.
+    if (bone->boneId.view() == "Head") {
+        const auto direction = depthBonePlanarDirection({bone->restTail.x - bone->restHead.x,
+            bone->restTail.y - bone->restHead.y, bone->restTail.z - bone->restHead.z});
+        if (segmentLength({0.0f, 0.0f, 0.0f}, direction) > 1e-4f) {
+            tail = {head.x + direction.x, head.y + direction.y, head.z};
+            return;
+        }
+    }
     if (auto childBone = firstDepthBoneChild(bone)) {
         const auto childPoint = depthBoneNodeRestPosition(root, childBone);
         auto direction = depthBonePlanarDirection({childPoint.x - head.x, childPoint.y - head.y, childPoint.z - head.z});

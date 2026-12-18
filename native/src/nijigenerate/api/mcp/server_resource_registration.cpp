@@ -1,4 +1,5 @@
 #include "server_registration.hpp"
+#include <nijigenerate/autorig/worker_model.hpp>
 #include "server_internal.hpp"
 #include "server_resources.hpp"
 #include "server_guides.hpp"
@@ -28,28 +29,37 @@ using SeenUuids=nicxlive::core::common::ResourceKeyMap<std::uint32_t,bool,
     UuidHash,std::equal_to<std::uint32_t>>;
 
 Json readUuid(std::uint32_t uuid) {
-    return task::ngRunInMainThread<Json>(task::MainThreadAction<Json>([uuid] {
-        Object item;
-        if(auto puppet=project::incActivePuppet();puppet&&uuid!=0) {
-            if(auto node=puppet->findNodeById(uuid)) {
-                item[literal("typeId")]=jsonString(literal("Node"));
-                item[literal("uuid")]=static_cast<std::int64_t>(uuid);
-                assignResourceMember(item,literal("name"),[&] {return node->getName();});
-                using F=nicxlive::core::nodes::SerializeNodeFlags;
-                nicxlive::core::serde::TypedJsonWriter writer;auto scope=writer.structBegin();
-                node->serializePartial(writer,F::Basics|F::State|F::Geometry|F::Links,true);
-                writer.structEnd(scope);writer.flush();
-                assignResourceMember(item,literal("data"),[&] {
-                    return autorig::json::detail::parseJSON(std::string_view(writer.str()));
-                });
-            } else if(auto parameter=puppet->findParameter(uuid)) {
-                item[literal("typeId")]=jsonString(literal("Parameter"));
-                item[literal("uuid")]=static_cast<std::int64_t>(uuid);
-                assignResourceMember(item,literal("name"),[&] {return parameter->getName();});
+    struct Snapshot { std::string type, name, data; };
+    const auto snapshot = task::ngRunInMainThread(task::MainThreadAction<Snapshot>([uuid] {
+        if (autorig::modelOnWorker) throw std::runtime_error("AutoRig owns the model; retry after the run");
+        Snapshot value;
+        if (auto puppet = project::incActivePuppet(); puppet && uuid != 0) {
+            if (auto node = puppet->findNodeById(uuid)) {
+                value.type = "Node";
+                value.name = node->getName().view();
+                using F = nicxlive::core::nodes::SerializeNodeFlags;
+                nicxlive::core::serde::TypedJsonWriter writer;
+                auto scope = writer.structBegin();
+                node->serializePartial(writer, F::Basics | F::State | F::Geometry | F::Links, true);
+                writer.structEnd(scope);
+                writer.flush();
+                value.data = writer.str();
+            } else if (auto parameter = puppet->findParameter(uuid)) {
+                value.type = "Parameter";
+                value.name = parameter->getName().view();
             }
         }
-        Object output;output[literal("item")]=item.empty()?Json{}:Json(item);return Json(output);
+        return value;
     }));
+    Object output, item;
+    if (!snapshot.type.empty()) {
+        item[literal("typeId")] = jsonString(compat::RetainedString(snapshot.type));
+        item[literal("uuid")] = static_cast<std::int64_t>(uuid);
+        item[literal("name")] = jsonString(compat::RetainedString(snapshot.name));
+        if (!snapshot.data.empty()) item[literal("data")] = autorig::json::detail::parseJSON(snapshot.data);
+    }
+    output[literal("item")] = item.empty() ? Json{} : Json(item);
+    return output;
 }
 ResourceContents jsonContents(Json value) {
     return ResourceContents::makeText(literal("application/json"),compat::ngJsonStringify(value));
@@ -80,14 +90,15 @@ void registerResources(providers::mcp::server::MCPServer& server, ResourceNotifi
     notifications.binding=server.addDynamicResource(literal("resource://nijigenerate/bindings/get?parameter="),
         literal("Read Binding By Descriptor"),literal("Read binding values by parameter UUID, target UUID, and binding name."),
         [](String path) {
-            auto result=task::ngRunInMainThread<Json>(task::MainThreadAction<Json>([path] {
-                std::uint32_t parameter=0,target=0;String name,message;
-                if(!parseBindingDescriptorPath(path,parameter,target,name,message)) {
-                    Object error;error[literal("item")]=Json{};error[literal("error")]=jsonString(message);return Json(error);
-                }
-                return readBindingByDescriptor(parameter,target,name);
-            }));
-            return jsonContents(result);
+            std::uint32_t parameter = 0, target = 0;
+            String name, message;
+            if (!parseBindingDescriptorPath(path, parameter, target, name, message)) {
+                Object error;
+                error[literal("item")] = Json{};
+                error[literal("error")] = jsonString(message);
+                return jsonContents(Json(error));
+            }
+            return jsonContents(readBindingByDescriptor(parameter, target, name));
         });
     if(auto puppet=project::incActivePuppet()) {
         SeenUuids seen;

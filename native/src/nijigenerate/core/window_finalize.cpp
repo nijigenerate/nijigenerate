@@ -1,4 +1,5 @@
 #include "nijigenerate/core/window.hpp"
+#include "nijigenerate/core/tasks.hpp"
 #include "nijigenerate/core/window_state_internal.hpp"
 #include "nijigenerate/backend/renderer.hpp"
 #include "nijigenerate/commands/automesh/dynamic.hpp"
@@ -9,6 +10,7 @@
 namespace nijigenerate::core {
 
 void ngFinalize() {
+    tasks::ngTaskCancelAll();
     api::mcp::server::ngMcpShutdown();
     commands::automesh::dynamic::ngShutdownAutoMeshJobs();
     ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);

@@ -5,7 +5,6 @@ std::shared_ptr<nijigenerate::viewport::common::mesh::IncMesh> runAutoMeshOnAlph
     using nijigenerate::compat::ngRequireObject;
     using nijigenerate::viewport::common::mesh::IncMesh;
     using nicxlive::core::nodes::MeshData;
-    using nijigenerate::core::tasks::TaskFiber;
     auto processor = findAutoMeshProcessor(processorId);
     const bool present = processor != nullptr;
     require(present, concatenateSourceStrings({RetainedString::fromStaticLiteral("AutoMesh processor should exist: "), processorId}));
@@ -15,12 +14,7 @@ std::shared_ptr<nijigenerate::viewport::common::mesh::IncMesh> runAutoMeshOnAlph
         auto& cell = receiver->getMesh();
         return std::shared_ptr<MeshData>(receiver->mesh, &cell);
     });
-    std::shared_ptr<IncMesh> result;
-    auto fiber = TaskFiber::createSourceDeferred([&] {
-        return [&] { result = ngRequireObject(processor)->autoMesh(part, mesh); };
-    });
-    while (fiber->state() != TaskFiber::State::term) fiber->call();
-    return result;
+    return ngRequireObject(processor)->autoMesh(part, mesh);
 }
 
 void requireAutoMeshOutput(nijigenerate::compat::RetainedString processorId,

@@ -12,7 +12,6 @@
 #include <nijigenerate/ext/nodes/excamera_math.hpp>
 #include <nijigenerate/ext/nodes/node_name.hpp>
 #include <nijigenerate/core/asyncderivedupdate.hpp>
-#include <nijigenerate/core/tasks.hpp>
 #include <nijigenerate/core/translation.hpp>
 #include <nijigenerate/compat/array_access.hpp>
 #include <nijigenerate/compat/native_access_fault.hpp>
@@ -36,7 +35,6 @@
 #include <algorithm>
 #include <functional>
 #include <tuple>
-#include <nijigenerate/platform/automesh_batch_stack.hpp>
 
 namespace automeshModule = ::nijigenerate::viewport::vertex::automesh;
 
@@ -76,30 +74,21 @@ template<class Range> decltype(auto) sourceElement(Range& values, std::size_t in
     return values[index];
 }
 void runAutoMesh(const std::shared_ptr<IncMeshEditor>& editor, NodeRef node) {
-    const std::size_t stackBytes = platform::ngAutoMeshBatchFiberStackBytes();
     if (auto drawableEditor = std::dynamic_pointer_cast<IncMeshEditorOneDrawable>(
             compat::ngRequireObject(editor)->getEditorFor(node))) {
         auto drawable = std::dynamic_pointer_cast<Drawable>(node);
         if (!drawable) return;
-        core::tasks::TaskFiber fiber([drawable, drawableEditor] {
-            const auto processor = compat::ngRequireObject(ngActiveAutoMeshProcessor());
-            const auto currentMesh = drawableEditor->getMesh();
-            const auto mirrorHoriz = drawableEditor->mirrorHoriz;
-            const auto mirrorVert = drawableEditor->mirrorVert;
-            auto mesh = processor->autoMesh(drawable, currentMesh, mirrorHoriz, 0, mirrorVert, 0);
-            drawableEditor->setMesh(mesh);
-        }, stackBytes);
-        while (fiber.state() != core::tasks::TaskFiber::State::term) fiber.call();
+        const auto processor = compat::ngRequireObject(ngActiveAutoMeshProcessor());
+        auto mesh = processor->autoMesh(drawable, drawableEditor->getMesh(),
+            drawableEditor->mirrorHoriz, 0, drawableEditor->mirrorVert, 0);
+        drawableEditor->setMesh(mesh);
     } else if (auto deformEditor = std::dynamic_pointer_cast<IncMeshEditorOneDeformable>(
             compat::ngRequireObject(editor)->getEditorFor(node))) {
         auto deform = std::dynamic_pointer_cast<Deformable>(node);
         if (!deform) return;
         auto mesh = common::mesh::ngCreateIncMesh(deform->getVertices());
-        core::tasks::TaskFiber fiber([deform, deformEditor, &mesh] {
-            mesh = compat::ngRequireObject(ngActiveAutoMeshProcessor())->autoMesh(deform, mesh,
-                deformEditor->mirrorHoriz, 0, deformEditor->mirrorVert, 0);
-        }, stackBytes);
-        while (fiber.state() != core::tasks::TaskFiber::State::term) fiber.call();
+        mesh = compat::ngRequireObject(ngActiveAutoMeshProcessor())->autoMesh(deform, mesh,
+            deformEditor->mirrorHoriz, 0, deformEditor->mirrorVert, 0);
         auto positions = common::mesh::ngMeshPositions(mesh);
         deformEditor->vertices = common::mesh::ngMeshVerticesFromPositions(positions);
         deformEditor->vertexMapDirty = true;

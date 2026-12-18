@@ -1,5 +1,6 @@
 // Actual class bodies from independently authored panels/autorig.d; BSD-2-Clause.
 #include "autorig.hpp"
+#include <nijigenerate/autorig/worker_model.hpp>
 #include "detail/autorig_resource_store.hpp"
 #include <nijigenerate/compat/source_c_string.hpp>
 #include <nijigenerate/compat/detail/source_c_string_contract.hpp>
@@ -318,6 +319,15 @@ void AutoRigPanel::onInit() {
     ngSetAutoRigCommandHandlers(execute, status, resume, remove);
 }
 
+
+void ngRequestAutoRigCancel() {
+    auto panel = std::dynamic_pointer_cast<AutoRigPanel>(
+        incFindPanelByName(compat::RetainedString::fromStaticLiteral("AutoRig")));
+    if (panel && panel->activeRun && !panel->activeRun->session()->isCanceled())
+        panel->activeRun->cancel();
+}
+
+
 void AutoRigPanel::onUpdate() {
     [[maybe_unused]] const auto owner = weak_from_this().lock();
     finishWorker();
@@ -378,7 +388,6 @@ void AutoRigPanel::removeRun(compat::RetainedStringSlice runId) {
     eraseChildren(inputDrafts);
     eraseChildren(inputObserved);
     eraseChildren(inputTextCache);
-    reclaimSessionMemory = true;
 }
 
 compat::RetainedStringSlice AutoRigPanel::resumeWorkflow(
@@ -398,7 +407,7 @@ compat::RetainedStringSlice AutoRigPanel::resumeWorkflow(
         if (existingId.view() == compat::ngRequireObject(run)->id().view()) present = true;
     }
     if (!present) runs.append(run);
-    startRun(run, stepId, false);
+    if (!startRun(run, stepId, false)) throw compat::ThrowableException(lastError.retainedString());
     return compat::ngRequireObject(run)->id();
 }
 
@@ -420,7 +429,7 @@ compat::RetainedStringSlice AutoRigPanel::executeImportedModel(
         compat::RetainedString::fromStaticLiteral("anime-front-view-rig"),
         compat::RetainedString::fromStaticLiteral("model-to-rig"), inputs, context);
     runs.append(run);
-    startRun(run, {}, false);
+    if (!startRun(run, {}, false)) throw compat::ThrowableException(lastError.retainedString());
     return compat::ngRequireObject(run)->id();
 }
 
@@ -460,11 +469,11 @@ compat::RetainedStringSlice AutoRigPanel::executeImportedModel(
     }
     const auto currentRuns = runs;
     for (auto run : currentRuns) if (compat::ngRequireObject(run)->id().view() == runId.view()) {
-        const auto snapshot = run->snapshot();
+        const auto snapshot = run->snapshot(false);
         JsonArray steps;
         const auto ordered = run->orderedSteps();
         for (auto step : ordered) {
-            const auto state = compat::ngRequireObject(run->session())->task(run->stepTaskId(step.id.retainedString()));
+            const auto& state = snapshot.steps.at(step.id.retainedString());
             JsonObject item;
             item["id"] = Json(JsonString(step.id));
             item["state"] = Json(JsonString(taskStateText(state.state)));
@@ -479,19 +488,25 @@ compat::RetainedStringSlice AutoRigPanel::executeImportedModel(
         members["run_id"] = Json(JsonString(runId));
         members["state"] = Json(JsonString(workflowStateText(snapshot.state)));
         members["message"] = Json(JsonString(snapshot.message));
+        if (failedWorkerRun.lock() == run &&
+                snapshot.state != ::nijigenerate::autorig::workflow::AutoRigWorkflowState::Canceled) {
+            members["state"] = Json(JsonString(compat::RetainedString::fromStaticLiteral("Failed")));
+            members["message"] = Json(JsonString(workerError));
+        }
         members["steps"] = Json(steps);
         members["memory"] = memory;
         Json result(members);
-        const auto puppet = project::incActivePuppet();
+        const bool onWorker = ::nijigenerate::autorig::modelOnWorker;
+        const auto puppet = onWorker ? nullptr : project::incActivePuppet();
         JsonObject editor;
         editor["panel_visible"] = Json(visible);
         editor["worker_active"] = Json(worker != nullptr);
         editor["commands_blocked"] = Json(api::mcp::task::ngMcpExternalCommandsBlocked());
         editor["drivers_enabled"] = Json(puppet && puppet->enableDrivers);
-        editor["armed_parameter"] = Json(project::incArmedParameter()
+        editor["armed_parameter"] = Json(!onWorker && project::incArmedParameter()
             ? compat::ngRequireObject(project::incArmedParameter())->getUUID() : std::uint32_t{0});
         result.sourceIndexAssignSlot("editor") = Json(editor);
-        result.sourceIndexAssignSlot("resource_view") = resource::ngResourcePanelReadback();
+        if (!onWorker) result.sourceIndexAssignSlot("resource_view") = resource::ngResourcePanelReadback();
         const auto diagnostics = ::nijigenerate::autorig::workflow::ngAutoRigWorkflowDiagnostics(run).sourceObjectRef();
         for (const auto& entry : diagnostics) {
             const auto key = entry.name;

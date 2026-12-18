@@ -1,8 +1,7 @@
 # macOS native editor build
 
-Use AppleClang with C++20 support, CMake 3.24 or later, Ninja, Python 3,
-Boost 1.90 (including JSON and Context), FreeType and GNU gettext (`msgfmt`).
-Keep the `nicxlive` checkout on `nijigenerate-compatible` beside this checkout.
+Use AppleClang with C++20 support, CMake 3.24 or later, Ninja,
+Boost 1.90 (including JSON), FreeType and GNU gettext (`msgfmt`).
 The native editor uses SDL3 3.2.28 and Dear ImGui v1.91.9b-docking exactly;
 another installed SDL version does not satisfy that dependency.
 
@@ -12,6 +11,7 @@ Run from the nijigenerate repository root. These downloads are explicit;
 CMake configuration does not download dependencies.
 
 ```sh
+git submodule update --init --recursive vendor/nicxlive vendor/osqp vendor/qdldl
 mkdir -p build/macos-deps
 curl -fL https://github.com/ocornut/imgui/archive/refs/tags/v1.91.9b-docking.tar.gz \
   -o build/macos-deps/imgui.tar.gz
@@ -38,7 +38,7 @@ cmake --build --preset macos-release
 ```
 
 The preset builds the actual editor, its embedded fonts/images, translations,
-ImGui, task fibers, OSQP and the local nicxlive runtime. It disables test fixtures,
+ImGui, worker threads, OSQP and the pinned nicxlive runtime. It disables test fixtures,
 which are not included in this source branch. The optional inspection-only
 asset catalog is disabled because its generator is also absent; application
 resources and the renderer's own shader sources are still compiled.
@@ -48,6 +48,8 @@ The build generates the bundle icon from `build-aux/osx/nijigenerate.iconset` us
 This is a local developer build using local dependency paths, not a redistributable
 package. Override cache variables at configure time if dependencies
 are installed elsewhere.
+
+The native build, template embedding and AutoRig run without Python.
 
 The ImGui target retains the original editor's CRC32 hashes and docking host ID
 so existing panel layouts remain compatible with the native editor. A layout

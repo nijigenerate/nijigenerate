@@ -8,8 +8,9 @@ namespace nijigenerate::commands::depth::bone_gpu_async {
 namespace gpu=backend::selected;
 namespace {
 struct Job { size_t count; std::shared_ptr<gpu::ComputeJob> compute; };
-std::map<uint32_t,Job> jobs;
-uint32_t nextJob=1;
+// Jobs are submitted, polled and released by the same model owner.
+thread_local std::map<uint32_t,Job> jobs;
+thread_local uint32_t nextJob=1;
 struct Parameters {
     uint32_t vertexCount,boneCount,sourceCount,maxInfluences;
     float influenceRadiusFloor,radiusScale,padding[2]{};

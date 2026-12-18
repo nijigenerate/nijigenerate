@@ -2,7 +2,7 @@
 
 #include <nijigenerate/compat/slice.hpp>
 #include <nijigenerate/compat/const_slice.hpp>
-#include <nijigenerate/core/tasks.hpp>
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include "distancetransform.hpp"
 #include "pixel_operations.hpp"
 #include <nijigenerate/core/typed_format.hpp>
@@ -184,6 +184,7 @@ Contour suzukiAbeContour(const T image, Labels& labels, std::int32_t label,
     detail::labelAt(labels, static_cast<std::size_t>(startY), static_cast<std::size_t>(startX), 92) = label;
     bool firstIteration = true;
     while (true) {
+        processing::ngCheckpoint();
         const auto dx = detail::subtract(previous.x, current.x);
         const auto dy = detail::subtract(previous.y, current.y);
         const auto table = dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1
@@ -245,6 +246,7 @@ void findContours(const T image, Contours& contours, compat::Slice<ContourHierar
     Contours localContours;
     compat::Slice<ContourHierarchy> hierarchyList;
     for (std::int32_t y = 0; y < height; y = detail::add(y, 1)) {
+        processing::ngCheckpoint();
         for (std::int32_t x = 0; x < width; x = detail::add(x, 1)) {
             if (ContourPixelOperations<std::remove_cvref_t<decltype(image(y, x))>>::nonzero(
                     image(y, x)) && detail::labelAt(labels, y, x, 367) == 0) {
@@ -260,7 +262,6 @@ void findContours(const T image, Contours& contours, compat::Slice<ContourHierar
                     label = detail::add(label, 1);
                 } else detail::labelAt(labels, y, x, 377) = -1;
             }
-            tasks::TaskFiber::yield();
         }
     }
     contours = localContours;

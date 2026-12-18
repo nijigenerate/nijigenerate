@@ -1,9 +1,10 @@
+#include "queue_sync.hpp"
 #include "compute.hpp"
 #include "vulkan_shaders.hpp"
 #include <cstring>
 #include <stdexcept>
 namespace nijigenerate::backend::vulkan {
-namespace { std::vector<std::weak_ptr<ComputeJob>> jobs; }
+namespace { std::mutex jobsMutex; std::vector<std::weak_ptr<ComputeJob>> jobs; }
 ComputeJob::ComputeJob(ComputeKernel kernel,const std::array<std::span<const std::byte>,5>& input,uint32_t count)
     : owner_(&context()),count_(count) {
     if(!count) throw std::invalid_argument("Compute dispatch has no elements");
@@ -58,7 +59,7 @@ ComputeJob::ComputeJob(ComputeKernel kernel,const std::array<std::span<const std
         check(vkEndCommandBuffer(command));
         VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; check(vkCreateFence(c.device,&fence,nullptr,&fence_));
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO}; submit.commandBufferCount=1; submit.pCommandBuffers=&command;
-        check(vkQueueSubmit(c.queue,1,&submit,fence_));
+        { std::lock_guard lock(queueMutex); check(vkQueueSubmit(c.queue,1,&submit,fence_)); }
         submitted_=true;
     } catch(...) { release(); throw; }
 }
@@ -84,7 +85,8 @@ bool ComputeJob::poll(std::vector<float>& values,uint64_t timeout) {
 }
 std::shared_ptr<ComputeJob> ngSubmitCompute(ComputeKernel kernel,const std::array<std::span<const std::byte>,5>& inputs,uint32_t count) {
     auto job=std::make_shared<ComputeJob>(kernel,inputs,count);
+    std::lock_guard lock(jobsMutex);
     std::erase_if(jobs,[](const auto& weak) { return weak.expired(); }); jobs.push_back(job); return job;
 }
-void ngShutdownComputeJobs() { for(auto weak:jobs) if(auto job=weak.lock()) job->release(); jobs.clear(); }
+void ngShutdownComputeJobs() { std::lock_guard lock(jobsMutex); for(auto weak:jobs) if(auto job=weak.lock()) job->release(); jobs.clear(); }
 }

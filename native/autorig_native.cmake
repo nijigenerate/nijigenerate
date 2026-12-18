@@ -43,6 +43,7 @@ if(TARGET nijigenerate_runtime_core AND TARGET nijigenerate_autorig_framework
         src/nijigenerate/autorig/deterministic/native_fit3d.cpp
         src/nijigenerate/autorig/deterministic/native_stage_groups.cpp
         src/nijigenerate/autorig/deterministic/native_stage_lifecycle.cpp
+        src/nijigenerate/autorig/deterministic/worker_snapshot.cpp
         src/nijigenerate/autorig/deterministic/native_stage_mesh.cpp
         src/nijigenerate/autorig/deterministic/native_stage_observe.cpp
         src/nijigenerate/autorig/deterministic/native_stage_physics.cpp

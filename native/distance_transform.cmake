@@ -1,4 +1,4 @@
-# The independent numeric module is available without the stackful CV package.
+# The independent numeric module is available without the full CV package.
 # distance1d.cpp is already compiled exactly once by nijigenerate_core.
 include_guard(GLOBAL)
 if(NOT TARGET nijigenerate_core)

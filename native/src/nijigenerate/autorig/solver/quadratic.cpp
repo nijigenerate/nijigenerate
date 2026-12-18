@@ -1,7 +1,7 @@
 #include <nijigenerate/autorig/solver/quadratic.hpp>
 #include <nijigenerate/autorig/solver/quadratic_sparse.hpp>
 #include <nijigenerate/autorig/solver/osqp_abi.hpp>
-#include <nijigenerate/core/tasks.hpp>
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include <nijigenerate/compat/array_range_error.hpp>
 #include <array>
 #include <algorithm>
@@ -38,8 +38,7 @@ SolverResult ngSolveQuadratic(QuadraticProblem problem, SolverOptions options, C
     }
     auto p = detail::compress(problem.objective, problem.variables, problem.variables, true);
     auto a = detail::compress(problem.matrix, problem.constraints, problem.variables, false);
-    enforce(!canceled || !canceled(), "Optimization canceled",101);
-    if (core::tasks::TaskFiber::hasCurrent()) core::tasks::TaskFiber::yield();
+    core::processing::ngCheckpoint();
     enforce(!canceled || !canceled(), "Optimization canceled",103);
     SolverResult result;
     result.solution.resize(static_cast<std::size_t>(problem.variables), std::numeric_limits<double>::quiet_NaN());
@@ -51,6 +50,7 @@ SolverResult ngSolveQuadratic(QuadraticProblem problem, SolverOptions options, C
         problem.linear.data(), lower.data(), upper.data(), options.iterations, options.tolerance,
         options.seconds, options.polish, result.solution.data(), diagnostics.data(),
         &result.status, &result.iterations);
+    core::processing::ngCheckpoint();
     enforce(error == 0, "OSQP setup or solve failed",112);
     enforce(!canceled || !canceled(), "Optimization canceled",113);
     result.primalResidual = diagnostics[0];

@@ -8,11 +8,17 @@
 #include <nijigenerate/viewport/vertex/automesh/automesh.hpp>
 #include <nodes/part.hpp>
 #include <compat/source_mutex.hpp>
+#include <atomic>
 #include <cstdint>
+#include <exception>
+#include <vector>
 #include <memory>
 #include <functional>
 
 namespace nijigenerate::windows::automeshbatch {
+
+void ngPollAutoMeshBatches();
+void ngShutdownAutoMeshBatches();
 
 class AutoMeshBatchWindow : public widgets::modal::Modal,
     public std::enable_shared_from_this<AutoMeshBatchWindow> {
@@ -41,12 +47,10 @@ class AutoMeshBatchWindow : public widgets::modal::Modal,
     enum class Status { Waiting, Running, Succeeded, Failed };
     UuidMap<Status> status;
     std::shared_ptr<ProcessingThread> processingThread;
-    std::shared_ptr<nicxlive::core::d_runtime::SourceMutex> gcMutex;
     std::shared_ptr<nicxlive::core::d_runtime::SourceMutex> batchMutex;
-    bool canceled = false;
+    std::atomic<bool> canceled{false};
     bool closeAfterProcessing = false;
-    std::shared_ptr<Processor> activeProcessor;
-    compat::Slice<std::shared_ptr<Part>> lockedParts;
+    std::vector<std::shared_ptr<nicxlive::core::Texture>> lockedTextures;
     bool selectAll = false;
     enum class ToggleAction { NoAction, None, All };
     ToggleAction toggleAction = ToggleAction::NoAction;
@@ -54,6 +58,10 @@ class AutoMeshBatchWindow : public widgets::modal::Modal,
     static InitialState captureInitialState();
     explicit AutoMeshBatchWindow(InitialState initial);
     bool isProcessing();
+    void startBatch();
+    void finishBatch(std::exception_ptr failure = {});
+    friend void ngPollAutoMeshBatches();
+    friend void ngShutdownAutoMeshBatches();
     void setStatus(std::uint32_t uuid, Status value);
     bool getStatus(std::uint32_t uuid, Status& value);
     void setMesh(std::uint32_t uuid, MeshRef mesh);
@@ -76,7 +84,6 @@ protected:
         registerSourceClassInfo<AutoMeshBatchWindow>(
             "nijigenerate.windows.automeshbatch.AutoMeshBatchWindow");
     }
-    // Native Fiber cleanup/thread effects remain explicit validation gates.
     virtual void runBatch(compat::Slice<std::shared_ptr<Deformable>> targets,
         compat::Slice<MeshRef> meshList, std::shared_ptr<Processor> processor);
     void onBeginUpdate() override;

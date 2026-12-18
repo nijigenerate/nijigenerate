@@ -157,6 +157,7 @@ protected:
     void prepareSourceClassInfo() override;
 public:
     FitViewportToModelCommand();
+    bool runnable(std::shared_ptr<Context>) override;
     FitViewportToModelCommand(const FitViewportToModelCommand&) = delete;
     FitViewportToModelCommand& operator=(const FitViewportToModelCommand&) = delete;
     std::shared_ptr<CommandResult> run(std::shared_ptr<Context> context) override;

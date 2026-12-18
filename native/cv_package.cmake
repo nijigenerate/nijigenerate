@@ -1,5 +1,4 @@
-# Contour scanning suspends the actual stackful task, including header templates.
-if(NIJIGENERATE_STACKFUL_TASKS AND NOT TARGET nijigenerate_cv)
+if(NOT TARGET nijigenerate_cv)
     if(NOT TARGET nijigenerate_tasks)
         message(FATAL_ERROR "cv_package.cmake requires tasks.cmake before it")
     endif()
@@ -25,6 +24,4 @@ if(NIJIGENERATE_STACKFUL_TASKS AND NOT TARGET nijigenerate_cv)
     else()
         target_compile_options(nijigenerate_cv PUBLIC -ffp-contract=off -fno-fast-math)
     endif()
-elseif(NOT NIJIGENERATE_STACKFUL_TASKS)
-    message(STATUS "nijigenerate_cv is disabled: enable NIJIGENERATE_STACKFUL_TASKS for the complete CV package")
 endif()

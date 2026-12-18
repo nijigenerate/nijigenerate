@@ -1,4 +1,5 @@
 #include "colorbleed.hpp"
+#include "processing_checkpoint.hpp"
 #include "colorbleed_detail.hpp"
 #include "colorbleed_texdata.hpp"
 #include <nijigenerate/compat/native_access_fault.hpp>
@@ -25,6 +26,7 @@ void incColorBleedPixels(nicxlive::core::ShallowTexture* texture, int maxIterati
         std::span<const std::uint8_t>(textureData.bytes().data(), textureData.bytes().size()));
     int iterations = 0, lastPending = -1;
     while (mask->getPendingSize() > 0) {
+        processing::ngCheckpoint();
         if (iterations >= maxIterations) break;
         lastPending = mask->getPendingSize();
         detail::executeIteration(textureData.pixels(), mask.get(), width, height);

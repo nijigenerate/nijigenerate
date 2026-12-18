@@ -56,8 +56,8 @@ floating point are explicit; global fast-math/AVX overrides fail configuration.
 
 ## Embedded resources
 
-Enable `NIJIGENERATE_EMBED_RESOURCES=ON` and provide `NIJIGENERATE_PYTHON` to
-build `nijigenerate_resources`. This optional static library embeds every file
+Enable `NIJIGENERATE_EMBED_RESOURCES=ON` to build `nijigenerate_resources`.
+The native resource generator embeds every file
 under `res/`, including fonts and their notices, as exact bytes. It exposes
 `nijigenerate/resources/embedded.hpp`: `ngEmbeddedResource(name)` returns an
 optional immutable byte span using the exact forward-slash relative name;
@@ -73,8 +73,8 @@ checks the compiled inventory and every byte against current inputs. On MSVC,
 empty and UTF-8 names. This library is ready for module integration; it does not
 replace unported D resource consumers by itself.
 
-The asset catalog is enabled with resource embedding unless
-`NIJIGENERATE_ASSET_CATALOG=OFF`. `nijigenerate/resources/assets.hpp` resolves
+The optional asset inspection catalog uses `NIJIGENERATE_ASSET_CATALOG=ON`
+and a separate Python tooling setup. `nijigenerate/resources/assets.hpp` resolves
 all current application shader literals and startup font/image imports. The
 catalog preserves inline ImGui shader bodies separately from the backend's
 version prefix. `native_asset_catalog` checks resolved startup bytes and shader

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <nijigenerate/compat/slice.hpp>
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include <nijigenerate/compat/throwable.hpp>
 #include <nijigenerate/compat/array_range_error.hpp>
 #include <nijigenerate/compat/native_access_fault.hpp>
@@ -78,6 +79,7 @@ inline Mask::Mask(std::span<const std::uint8_t> texture)
     : data(texture.size() < 4 ? compat::Slice<std::uint8_t>{}
                             : allocateMaskData(texture.size() / 4)) {
     for (std::size_t index = 0; index < data.size(); ++index) {
+        if (index % 4096 == 0) processing::ngCheckpoint();
         if (texture[index * 4 + 3] == 0) {
             data[index] = TOPROCESS;
             pending.append(index);
@@ -226,7 +228,9 @@ inline void executeIteration(PixelBytes rgba, Mask* mask, std::int32_t width, st
     constexpr std::array<std::array<int, 2>, 8> offsets{{
         {-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1}}};
     MaskIterator iterator(mask);
+    std::size_t checked = 0;
     while (iterator.hasNext()) {
+        if (checked++ % 4096 == 0) processing::ngCheckpoint();
         const auto pixelIndex = iterator.next();
         // Preserve the native fault at the original integer remainder operation.
         if (width == 0 || (pixelIndex == INT32_MIN && width == -1))

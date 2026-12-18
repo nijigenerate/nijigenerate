@@ -7,6 +7,7 @@
 #include "app.hpp"
 #include <nijigenerate/compat/scope_exit.hpp>
 #include <nijigenerate/core.hpp>
+#include <nijigenerate/core/background_failure.hpp>
 #include <nijigenerate/core/i18n.hpp>
 #include <nijigenerate/core/logo.hpp>
 #include <nijigenerate/core/shortcut/base.hpp>
@@ -30,6 +31,7 @@
 #include <nijigenerate/panels/shell/shell.hpp>
 #include <nijigenerate/panels/viewport.hpp>
 #include <nijigenerate/windows/base.hpp>
+#include <nijigenerate/windows/automeshbatch.hpp>
 #include <nijigenerate/windows/welcome.hpp>
 #include <nijigenerate/windows/flipconfig.hpp>
 #include <nijigenerate/widgets/mainmenu.hpp>
@@ -39,6 +41,7 @@
 #include <nijigenerate/viewport/vertex/package.hpp>
 #include <nijigenerate/viewport/common/mesheditor/tools/lasso.hpp>
 #include <nijigenerate/commands/package.hpp>
+#include <nijigenerate/commands/automesh/dynamic.hpp>
 #include <nijigenerate/commands/depth/bone.hpp>
 #include <nijigenerate/commands/depth/detail/bone_flush.hpp>
 #include <nijigenerate/io/autosave.hpp>
@@ -100,6 +103,17 @@ void openProject(Arguments args) {
         windows::base::incPushWindow(windows::base::ngCreateWindow<windows::welcome::WelcomeWindow>());
     }
 }
+void processUiActions() {
+    api::mcp::task::ngMcpProcessFrame(
+        [](std::exception_ptr failure) noexcept {
+            auto message = core::ngReportBackgroundFailure("Queued UI action", failure);
+            try {
+                core::tasks::ngSetStatus(compat::RetainedStringSlice(message));
+            } catch (...) {
+                core::ngReportBackgroundFailure("Task error notification", std::current_exception());
+            }
+        });
+}
 void updateContents() {
     core::shortcut::incHandleShortcuts();
     widgets::incMainMenu();
@@ -119,15 +133,18 @@ void incUpdate() {
     static unsigned frames{};
     const auto start = profile ? Clock::now() : Clock::time_point{};
     panels::autorig::ngAutoRigPollWorker();
-    project::incAnimationUpdate();
-    nicxlive::core::inUpdate();
-    io::autosave::incCheckAutosave();
+    if (!api::mcp::task::ngMcpExternalCommandsBlocked()) {
+        project::incAnimationUpdate();
+        nicxlive::core::inUpdate();
+        io::autosave::incCheckAutosave();
+    }
     const auto beforeBegin = profile ? Clock::now() : Clock::time_point{};
     core::ngBeginLoop();
     const auto afterBegin = profile ? Clock::now() : Clock::time_point{};
-    if (core::ngShouldProcess()) {
-        core::shortcut::incHandleShortcuts();
-        api::mcp::task::ngMcpProcessQueue();
+    const bool processUi = core::ngShouldProcess();
+    if (processUi) core::shortcut::incHandleShortcuts();
+    processUiActions();
+    if (processUi) {
         panels::autorig::ngAutoRigPollWorker();
         widgets::incMainMenu();
         panels::incUpdatePanels();
@@ -153,9 +170,12 @@ void incUpdate() {
 }
 void incUpdateNoEv() {
     panels::autorig::ngAutoRigPollWorker();
-    project::incAnimationUpdate();
-    nicxlive::core::inUpdate();
+    if (!api::mcp::task::ngMcpExternalCommandsBlocked()) {
+        project::incAnimationUpdate();
+        nicxlive::core::inUpdate();
+    }
     core::ngBeginLoopNoEv();
+    processUiActions();
     if (core::ngShouldProcess()) updateContents();
     core::ngEndLoop();
 }
@@ -203,11 +223,26 @@ int ngRunEditor(Arguments args) {
         const auto stopBackgroundServices = [&] {
             if (servicesStopped) return;
             servicesStopped = true;
-            panels::autorig::ngAutoRigStopAll();
+            // Also run on smoke and exception exits that bypass normal window finalization.
+            const auto stop = [](const char* name, auto shutdown) noexcept {
+                try {
+                    shutdown();
+                } catch (...) {
+                    core::ngReportBackgroundFailure(name, std::current_exception());
+                }
+            };
 #if defined(NG_HAVE_MCP)
-            api::mcp::server::ngMcpStop();
+            stop("MCP stop request", api::mcp::server::ngMcpRequestStop);
 #endif
-            panels::agent::ngAcpStopAll();
+            stop("ACP shutdown", panels::agent::ngAcpStopAll);
+            stop("AutoRig shutdown", panels::autorig::ngAutoRigStopAll);
+            stop("AutoMesh batch shutdown", windows::automeshbatch::ngShutdownAutoMeshBatches);
+            stop("AutoMesh shutdown", commands::automesh::dynamic::ngShutdownAutoMeshJobs);
+#if defined(NG_HAVE_MCP)
+            // A tool may be waiting in CommandResult::waitForCompletion() until cancellation is delivered.
+            stop("MCP shutdown", api::mcp::server::ngMcpShutdown);
+#endif
+            stop("Task shutdown", core::tasks::ngTaskCancelAll);
         };
         const auto run = [&]() -> int {
             core::settings::incSettingsLoad();

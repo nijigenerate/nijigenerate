@@ -24,6 +24,8 @@ void ngAcpLoadSettings();
 void ngMcpInit(compat::RetainedStringSlice host = compat::RetainedString::fromStaticLiteral("127.0.0.1"),
     std::uint16_t port = 8088);
 bool ngMcpIsRunning();
+// Stop accepting work without waiting for commands owned by the editor.
+void ngMcpRequestStop();
 void ngMcpStop();
 // Native process teardown joins the owned worker while the UI providers still exist.
 void ngMcpShutdown();

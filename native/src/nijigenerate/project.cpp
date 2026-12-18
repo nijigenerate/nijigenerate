@@ -1,4 +1,5 @@
 #include "project.hpp"
+#include <nijigenerate/autorig/worker_model.hpp>
 #include "project_animation_detail.hpp"
 #include <nodes/drawable.hpp>
 #include <param/parameter.hpp>
@@ -528,6 +529,10 @@ void incAnimationChange(compat::RetainedStringSlice name) {
     }
     const auto emittingProject = compat::ngRequireObject(activeProject);
     emittingProject->AnimationChanged.emit(incAnimationCurrent);
+}
+void ngAttachRigProject(std::shared_ptr<Project> project) {
+    if (activeProject || !project || !project->puppet) throw std::logic_error("Invalid AutoRig project handoff");
+    activeProject = std::move(project);
 }
 std::shared_ptr<Project> ngCreateHeadlessRegressionProject() {
     if (activeProject) core::asyncderivedupdate::incAsyncDerivedUpdateClearScope(activeProject->derivedUpdateScope);

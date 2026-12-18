@@ -117,7 +117,7 @@ Value call(HttpTransport& transport, std::int64_t& nextId, std::string_view meth
     std::string_view paramsJson = "{}") {
     const auto id = nextId;
     nextId = std::bit_cast<std::int64_t>(std::bit_cast<std::uint64_t>(nextId) + 1u);
-    auto response = transport.postJson(rpcRequest(id, method, paramsJson));
+    auto response = transport.postJson(rpcRequest(id, method, paramsJson), method == "initialize");
     enforce(response.is_object(), "MCP response is not a JSON object", 86);
     if (object(response).if_contains("error")) {
         const auto serialized = serialize(get(response, "error"));

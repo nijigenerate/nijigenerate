@@ -73,6 +73,7 @@ public:
 };
 
 std::shared_ptr<Command> ngEnsureApplyAutoMeshCommand(compat::RetainedStringSlice id);
+void ngCollectFailedAutoMeshJobs();
 void ngShutdownAutoMeshJobs();
 
 

@@ -1,3 +1,4 @@
+#include <nijigenerate/autorig/worker_model.hpp>
 #include "native_stage.hpp"
 #include "detail/native_stage.hpp"
 #include "geometry.hpp"
@@ -5,10 +6,12 @@
 #include <nijigenerate/ext/nodes/exdepthbone_node.hpp>
 #include <nijigenerate/ext/nodes/exdepthmapped.hpp>
 #include <nijigenerate/core/typed_format.hpp>
-#include <nijigenerate/compat/array_range_error.hpp>
 #include <nodes/projectable.hpp>
 #include <param/binding_impl.hpp>
+#include <algorithm>
+#include <cmath>
 #include <set>
+#include <vector>
 
 namespace nijigenerate::autorig::deterministic::native_detail {
 using namespace evidence::detail;
@@ -19,16 +22,15 @@ template<class... Keys> Json field(const Json& value, std::string_view key, Keys
     else return result;
 }
 Json absentArray() { return core::settings::SettingsJsonArray{}; }
-template<class Values> Json numberArray(const Values& values) {
-    core::settings::SettingsJsonArray result;
-    for (auto value : values) result.append(Json(value));
-    return result;
-}
 using DeformationBinding = nicxlive::core::param::DeformationParameterBinding;
 using ValueBinding = nicxlive::core::param::ValueParameterBinding;
-using Vec2 = nicxlive::core::math::Vec2;
 using Vec2u = nicxlive::core::param::Vec2u;
 using Points = compat::Slice<contracts::Point2>;
+struct GridSample {
+    compat::RetainedString parameter;
+    Json key;
+    Points points;
+};
 core::settings::SettingsString exceptionMessage(const compat::ThrowableException& error) {
     return core::settings::SettingsString(error.msg);
 }
@@ -51,7 +53,7 @@ bool influenceRulesEqual(const ext::nodes::ExDepthInfluenceRule& left,
 
 Json verifyRig(Json state, Json program, Task task) {
     enforceNative(field(state, "program_sha256").as_string() == field(program, "content_sha256").as_string(),"Rig program ownership mismatch",1609);
-    core::settings::SettingsJsonArray grids, localPoses, findings, orientationFindings;
+    core::settings::SettingsJsonArray localPoses, findings, gridFindings, orientationFindings;
     if (state.sourceObjectRef().if_contains("rig_exclusions")) {
         const auto exclusionCheck = evidence::ngRigVerifyExclusions(state, program);
         for (auto violation : exclusionCheck.sourceIndexValue("violations").sourceArrayValue())
@@ -60,7 +62,7 @@ Json verifyRig(Json state, Json program, Task task) {
     }
     std::size_t boneCount = 0, keyCount = 0, intermediateCount = 0;
     const bool humanoid = stringGet(state, "kind", "humanoid") == "humanoid";
-    framework::Text snapshotSignature;
+    compat::RetainedString signatureInput;
     auto sourceFrames = verifySourceFrames(state, task, true);
     for (auto check : sourceFrames.sourceArrayValue())
         if (const auto error = check.sourceObjectRef().if_contains("error"))
@@ -68,7 +70,7 @@ Json verifyRig(Json state, Json program, Task task) {
                 {stringLiteralEvidence("check"),"source_uv"}, {stringLiteralEvidence("message"),*error}}));
     task->runOnMainThread([&] {
         auto puppet = project::incActivePuppet();
-        snapshotSignature = editorSignature(puppet);
+        signatureInput = captureEditorSignatureInput(puppet);
         auto root = std::dynamic_pointer_cast<ext::nodes::ExDepthRigRoot>(
             puppet->findNodeById(uuid(field(state, "rigRoot"))));
         enforceNative(bool(root),"Saved DepthRigRoot is missing",1619);
@@ -254,9 +256,15 @@ Json verifyRig(Json state, Json program, Task task) {
                 "Saved feature composite grid changed",1710);
         }
     });
+    const auto snapshotSignature = editorSignature(std::move(signatureInput));
+    signatureInput = {};
     NativeIntegerMap<std::uint32_t, bool> inspectedGrids;
     for (auto target : field(state, "targets").sourceArrayValue()) {
         ngRigCheckpoint(task);
+        Points rest;
+        compat::Slice<float> depths;
+        std::vector<GridSample> samples;
+        bool captured = false;
         task->runOnMainThread([&] {
             auto puppet = project::incActivePuppet();
             auto part = std::dynamic_pointer_cast<nicxlive::core::nodes::Part>(puppet->findNodeById(uuid(field(target, "part"))));
@@ -270,30 +278,22 @@ Json verifyRig(Json state, Json program, Task task) {
             auto grid = std::dynamic_pointer_cast<nicxlive::core::nodes::Deformable>(puppet->findNodeById(gridId));
             auto mapped = std::dynamic_pointer_cast<ext::nodes::DepthMappedNode>(grid);
             enforceNative(part && grid && mapped,"Saved material or carrier is missing",1727);
-            const auto depthCount = mapped->copyDepths().size();
-            const auto vertexCount = grid->getVertices().size();
-            enforceNative(depthCount == vertexCount,"Saved grid depth count mismatch",1729);
-            Points rest;
-            const auto initialVertices = grid->getVertices();
-            for (std::size_t i = 0, count = initialVertices.size(); i < count; ++i) {
-                (void)initialVertices.at(i);
-                rest.append(contracts::Point2{});
-            }
-            const auto restCount = grid->getVertices().size();
-            for (std::size_t i = 0; i < restCount; ++i) {
-                if (i >= rest.size()) throw compat::ngStaticError<compat::ArrayIndexError>(i, rest.size(),
-                    compat::RetainedString::fromStaticLiteral("source/nijigenerate/autorig/deterministic/native.d"),1732);
-                auto& destination = rest[i];
-                const auto xVertices = grid->getVertices();
-                if (i >= xVertices.size()) throw compat::ngStaticError<compat::ArrayIndexError>(i, xVertices.size(),
-                    compat::RetainedString::fromStaticLiteral("source/nijigenerate/autorig/deterministic/native.d"),1732);
-                const auto x = xVertices.at(i).x;
-                const auto yVertices = grid->getVertices();
-                if (i >= yVertices.size()) throw compat::ngStaticError<compat::ArrayIndexError>(i, yVertices.size(),
-                    compat::RetainedString::fromStaticLiteral("source/nijigenerate/autorig/deterministic/native.d"),1732);
-                destination = contracts::Point2{x,yVertices.at(i).y};
-            }
-            core::settings::SettingsJsonArray keys;
+            const auto& vertices = grid->getVertices();
+            depths = mapped->copyDepths();
+            enforceNative(depths.size() == vertices.size(),"Saved grid depth count mismatch",1729);
+            rest.resize(vertices.size());
+            for (std::size_t i = 0; i < vertices.size(); ++i)
+                rest[i] = contracts::Point2{vertices[i].x, vertices[i].y};
+            captured = true;
+
+            const auto appendSample = [&](compat::RetainedString name, Json key, const auto& offsets) {
+                auto posed = rest.duplicate();
+                for (std::size_t i = 0; i < offsets.size(); ++i) {
+                    posed[i][0] += offsets[i].x;
+                    posed[i][1] += offsets[i].y;
+                }
+                samples.push_back({std::move(name), std::move(key), std::move(posed)});
+            };
             for (const auto name : std::array<compat::RetainedString,4>{
                     compat::RetainedString::fromStaticLiteral("Face::Yaw-Pitch"),
                     compat::RetainedString::fromStaticLiteral("Face::Roll"),
@@ -308,10 +308,7 @@ Json verifyRig(Json state, Json program, Task task) {
                         enforceNativeLazy(binding->isSet(index),[&] { return nativeText({"Saved angle key was not baked: ",name.view()}); },1740);
                         auto offsets = binding->getValue(index).vertexOffsets;
                         enforceNative(offsets.size() == rest.size(),"Saved angle key vertex count mismatch",1742);
-                        Points posed;
-                        for (std::size_t i = 0; i < rest.size(); ++i)
-                            posed.append(contracts::Point2{rest[i][0] + offsets[i].x, rest[i][1] + offsets[i].y});
-                        keys.append(objectEvidence({{stringLiteralEvidence("parameter"), core::settings::SettingsString(name)}, {stringLiteralEvidence("key"), array({x, y})}, {stringLiteralEvidence("points"), ngRigPointsJson(posed)}}));
+                        appendSample(name, array({x, y}), offsets);
                         ++keyCount;
                     }
                 for (std::size_t y = 0, ny = std::max(std::size_t(1), parameter->axisPoints[1].size() - 1); y < ny; ++y)
@@ -321,11 +318,8 @@ Json verifyRig(Json state, Json program, Task task) {
                                 : std::initializer_list<float>{0.f}) {
                                 auto offsets = binding->interpolate({static_cast<unsigned>(x), static_cast<unsigned>(y)}, {fx, fy}).vertexOffsets;
                                 enforceNative(offsets.size() == rest.size(),"Saved intermediate angle vertex count mismatch",1754);
-                                Points posed;
-                                for (std::size_t i = 0; i < rest.size(); ++i)
-                                    posed.append(contracts::Point2{rest[i][0] + offsets[i].x, rest[i][1] + offsets[i].y});
-                                keys.append(objectEvidence({{stringLiteralEvidence("parameter"), core::settings::SettingsString(name)}, {stringLiteralEvidence("key"), array({static_cast<float>(x) + fx, static_cast<float>(y) + fy})},
-                                    {stringLiteralEvidence("points"), ngRigPointsJson(posed)}, {stringLiteralEvidence("intermediate"), true}}));
+                                appendSample(name, array({static_cast<float>(x) + fx, static_cast<float>(y) + fy}),
+                                    offsets);
                                 ++intermediateCount;
                             }
             }
@@ -335,7 +329,7 @@ Json verifyRig(Json state, Json program, Task task) {
                 {compat::RetainedString::fromStaticLiteral("Face::Roll"),
                     compat::RetainedString::fromStaticLiteral("Body::Roll")}}})
                 for (float a : {-1.f, 0.f, 1.f}) for (float b : {-1.f, 0.f, 1.f}) {
-                    Points posed; for (auto p : rest) posed.append(p);
+                    auto posed = rest.duplicate();
                     for (std::size_t j = 0; j < pair.size(); ++j) {
                         auto parameter = parameterByName(puppet, pair[j]);
                         auto binding = std::dynamic_pointer_cast<DeformationBinding>(parameter->getBinding(grid, "deform"));
@@ -358,13 +352,29 @@ Json verifyRig(Json state, Json program, Task task) {
                             posed[i][0] += offsets[i].x; posed[i][1] += offsets[i].y;
                         }
                     }
-                    keys.append(objectEvidence({{stringLiteralEvidence("parameter"), core::settings::SettingsString(nativeText({pair[0].view()," + ",pair[1].view()}))}, {stringLiteralEvidence("key"), array({a, b})},
-                        {stringLiteralEvidence("points"), ngRigPointsJson(posed)}, {stringLiteralEvidence("combined"), true}}));
+                    samples.push_back({nativeText({pair[0].view(), " + ", pair[1].view()}), array({a, b}),
+                        std::move(posed)});
                     ++intermediateCount;
                 }
-            grids.append(objectEvidence({{stringLiteralEvidence("part"), field(target, "part")}, {stringLiteralEvidence("columns"), field(target, "xs").sourceArrayValue().size()},
-                {stringLiteralEvidence("rest"), ngRigPointsJson(rest)}, {stringLiteralEvidence("keys"), keys}, {stringLiteralEvidence("depth"), numberArray(mapped->copyDepths())}}));
         });
+        if (!captured) continue;
+
+        // Validate each detached grid on the worker and release it before capturing the next one.
+        enforceNative(std::ranges::all_of(depths, [](float depth) { return std::isfinite(depth); }),
+            "Nonfinite rig number", __LINE__);
+        geometry::ngRigValidateGrid(rest, field(target, "xs").sourceArrayValue().size(), 0);
+        for (const auto& sample : samples) {
+            ngRigCheckpoint(task);
+            // A 3D surface can turn edge-on or face away in the 2D projection.
+            const auto finite = [](const auto& point) {
+                return std::isfinite(point[0]) && std::isfinite(point[1]);
+            };
+            if (!std::ranges::all_of(sample.points, finite))
+                gridFindings.append(objectEvidence({{stringLiteralEvidence("part"), field(target, "part")},
+                    {stringLiteralEvidence("parameter"), core::settings::SettingsString(sample.parameter)},
+                    {stringLiteralEvidence("key"), sample.key},
+                    {stringLiteralEvidence("message"), "Nonfinite rig number"}}));
+        }
     }
     for (auto mechanism : field(state, "controls", "mechanisms").sourceArrayValue())
         for (auto operation : field(mechanism, "operations").sourceArrayValue()) {
@@ -510,28 +520,12 @@ Json verifyRig(Json state, Json program, Task task) {
             }
             enforceNative(found,"Saved shoulder welding link is missing",1881);
         }
-        enforceNative(editorSignature(puppet) == snapshotSignature,"Model changed during saved rig snapshots",1883);
+        signatureInput = captureEditorSignatureInput(puppet);
     });
-    for (auto grid : grids) {
-        const auto depth = ngRigNumbers(field(grid, "depth"));
-        auto rest = ngRigPoints(field(grid, "rest"));
-        geometry::ngRigValidateGrid(rest, static_cast<std::size_t>(ngRigNumber(field(grid, "columns"))), 0);
-        for (auto key : field(grid, "keys").sourceArrayValue()) {
-            ngRigCheckpoint(task);
-            try {
-                const auto points = ngRigPoints(field(key, "points"));
-                // A 3D surface can turn edge-on or face away in the 2D projection.
-                enforceNative(points.size() == rest.size(), "Projected grid vertex count differs", 1890);
-                for (const auto point : points)
-                    enforceNative(std::isfinite(point[0]) && std::isfinite(point[1]),
-                        "Nonfinite projected grid point", 1891);
-            } catch (const std::bad_alloc&) { throw; }
-            catch (const compat::ThrowableException& error) {
-                findings.append(objectEvidence({{stringLiteralEvidence("part"), field(grid, "part")}, {stringLiteralEvidence("parameter"), field(key, "parameter")},
-                    {stringLiteralEvidence("key"), field(key, "key")}, {stringLiteralEvidence("message"), exceptionMessage(error)}}));
-            }
-        }
-    }
+    enforceNative(editorSignature(std::move(signatureInput)) == snapshotSignature,
+        "Model changed during saved rig snapshots", 1883);
+    signatureInput = {};
+    for (auto finding : gridFindings) findings.append(finding);
     for (auto local : localPoses) for (auto sample : field(local, "samples").sourceArrayValue()) {
         ngRigCheckpoint(task);
         try {
@@ -561,6 +555,8 @@ Json verifyRig(Json state, Json program, Task task) {
         {stringLiteralEvidence("source_uv_readback"), sourceFrames}, {stringLiteralEvidence("readback_verified"), true},
         {stringLiteralEvidence("program_sha256"), field(program, "content_sha256")}, {stringLiteralEvidence("model_sha256"), field(state, "model_sha256")},
         {stringLiteralEvidence("visual_review_required"), true}});
+    // Viewport rendering requires the committed project and the UI's camera.
+    if (state.sourceObjectRef().if_contains("neutral_render")) ngFinishRigEdit();
     auto renders = renderValidation(state, task); assignNative(report, "renders", renders);
     if (field(renders, "applicable").as_bool() && !field(renders, "neutral_passed").as_bool())
         findings.append(objectEvidence({{stringLiteralEvidence("message"), "Neutral render differs from the source"}}));

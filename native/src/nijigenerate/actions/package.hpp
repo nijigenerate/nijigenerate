@@ -2,6 +2,7 @@
 #include <nijigenerate/core/typed_format.hpp>
 
 #include <cstdint>
+#include <atomic>
 #include <array>
 #include <cstddef>
 #include <concepts>
@@ -213,10 +214,11 @@ private:
     ActionSlice<ActionPtr> derivedActions;
     LifecycleHandler cancelHandler{}, beginUndoHandler{}, endUndoHandler{}, beginRedoHandler{}, endRedoHandler{};
     MergeHandler mergeHandler{};
-    AsyncGroupActionState currentState = AsyncGroupActionState::Idle;
-    std::uint64_t currentGeneration = 1;
+    // Progress queries can observe a worker-owned token from the viewport.
+    std::atomic<AsyncGroupActionState> currentState{AsyncGroupActionState::Idle};
+    std::atomic<std::uint64_t> currentGeneration{1};
     std::size_t pendingCount{}, totalCount{}, completedCount{};
-    bool applied = true;
+    std::atomic<bool> applied{true};
     bool replayCompleted{};
     CompletionMap delegatedCompletions;
     bool recordsCompletionOrder{};

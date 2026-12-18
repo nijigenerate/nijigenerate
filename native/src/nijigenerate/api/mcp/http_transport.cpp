@@ -14,11 +14,12 @@
 #include "http_error_body.hpp"
 #include "http_auth_time.hpp"
 #include "http_route_match.hpp"
+#include "http_sessions.hpp"
 #include "http_event_runtime.hpp"
 #include "http_source_log.hpp"
 #include <nijigenerate/api/mcp/auth.hpp>
-#include <nijigenerate/api/mcp/auth_wait.hpp>
 #include <nijigenerate/api/mcp/resource_listing.hpp>
+#include <nijigenerate/api/mcp/task/task.hpp>
 #include <nijigenerate/compat/json_stringify.hpp>
 #include <nijigenerate/compat/default_random.hpp>
 #include <nijigenerate/compat/throwable.hpp>
@@ -34,13 +35,12 @@
 #include <nijigenerate/compat/phobos_string_hash.hpp>
 #include <common/resource_key_map.hpp>
 #include <common/object_key_policy.hpp>
-#include <compat/source_mutex.hpp>
 #include <compat/source_allocator.hpp>
 #include <nijigenerate/autorig/detail/json_first_pass_reader.hpp>
 #include <nijigenerate/autorig/deterministic/detail/sha256.hpp>
-#include <boost/context/detail/exception.hpp>
-#include <boost/asio/bind_cancellation_slot.hpp>
-#include <boost/asio/cancellation_signal.hpp>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <atomic>
 #include <functional>
 #include <new>
@@ -136,9 +136,37 @@ String get(const Form& form, const char (&key)[N], const char (&fallback)[M] = "
 String header(const Connection& c, std::string_view name) {
     return c.request.headers.get(name);
 }
+std::optional<std::string_view> sessionId(const Connection& c) {
+    std::optional<std::string_view> id;
+    c.request.headers.forEach([&](const auto& key, const auto& value) {
+        if (!detail::request_header_source::equalName(key.view(), "Mcp-Session-Id")) return;
+        // A duplicate or empty header is invalid, never a headerless request.
+        id = id ? std::string_view{} : value.view();
+    });
+    return id;
+}
+const Json* jsonMember(const Json* object, std::string_view key) {
+    return object && object->is_object() ? object->as_object().if_contains(key) : nullptr;
+}
+bool jsonStringEquals(const Json* object, std::string_view key, std::string_view value) {
+    const auto* item = jsonMember(object, key);
+    return item && item->is_string() && item->as_string().view() == value;
+}
+bool legacyNjcInitialize(const Json& message) {
+    const auto* params = jsonMember(&message, "params");
+    return jsonStringEquals(params, "protocolVersion", "2024-11-05") &&
+        jsonStringEquals(jsonMember(params, "clientInfo"), "name", "njc");
+}
+bool legacyNjcRequest(const Connection& c) {
+    // Older njc builds open a new socket per call and cannot send the session header.
+    return !c.request.headers.find("MCP-Protocol-Version") &&
+        !c.request.headers.find("User-Agent") &&
+        header(c, "Accept").view() == "application/json" &&
+        header(c, "Content-Type").view() == "application/json" &&
+        detail::request_header_source::equalName(header(c, "Connection").view(), "close");
+}
 std::string stringify(Json value) { return std::string(compat::ngJsonStringify(value).view()); }
 String readBodyUTF8(Connection& connection) {
-    connection.readBody();
     auto bytes = std::move(connection.body);
     connection.body.clear();
     const auto text = std::string_view(bytes);
@@ -491,29 +519,32 @@ struct HttpTransport::Impl {
     struct AccessToken {
         String clientId, subject, scopeId, resource;
         Clock::time_point expiresAt;
+        std::uint64_t grantId;
     };
     HttpTransport& owner;
+    detail::HttpSessions sessions;
     MessageHandler messageHandler;
     std::shared_ptr<detail::SourceHTTPEventRuntime> runtime;
     detail::SourceHTTPListener listener;
     asio::io_context& loop() { return runtime->context(); }
-    using ClientStream = std::shared_ptr<detail::SourceHTTPOutputStream>;
-    compat::Slice<ClientStream> clients;
-    // D's Fiber-keyed associative array retains its object keys, including a
-    // slot left behind when the message handler throws. A raw address loses
-    // that lifetime and may be recycled for another execution identity.
-    nicxlive::core::common::PolicyKeyMap<std::shared_ptr<RequestTask>, std::shared_ptr<Json>,
-        nicxlive::core::common::ObjectClassKeyPolicy<std::shared_ptr<RequestTask>>> responseSlots;
-    nicxlive::core::d_runtime::SourceMutex monitor;
-    template<class Body> void withMonitor(Body&& body) {
-        monitor.lock_nothrow();
-        compat::ngRunWithScopeExit(std::forward<Body>(body), [&] { monitor.unlock_nothrow(); });
-    }
+    // SDK replies are synchronous. Bind the target to this request only, so
+    // unrelated workers and UI notifications cannot consume its response.
+    struct Reply { Impl* owner; Json* value; };
+    inline static thread_local Reply reply{nullptr, nullptr};
+    struct Subscriber {
+        std::condition_variable_any changed;
+        std::deque<std::shared_ptr<const std::string>> pending;
+        bool closed = false;
+    };
+    std::mutex clientsMutex;
+    std::vector<std::shared_ptr<Subscriber>> clients;
+    std::mutex tokenMutex;
     String host;
     std::uint16_t port = 0;
     std::atomic_bool running{false}, shouldExit{false}, loopExited{false};
-    bool auth = true;
+    std::atomic_bool auth{true};
     String issuer, canonicalResource;
+    std::uint64_t nextGrantId = 0;
     StringMap<AccessToken> atDb;
     StringMap<AuthCode> codeDb;
     Form rtDb;
@@ -540,67 +571,45 @@ struct HttpTransport::Impl {
             listener.stopListening();
         });
     }
-    void removeClient(std::size_t index, std::size_t sourceLine) {
-        // Source re-evaluates both slices after a failed, possibly suspended
-        // write. Preserve its checked bounds and fresh concatenation rather
-        // than erasing through a potentially invalidated vector iterator.
-        const auto left = [&] {
-            if (index > clients.size()) throw compat::ngStaticError<compat::ArraySliceError>(
-                0, index, clients.size(), compat::RetainedString::fromStaticLiteral(
-                    "source/nijigenerate/api/mcp/http_transport.d"), sourceLine);
-            return clients.slice(0, index);
-        }();
-        const auto right = [&] {
-            const auto first = index + 1;
-            const auto last = clients.size();
-            if (first > last) throw compat::ngStaticError<compat::ArraySliceError>(
-                first, last, last, compat::RetainedString::fromStaticLiteral(
-                    "source/nijigenerate/api/mcp/http_transport.d"), sourceLine);
-            return clients.slice(first, last);
-        }();
-        compat::Slice<ClientStream> joined;
-        const auto count = left.size() + right.size();
-        if (count) {
-            joined = compat::Slice<ClientStream>(std::vector<ClientStream>(count));
-            std::size_t output = 0;
-            for (const auto& stream : left) joined[output++] = stream;
-            for (const auto& stream : right) joined[output++] = stream;
+    void deliver(Json message) {
+        if (reply.owner == this && reply.value) {
+            *reply.value = message;
+            reply.value = nullptr;
         }
-        clients = joined;
-    }
-    void deliver(Json message, RequestTask* origin) {
-        withMonitor([&] {
-            const auto execution = origin ? origin->shared_from_this() : std::shared_ptr<RequestTask>{};
-            if (auto found = responseSlots.find(execution); found != responseSlots.end()) {
-                *responseSlots.at(execution) = message;
-                responseSlots.erase(execution);
-            }
-            for (std::size_t i = 0; i < clients.size();) {
-                auto client = clients[i];
-                if (attempt([&] { client->writeEvent("data: " + stringify(message) + "\n\n"); })) ++i;
-                else removeClient(i, 144);
-            }
-        });
+        std::lock_guard lock(clientsMutex);
+        if (clients.empty()) return;
+        auto event = std::make_shared<const std::string>("data: " + stringify(message) + "\n\n");
+        for (const auto& client : clients) {
+            // A stalled SSE reader must not hold up other requests or grow without bound.
+            if (client->pending.size() >= 32) client->closed = true;
+            else if (!client->closed) client->pending.push_back(event);
+            client->changed.notify_one();
+        }
     }
     void performShutdownOnEventLoop() {
         running.store(false);
-        withMonitor([&] {
-            std::size_t i = 0;
-            while (i < clients.size()) {
-                auto client = clients[i];
-                attempt([&] { client->writeEvent("event: shutdown\n\n"); }); ++i;
-            }
-            clients.resize(0);
-        });
+        {
+            std::lock_guard lock(clientsMutex);
+            for (const auto& client : clients) client->changed.notify_one();
+        }
         performStopListening();
         attempt([&] {
             runtime->exitEventLoop();
         });
     }
-    bool checkToken(String token, String resource) {
-        if (atDb.find(token) == atDb.end()) return false;
-        const auto snapshot = atDb.find(token)->second;
-        return Clock::now() < snapshot.expiresAt && resource.view().starts_with(snapshot.resource.view());
+    std::optional<std::string> sessionPrincipal(const Connection& c) {
+        if (!owner.authEnabled()) return std::string{};
+        const auto value = header(c, "Authorization");
+        if (!value.view().starts_with("Bearer ")) return std::nullopt;
+        std::lock_guard lock(tokenMutex);
+        const auto found = atDb.find(value.slice(7, value.size()));
+        if (found == atDb.end()) return std::nullopt;
+        const auto& token = found->second;
+        if (Clock::now() >= token.expiresAt || !canonicalResource.view().starts_with(token.resource.view()))
+            return std::nullopt;
+        // A refresh renews the same grant. Independent approvals stay isolated,
+        // even when two local clients use the same client ID and subject.
+        return std::to_string(token.grantId);
     }
     void setUnauthorized(Connection& response) {
         response.status = 401;
@@ -609,15 +618,27 @@ struct HttpTransport::Impl {
         response.headers.set(http::field::content_type, "application/json");
         response.writeBody(stringify(object({{"error", Json(literal("invalid_token"))}})));
     }
-    bool authorized(Connection& c, bool logEventAuthorization = false) {
-        if (!owner.authEnabled()) return true;
-        auto value = header(c, "Authorization");
-        if (logEventAuthorization) detail::httpLog("[MCP/HTTP] check token=%s", value);
-        if (value.view().starts_with("Bearer ") && checkToken(value.slice(7, value.size()), canonicalResource)) return true;
-        setUnauthorized(c); return false;
+    std::optional<std::string> authorize(Connection& c) {
+        auto principal = sessionPrincipal(c);
+        if (!principal) setUnauthorized(c);
+        return principal;
+    }
+    void handleDelete(Connection& c) {
+        const auto principal = authorize(c);
+        if (!principal) return;
+        const auto id = sessionId(c);
+        if (!id || !sessions.close(*id, *principal)) {
+            c.status = 404;
+            c.writeBody("");
+            return;
+        }
+        RequestTask::current().retire();
+        c.status = 204;
+        c.writeHeader();
     }
     void handlePost(Connection& c) {
-        if (!authorized(c)) return;
+        const auto principal = authorize(c);
+        if (!principal) return;
         auto body = readBodyUTF8(c);
         Json message;
         try {
@@ -630,11 +651,21 @@ struct HttpTransport::Impl {
                 object({{"code", Json(-32700)}, {"message", Json(literal("Parse error"))}})}})));
             return;
         }
+        const bool initializing = jsonStringEquals(&message, "method", "initialize");
+        const bool listing = jsonStringEquals(&message, "method", "resources/list");
+        const auto session = sessionId(c);
+        if ((session || !initializing) &&
+            !sessions.accept(c.routedSession, *principal)) {
+            c.status = 404;
+            c.writeBody("");
+            return;
+        }
         auto response = std::allocate_shared<Json>(nicxlive::core::d_runtime::SourceAllocator<Json>{});
-        const auto fiber = RequestTask::current().shared_from_this();
-        withMonitor([&] { responseSlots[fiber] = response; });
-        owner.handleMessage(message);
-        withMonitor([&] { responseSlots.erase(fiber); });
+        {
+            if (RequestTask::current().stopToken().stop_requested()) throw detail::SourceTaskInterrupt();
+            const auto previous = std::exchange(reply, Reply{this, response.get()});
+            compat::ngRunWithScopeExit([&] { owner.handleMessage(message); }, [&] { reply = previous; });
+        }
         c.headers.set(http::field::content_type, "application/json");
         const auto idKey = literal("id");
         const auto hasId = [&] {
@@ -654,15 +685,26 @@ struct HttpTransport::Impl {
         // Keep the source's separate second lookup instead of reusing `in`'s
         // temporary AA cell or treating a non-object as a notification.
         if (!hasId || ResourceDescriptionIndex(message, idKey).value->is_null()) {
-            c.status = 204; c.writeBody("");
+            c.status = 204; c.writeHeader();
         }
         else {
-            resource_listing::rewriteResourcesListResponse(*response, message);
+            if (jsonMember(response.get(), "result") && !jsonMember(response.get(), "error")) {
+                if (initializing) {
+                    const bool legacy = !session && legacyNjcInitialize(message) && legacyNjcRequest(c);
+                    const auto id = sessions.open(*principal, legacy);
+                    RequestTask::current().adoptSession(id);
+                    c.headers.set("Mcp-Session-Id", id);
+                } else if (listing) {
+                    const auto resources = resource_listing::buildCurrentResourceList();
+                    response->sourceIndexAssignSlot(literal("result")) = resources;
+                }
+            }
             stripResourceMetadataDescriptions(*response, message); c.writeBody(stringify(*response));
         }
     }
     void handleEvents(std::shared_ptr<Connection> c) {
-        if (!authorized(*c, true)) return;
+        if (owner.authEnabled()) detail::httpLog("[MCP/HTTP] checking event authorization");
+        if (!authorize(*c)) return;
         c->headers.set(http::field::content_type, "text/event-stream");
         c->headers.set(http::field::cache_control, "no-cache");
         c->headers.set(http::field::connection, "keep-alive");
@@ -670,19 +712,37 @@ struct HttpTransport::Impl {
         // A failed header write must not be swallowed or register a new client.
         c->startStream();
         const auto stream = c->bodyWriter();
-        attempt([&] { stream->writeEvent(":\n\n"); });
-        withMonitor([&] { clients.append(stream); });
+        stream->writeEvent(":\n\n");
+        const auto client = std::make_shared<Subscriber>();
+        {
+            std::lock_guard lock(clientsMutex);
+            clients.push_back(client);
+        }
+        const auto stop = RequestTask::current().stopToken();
         compat::ngRunWithScopeExit([&] {
-            while (running.load()) {
-                ngSleep(std::chrono::seconds(10));
-                if (!running.load()) break;
-                if (!attempt([&] { stream->writeEvent(": heartbeat\n\n"); })) break;
+            for (;;) {
+                std::shared_ptr<const std::string> event;
+                {
+                    std::unique_lock lock(clientsMutex);
+                    client->changed.wait_for(lock, stop, std::chrono::seconds(10), [&] {
+                        return !running.load() || client->closed || !client->pending.empty();
+                    });
+                    if (stop.stop_requested() || client->closed) break;
+                    if (!running.load()) {
+                        lock.unlock();
+                        stream->writeEvent("event: shutdown\n\n");
+                        break;
+                    }
+                    if (!client->pending.empty()) {
+                        event = std::move(client->pending.front());
+                        client->pending.pop_front();
+                    }
+                }
+                stream->writeEvent(event ? *event : ": heartbeat\n\n");
             }
         }, [&] {
-            withMonitor([&] {
-                auto found = std::find(clients.begin(), clients.end(), stream);
-                if (found != clients.end()) removeClient(static_cast<std::size_t>(found - clients.begin()), 291);
-            });
+            std::lock_guard lock(clientsMutex);
+            std::erase(clients, client);
         });
     }
     void handleProtectedResourceMetadata(Connection& c) {
@@ -736,6 +796,7 @@ struct HttpTransport::Impl {
         String location;
         if (decision.view() == "approve") {
             auto code = randToken(literal("code_"));
+            std::lock_guard lock(tokenMutex);
             codeDb[code] = {client, redirect, challenge, scope, resource, Clock::now() + std::chrono::hours(365 * 24)};
             location = concatenate({redirect, literal("?code="), code, literal("&state="), state});
         } else location = concatenate({redirect, literal("?error=access_denied&state="), state});
@@ -746,7 +807,9 @@ struct HttpTransport::Impl {
         const auto body = readBodyUTF8(c);
         auto form = parseForm(body); auto grant = get(form, "grant_type");
         c.headers.set(http::field::content_type, "application/json");
+        std::unique_lock tokenLock(tokenMutex);
         auto fail = [&]<std::size_t N>(const char (&body)[N]) {
+            tokenLock.unlock();
             c.status = 400;
             c.writeBody(std::string(body, N - 1));
         };
@@ -763,8 +826,9 @@ struct HttpTransport::Impl {
             if (resource != ac.resource) { fail(R"({"error":"invalid_target"})"); return; }
             auto at = randToken(literal("at_")), rt = randToken(literal("rt_"));
             atDb[at] = {ac.clientId, literal("local-user"), ac.scopeId, ac.resource,
-                Clock::now() + std::chrono::seconds(3600)};
+                Clock::now() + std::chrono::seconds(3600), ++nextGrantId};
             rtDb[rt] = at;
+            tokenLock.unlock();
             const auto result = object({{"access_token", Json(at)}, {"token_type", Json(literal("Bearer"))},
                 {"expires_in", Json(3600)}, {"refresh_token", Json(rt)}, {"scope", Json(ac.scopeId)}});
             c.status = 200; c.writeBody(stringify(result)); return;
@@ -779,8 +843,10 @@ struct HttpTransport::Impl {
             auto old = atDb.at(oldAt);
             if (old.resource != resource) { fail(R"({"error":"invalid_target"})"); return; }
             auto at = randToken(literal("at_"));
-            atDb[at] = {old.clientId, old.subject, old.scopeId, old.resource, Clock::now() + std::chrono::seconds(3600)};
+            old.expiresAt = Clock::now() + std::chrono::seconds(3600);
+            atDb[at] = old;
             rtDb[rt] = at;
+            tokenLock.unlock();
             const auto result = object({{"access_token", Json(at)}, {"token_type", Json(literal("Bearer"))},
                 {"expires_in", Json(3600)}, {"refresh_token", Json(rt)}, {"scope", Json(old.scopeId)}});
             c.status = 200; c.writeBody(stringify(result)); return;
@@ -792,6 +858,12 @@ struct HttpTransport::Impl {
         const auto method = c->request.method;
         using Route = detail::SourceLiteralRoute;
         if (detail::sourceHTTPRouteMatches(Route::mcp, method, path)) handlePost(*c);
+        else if (detail::sourceHTTPRouteMatches(Route::mcpDelete, method, path)) handleDelete(*c);
+        else if (detail::sourceHTTPRouteMatches(Route::mcpGet, method, path)) {
+            c->status = 405;
+            c->headers.set(http::field::allow, "POST, DELETE");
+            c->writeBody("");
+        }
         else if (detail::sourceHTTPRouteMatches(Route::events, method, path)) handleEvents(c);
         else if (detail::sourceHTTPRouteMatches(Route::protectedResourceMetadata, method, path)) handleProtectedResourceMetadata(*c);
         else if (detail::sourceHTTPRouteMatches(Route::authorizationServerMetadata, method, path)) handleASMetadata(*c);
@@ -810,230 +882,200 @@ struct HttpTransport::Impl {
             writeDefaultError(*c, 404, std::nullopt, std::move(debugMessage));
         }
     }
-    static bool waitForData(const std::shared_ptr<Connection>& connection) {
-        if (!connection->isOpen()) return false;
-        if (connection->input.size()) return true;
-        struct InitialRead {
-            bool armed = true;
-            bool expired = false;
-            bool finished = false;
-            bool abandoned = false;
-            bool timerFired = false;
-            std::size_t bytes = 0;
-            asio::cancellation_signal cancelRead;
-            compat::SharedDelegate<void(Error)> completion;
-        };
-        const auto state = std::make_shared<InitialRead>();
-        const auto timer = std::make_shared<asio::steady_timer>(connection->socket.get_executor());
-        timer->expires_after(std::chrono::seconds(10));
-        const auto cancelWait = [&] {
-            state->armed = false;
-            state->completion = {};
-            if (!state->finished) {
-                state->abandoned = true;
-                state->cancelRead.emit(asio::cancellation_type::total);
-            }
-            if (!state->timerFired) { Error ignored; timer->cancel(); }
-        };
-        bool available = false;
-        connection->withReadSocketReference([&] { compat::ngRunWithScopeExit([&] {
-            try {
-                RequestTask::current().await([&](auto done) {
-                    state->completion = std::move(done);
-                    timer->async_wait([state](Error error) {
-                        if (!error) state->timerFired = true;
-                        if (!error && state->armed) {
-                            state->expired = true;
-                            state->armed = false;
-                            auto complete = std::exchange(state->completion, {});
-                            if (complete) complete(asio::error::timed_out);
-                        }
-                    });
-                    connection->readSome(asio::bind_cancellation_slot(state->cancelRead.slot(),
-                        [state](Error error, std::size_t bytes) {
-                            if (state->abandoned) return;
-                            state->armed = false;
-                            state->finished = true;
-                            state->bytes = bytes;
-                            auto complete = std::exchange(state->completion, {});
-                            if (complete) complete(error);
-                        }));
-                });
-            } catch (const boost::system::system_error&) {
-                // Source waitForData returns false for an empty disconnected/error
-                // result; an actual start failure still propagates separately.
-                if (!state->finished && !state->expired) throw;
-            }
-            // Like asyncAwaitAny, a read that fires before the task resumes wins
-            // over an already-fired timer. Otherwise scope exit cancels only this
-            // read; late Asio cancellation completion cannot call stack locals.
-            // TCPConnection.waitForDataEx rejects an invalidated connection
-            // context before exposing even a previously completed read.
-            available = connection->isOpen() && state->finished && state->bytes != 0;
-        }, cancelWait);
-        });
-        return available;
-    }
-    static void processConnection(const std::shared_ptr<Connection>& c,
-        const std::shared_ptr<detail::SourceHTTPServerContext>& server) {
-        compat::ngRunWithScopeExit([&] {
+    // A peer owns the wire, never a thread. Only complete requests enter a
+    // session FIFO. Idle sockets and partial uploads cannot block other peers.
+    struct Peer : std::enable_shared_from_this<Peer> {
+        Impl& transport;
+        std::weak_ptr<detail::SourceHTTPServerContext> server;
+        Tcp::socket socket;
+        asio::steady_timer deadline;
+        std::string input;
+        bool closed = false;
+
+        Peer(Impl& owner, Tcp::socket value, std::shared_ptr<detail::SourceHTTPServerContext> context)
+            : transport(owner), server(context), socket(std::move(value)), deadline(socket.get_executor()) {
             Error ignored;
-            c->socket.set_option(Tcp::no_delay(true), ignored);
-            if (!waitForData(c)) {
-                httpSourceLog(SourceLogLevel::debug_,
-                    "Client didn't send the initial request in a timely manner. Closing connection.");
-                return;
-            }
-            while (true) {
-                // handleRequest captures its real UTC instant before inspecting
-                // virtual hosts, even when the listener has just become empty.
-                const auto requestTime = detail::SourceAuthClock::now();
-                auto requestHandler = server->defaultRequestHandler();
-                if (!requestHandler) {
-                    httpSourceLog(SourceLogLevel::warn,
-                        "Didn't find a HTTP listening context for incoming connection. Dropping.");
-                    break;
-                }
-                c->request = {}; c->headers.clear(); c->status = 200; c->streaming = false;
-                bool parsed = false;
-                bool keepAlive = false;
-                try {
-                    c->read(requestTime, [&] {
-                        requestHandler = server->selectRequestHandler(c->request.headers.get("Host").view(), requestHandler);
-                    });
-                    parsed = true;
-                    keepAlive = c->persistent();
-                    c->logRequestEntry();
-                    requestHandler(c);
-                } catch (const boost::context::detail::forced_unwind&) { throw; }
-                catch (const detail::IdleTimeout&) { break; }
-                catch (const detail::HTTPStatusException& error) {
-                    if (!c->responseStarted)
-                        writeDefaultError(*c, static_cast<unsigned>(error.status()), error.msg,
-                            error.debugMessage.retainedString());
-                    else httpSourceLog(SourceLogLevel::diagnostic,
-                        "HTTPStatusException while writing the response: %s", [&] { return std::tuple(error.msg); });
-#ifndef NDEBUG
-                    httpSourceLog(SourceLogLevel::debug_, "Exception while handling request %s %s: %s", [&] {
-                        const auto method = detail::sourceHTTPMethodString(c->request.method);
-                        const auto uri = c->request.requestURI.retainedString();
-                        const auto diagnostic = exceptionDebug(error);
-                        return std::tuple(method, uri, diagnostic);
-                    });
-#endif
-                    if (!parsed || c->responseStarted || detail::sourceJustifiesConnectionClose(error.status()))
-                        keepAlive = false;
-                } catch (const std::bad_alloc&) { throw; }
-                catch (const std::exception& error) {
-                    // Vibe catches Exception here. Canonical Error
-                    // carriers must escape rather than become HTTP 500.
-                    const auto status = parsed ? 500u : 400u;
-                    const auto debugMessage = exceptionDebug(error);
-                    if (!c->responseStarted && c->connected())
-                        writeDefaultError(*c, status, std::nullopt, debugMessage);
-                    else httpSourceLog(SourceLogLevel::diagnostic, "Error while writing the response: %s",
-                        [&] { return std::tuple(exceptionMessage(error)); });
-#ifndef NDEBUG
-                    httpSourceLog(SourceLogLevel::debug_, "Exception while handling request %s %s: %s", [&] {
-                        const auto method = detail::sourceHTTPMethodString(c->request.method);
-                        const auto uri = c->request.requestURI.retainedString();
-                        const auto diagnostic = exceptionDebug(error);
-                        return std::tuple(method, uri, diagnostic);
-                    });
-#endif
-                    if (!parsed || c->responseStarted) keepAlive = false;
-                }
-                // Source drains a persistent request before finalizing its stream;
-                // finalization failures escape to the outer connection handler.
-                if (keepAlive && c->connected()) c->drainBody();
-                if (c->streaming) c->finishStream();
-                httpSourceLog(SourceLogLevel::trace, "return %s", [&] { return std::tuple(keepAlive); });
-                if (!keepAlive) {
-                    httpSourceLog(SourceLogLevel::trace, "No keep-alive - disconnecting client.");
-                    break;
-                }
-                httpSourceLog(SourceLogLevel::trace, "Waiting for next request...");
-                if (!waitForData(c)) {
-                    if (!c->connected()) httpSourceLog(SourceLogLevel::trace, "Client disconnected.");
-                    else httpSourceLog(SourceLogLevel::debug_, "Keep-alive connection timed out!");
-                    break;
-                }
-            }
-            httpSourceLog(SourceLogLevel::trace, "Done handling connection.");
-        }, [&] { c->close(); });
-    }
-    static void accept(Tcp::socket socket, std::shared_ptr<detail::SourceHTTPServerContext> server) {
-        auto c = std::make_shared<Connection>(std::move(socket));
-        auto& eventLoop = static_cast<asio::io_context&>(c->socket.get_executor().context());
-        c->task = detail::sourceTaskSchedulerFor(eventLoop).createTask();
-        c->task->onTermination([c] { c->close(); });
-        try {
-            c->task->start([c, server = std::move(server)] {
-                compat::ngRunWithScopeExit([&] {
-                Error endpointError;
-                const auto peer = c->socket.remote_endpoint(endpointError);
-                if (endpointError) httpSourceLog(SourceLogLevel::warn,
-                    "Failed to get remote address for TCP connection");
-                try { processConnection(c, server); }
-                catch (const std::bad_alloc&) { throw; }
-                catch (const std::exception& error) {
-                    httpSourceLog(SourceLogLevel::error, "HTTP connection handler has thrown at the peer %s: %s", [&] {
-                        const auto peerText = endpointError ? literal("<UNSPEC>") : detail::sourceHTTPPeerAddress(peer);
-                        return std::tuple(peerText, exceptionMessage(error));
-                    });
-#ifndef NDEBUG
-                    httpSourceLog(SourceLogLevel::debug_, "Full error: %s",
-                        [&] { return std::tuple(exceptionDebug(error)); });
-#endif
-                    try { c->close(); }
-                    catch (const std::bad_alloc&) { throw; }
-                    catch (const std::exception& closeError) {
-                        httpSourceLog(SourceLogLevel::error, "Failed to close connection: %s",
-                            [&] { return std::tuple(exceptionMessage(closeError)); });
-                    }
-                }
-                }, [&] { c->task.reset(); });
-            });
-        } catch (...) { c->task.reset(); throw; }
-    }
-    struct PeriodicShutdown {
-        bool running = false;
-        bool pending = false;
-        bool stopped = false;
-    };
-    void shutdownTick(std::shared_ptr<asio::steady_timer> timer, bool first = true,
-        std::shared_ptr<PeriodicShutdown> state = {}) {
-        if (first) {
-            state = std::make_shared<PeriodicShutdown>();
-            timer->expires_after(std::chrono::milliseconds(100));
+            socket.set_option(Tcp::no_delay(true), ignored);
         }
-        timer->async_wait(runtime->scheduler().trackNativeCompletion(
-            [this, timer, state, lifetime = owner.shared_from_this()](Error error) {
-            if (error || state->stopped) return;
-            detail::SourceYieldLock callbackLock(runtime->scheduler(), literal("vibe/core/core.d").retainedString(), 1663);
-            auto next = timer->expiry();
-            const auto firedAt = std::chrono::steady_clock::now();
-            do next += std::chrono::milliseconds(100);
-            while (next <= firedAt);
-            timer->expires_at(next);
-            shutdownTick(timer, false, state);
-            if (state->running) { state->pending = true; return; }
-            state->running = true;
-            const auto task = runtime->scheduler().createTask();
-            task->start([this, timer, state, lifetime] {
-                (void)lifetime;
-                compat::ngRunWithScopeExit([&] {
-                    do {
-                        state->pending = false;
-                        if (shouldExit.load()) {
-                            state->stopped = true;
-                            timer->cancel();
-                            performShutdownOnEventLoop();
-                        }
-                    } while (state->pending && !state->stopped);
-                }, [&] { state->running = false; });
+        void close() noexcept {
+            closed = true;
+            Error ignored;
+            socket.close(ignored);
+            try { deadline.cancel(); } catch (...) {}
+        }
+        void armTimeout() {
+            deadline.expires_after(std::chrono::seconds(10));
+            deadline.async_wait([weak = weak_from_this()](Error error) {
+                if (error) return;
+                if (auto peer = weak.lock()) peer->close();
             });
-        }));
+        }
+        void next() {
+            asio::co_spawn(socket.get_executor(), receive(),
+                [self = shared_from_this()](std::exception_ptr error) {
+                    if (error) self->close();
+                });
+        }
+        asio::awaitable<void> readBytes(std::size_t size) {
+            if (size > input.size()) {
+                co_await asio::async_read(socket, asio::dynamic_buffer(input),
+                    asio::transfer_exactly(size - input.size()), asio::use_awaitable);
+            }
+        }
+        asio::awaitable<void> readBody(Connection& c) {
+            if (detail::request_header_source::equalName(c.request.headers.get("Expect").view(), "100-continue")) {
+                constexpr std::string_view interim = "HTTP/1.1 100 Continue\r\n\r\n";
+                co_await asio::async_write(socket, asio::buffer(interim), asio::use_awaitable);
+            }
+            if (!c.chunked) {
+                co_await readBytes(c.contentLength);
+                c.body.assign(input, 0, c.contentLength);
+                input.erase(0, c.contentLength);
+                co_return;
+            }
+            for (;;) {
+                const auto end = co_await asio::async_read_until(socket,
+                    asio::dynamic_buffer(input, 16384), "\r\n", asio::use_awaitable);
+                const auto count = detail::requestChunkLength(std::string_view(input).substr(0, end - 2));
+                if (count > 2097152 - c.body.size())
+                    throw detail::HTTPStatusException(413,
+                        compat::RetainedString::fromStaticLiteral("Request Entity Too Large"), 1838);
+                input.erase(0, end);
+                const auto size = static_cast<std::size_t>(count);
+                co_await readBytes(size + 2);
+                if (input.compare(size, 2, "\r\n") != 0) throw std::runtime_error("Bad chunk footer");
+                c.body.append(input, 0, size);
+                input.erase(0, size + 2);
+                if (!size) co_return;
+            }
+        }
+        asio::awaitable<void> receive() {
+            armTimeout();
+            auto c = std::make_shared<Connection>();
+            try {
+                const auto end = co_await asio::async_read_until(socket,
+                    asio::dynamic_buffer(input, 16384), "\r\n\r\n", asio::use_awaitable);
+                c->read(std::string_view(input).substr(0, end), detail::SourceAuthClock::now());
+                input.erase(0, end);
+                co_await readBody(*c);
+                deadline.cancel();
+                const auto context = server.lock();
+                if (!context || closed) co_return;
+                auto handler = context->selectRequestHandler(c->request.headers.get("Host").view(),
+                    context->defaultRequestHandler());
+                if (!handler) co_return;
+                c->streamWrite = [weak = weak_from_this()](std::string bytes) {
+                    if (auto peer = weak.lock()) peer->sendStream(std::move(bytes));
+                    else throw detail::SourceTaskInterrupt();
+                };
+                using Route = detail::SourceLiteralRoute;
+                if (detail::sourceHTTPRouteMatches(Route::mcp, c->request.method, c->url.path.view()) ||
+                    detail::sourceHTTPRouteMatches(Route::mcpDelete, c->request.method, c->url.path.view())) {
+                    const auto id = sessionId(*c);
+                    if (const auto principal = transport.sessionPrincipal(*c))
+                        c->routedSession = transport.sessions.resolve(id.value_or(""), *principal,
+                            !id && legacyNjcRequest(*c));
+                }
+                auto job = [self = shared_from_this(), c, handler] {
+                    self->process(c, handler);
+                };
+                if (transport.runtime->scheduler().submit(c->routedSession, std::move(job))) co_return;
+                writeDefaultError(*c, 503);
+            } catch (const boost::system::system_error& error) {
+                if (error.code() != asio::error::not_found) co_return;
+                writeDefaultError(*c, 400);
+            } catch (const detail::HTTPStatusException& error) {
+                writeDefaultError(*c, static_cast<unsigned>(error.status()), error.msg,
+                    error.debugMessage.retainedString());
+            } catch (const std::exception& error) {
+                writeDefaultError(*c, 400, std::nullopt, exceptionDebug(error));
+            } catch (...) {
+                writeDefaultError(*c, 500);
+            }
+            send(std::move(c->output), false);
+        }
+        void process(const std::shared_ptr<Connection>& c, const detail::SourceHTTPRequestHandler& handler) {
+            bool keep = c->persistent();
+            try {
+                handler(c);
+                if (c->streaming) c->finishStream();
+            } catch (const detail::SourceTaskInterrupt&) {
+                keep = false;
+            } catch (const detail::HTTPStatusException& error) {
+                keep = false;
+                if (!c->responseStarted) writeDefaultError(*c, static_cast<unsigned>(error.status()),
+                    error.msg, error.debugMessage.retainedString());
+            } catch (const std::exception& error) {
+                keep = false;
+                if (!c->responseStarted) writeDefaultError(*c, 500, std::nullopt, exceptionDebug(error));
+            } catch (...) {
+                keep = false;
+                if (!c->responseStarted) writeDefaultError(*c, 500);
+            }
+            asio::post(transport.loop(), [self = shared_from_this(), bytes = std::move(c->output), keep]() mutable {
+                self->send(std::move(bytes), keep);
+            });
+        }
+        void send(std::string bytes, bool keep) {
+            if (closed) return;
+            armTimeout();
+            auto data = std::make_shared<std::string>(std::move(bytes));
+            asio::async_write(socket, asio::buffer(*data),
+                [self = shared_from_this(), data, keep](Error error, std::size_t) {
+                    if (error || !keep || self->closed) self->close();
+                    else self->next();
+                });
+        }
+        // SSE is a separate, long-lived subscription. Apply backpressure on
+        // its producer, never on the listener or an MCP session worker.
+        void sendStream(std::string bytes) {
+            struct Completion {
+                std::mutex mutex;
+                std::condition_variable_any ready;
+                bool done = false;
+                Error error;
+                void complete(Error result) {
+                    const std::lock_guard lock(mutex);
+                    error = result;
+                    done = true;
+                    ready.notify_one();
+                }
+            };
+            auto state = std::make_shared<Completion>();
+            auto data = std::make_shared<std::string>(std::move(bytes));
+            asio::post(transport.loop(), [self = shared_from_this(), state, data] {
+                if (self->closed) return state->complete(asio::error::operation_aborted);
+                self->armTimeout();
+                asio::async_write(self->socket, asio::buffer(*data),
+                    [self, state, data](Error error, std::size_t) {
+                        self->deadline.cancel();
+                        state->complete(error);
+                    });
+            });
+            std::unique_lock lock(state->mutex);
+            if (!state->ready.wait(lock, RequestTask::current().stopToken(), [&] { return state->done; }))
+                throw detail::SourceTaskInterrupt();
+            if (state->error) throw boost::system::system_error(state->error);
+        }
+    };
+    std::vector<std::weak_ptr<Peer>> peers;
+    void accept(Tcp::socket socket, std::shared_ptr<detail::SourceHTTPServerContext> server) {
+        std::erase_if(peers, [](const auto& peer) { return peer.expired(); });
+        if (peers.size() >= 64) return;
+        auto peer = std::make_shared<Peer>(*this, std::move(socket), std::move(server));
+        peers.push_back(peer);
+        peer->next();
+    }
+    void shutdownTick(const std::shared_ptr<asio::steady_timer>& timer) {
+        timer->expires_after(std::chrono::milliseconds(100));
+        timer->async_wait(runtime->scheduler().trackNativeCompletion(
+            [this, timer, lifetime = owner.weak_from_this()](Error error) {
+                const auto keepAlive = lifetime.lock();
+                if (error || !keepAlive) return;
+                runtime->scheduler().reap();
+                if (shouldExit.load()) performShutdownOnEventLoop();
+                else shutdownTick(timer);
+            }));
     }
 };
 
@@ -1077,12 +1119,20 @@ void HttpTransport::handleMessage(JsonValue message) {
 }
 void HttpTransport::sendMessage(JsonValue message) {
     const auto keepAlive = shared_from_this();
-    impl_->deliver(message, RequestTask::currentOrNull());
+    impl_->deliver(message);
 }
 void HttpTransport::run() {
     const auto keepAlive = shared_from_this();
+    impl_->sessions.clear();
     const auto cleanup = [&] {
-        impl_->running.store(false); impl_->loopExited.store(true); impl_->performStopListening();
+        impl_->running.store(false);
+        compat::ngRunWithScopeExit([&] { impl_->performStopListening(); }, [&] {
+            for (auto& weak : impl_->peers) if (auto peer = weak.lock()) peer->close();
+            impl_->peers.clear();
+            if (impl_->runtime) impl_->runtime->scheduler().shutdown();
+            impl_->sessions.clear();
+            impl_->loopExited.store(true);
+        });
     };
     compat::ngRunWithScopeExit([&] {
         detail::httpLog("[MCP/HTTP] run(): binding on %s:%s", impl_->host, impl_->port);
@@ -1091,7 +1141,9 @@ void HttpTransport::run() {
             [receiver = this, lifetime = keepAlive](std::shared_ptr<Connection> connection) {
                 (void)lifetime;
                 receiver->impl_->dispatch(std::move(connection));
-            }, &Impl::accept,
+            }, [receiver = impl_.get()](Tcp::socket socket, auto context) {
+                receiver->accept(std::move(socket), std::move(context));
+            },
             [](detail::SourceHTTPListenEvent event, std::string_view host, std::uint16_t port) {
                 if (event == detail::SourceHTTPListenEvent::listening) {
                     if (host.find(':') != std::string_view::npos) {
@@ -1109,12 +1161,8 @@ void HttpTransport::run() {
                     [&] { return std::tuple(host, port); });
             });
         impl_->running.store(true);
-        if (impl_->shouldExit.load()) {
-            // Preserve the source call before runEventLoop, including its actual
-            // exitEventLoop assertion boundary when no loop has been entered.
-            impl_->performShutdownOnEventLoop();
-            return;
-        }
+        // Close can race startup, before the event loop has even been entered.
+        if (impl_->shouldExit.load()) return;
         const auto shutdownTimer = std::make_shared<asio::steady_timer>(impl_->loop());
         impl_->shutdownTick(shutdownTimer);
         compat::ngRunWithScopeExit([&] {
@@ -1126,8 +1174,9 @@ void HttpTransport::run() {
 }
 void HttpTransport::close() {
     const auto keepAlive = shared_from_this();
+    impl_->shouldExit.store(true);
+    impl_->running.store(false);
     detail::httpLog("[MCP/HTTP] close(): request transport shutdown");
-    impl_->shouldExit.store(true); impl_->running.store(false);
 }
 bool HttpTransport::hasExited() const noexcept { return impl_->loopExited.load(); }
 std::shared_ptr<HttpTransport> createHttpTransport(String host, std::uint16_t port) {

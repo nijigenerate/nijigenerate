@@ -1,4 +1,5 @@
 #include "view_simple_commands.hpp"
+#include <nijigenerate/autorig/worker_model.hpp>
 #include <nijigenerate/commands/context.hpp>
 #include <nijigenerate/core/window.hpp>
 #include <nijigenerate/core/dbg.hpp>
@@ -6,6 +7,7 @@
 #include <nijigenerate/core/math/source_matrix_inverse.hpp>
 #include <nijigenerate/core/selector/parse_uint.hpp>
 #include <nijigenerate/project.hpp>
+#include <nijigenerate/viewport/rendered_frame.hpp>
 #include <nijigenerate/api/mcp/task/task.hpp>
 #include <nijigenerate/io/imagefmt/writer.hpp>
 #include <nijigenerate/compat/range_error.hpp>
@@ -296,13 +298,23 @@ bool incCaptureLiveViewport(int& width, int& height, runtime::SourceTextureBytes
     if (!puppet) { message = compat::RetainedString::fromStaticLiteral("No active puppet"); return false; }
     runtime::inGetViewport(width, height);
     if (width <= 0 || height <= 0) { message = compat::RetainedString::fromStaticLiteral("Viewport is empty"); return false; }
-    runtime::inSetClearColor(0, 0, 0, 0);
+    const bool usePresentedImage = api::mcp::task::ngMcpExternalCommandsBlocked() && (objects.is_null() ||
+        (::nijigenerate::autorig::modelOnWorker && objects.is_array() && objects.as_array().empty()));
+    auto& frame = ::nijigenerate::viewport::base::renderedFrame;
+    if (usePresentedImage && (frame.width != width || frame.height != height)) {
+        message = compat::RetainedString::fromStaticLiteral("No rendered frame for this viewport");
+        return false;
+    }
     bool captured = false;
     compat::ngRunWithScopeExit([&] {
-        runtime::inBeginScene(); puppet->update(); puppet->draw();
-        const bool ok = drawScreenshotOverlays(puppet, objects, message);
-        runtime::inEndScene();
-        if (!ok) return;
+        if (!usePresentedImage) {
+            runtime::inSetClearColor(0, 0, 0, 0);
+            runtime::inBeginScene(); puppet->update(); puppet->draw();
+            const bool ok = drawScreenshotOverlays(puppet, objects, message);
+            runtime::inEndScene();
+            frame.record(runtime::inGetCamera().matrix());
+            if (!ok) return;
+        }
         const auto dataLength = runtime::inViewportDataLength();
         try { data = runtime::SourceTextureBytes(dataLength, 0); }
         catch (const std::bad_alloc&) {
@@ -313,7 +325,7 @@ bool incCaptureLiveViewport(int& width, int& height, runtime::SourceTextureBytes
         runtime::inDumpViewport(data);
         runtime::inTexUnPremuliply(data);
         captured = true;
-    }, [] { core::ngResetClearColor(); });
+    }, [usePresentedImage] { if (!usePresentedImage) core::ngResetClearColor(); });
     return captured;
 }
 Json jsonVec2(Vec2 v) { return Json(Array{Json(double(v.x)), Json(double(v.y))}); }
@@ -343,8 +355,8 @@ Mat4 clipToImageMatrix(int width, int height) {
     return Mat4::translation(float(width) * 0.5f, float(height) * 0.5f, 0) *
         Mat4::scale({float(width) * 0.5f, -float(height) * 0.5f, 1});
 }
-Json buildScreenshotWorldCaptureMeta(int width, int height) {
-    auto wc = runtime::inGetCamera().matrix(); auto cw = core::math::source_matrix::inverse(wc);
+Json buildScreenshotWorldCaptureMeta(int width, int height, const Mat4& wc) {
+    auto cw = core::math::source_matrix::inverse(wc);
     auto tl = clipToWorldPoint(cw, {-1, 1}), tr = clipToWorldPoint(cw, {1, 1});
     auto br = clipToWorldPoint(cw, {1, -1}), bl = clipToWorldPoint(cw, {-1, -1});
     auto min = [](float a, float b) { return b < a ? b : a; };
@@ -477,6 +489,10 @@ CaptureLiveScreenshotCommand::CaptureLiveScreenshotCommand(SourceConstructorFram
 void CaptureLiveScreenshotCommand::sourceConstructorBody() {
     overlayObjects = Json(Array{});
 }
+bool CaptureLiveScreenshotCommand::runnable(std::shared_ptr<Context>) {
+    return !::nijigenerate::autorig::modelOnWorker || overlayObjects.is_null() ||
+        (overlayObjects.is_array() && overlayObjects.as_array().empty());
+}
 std::shared_ptr<CaptureLiveScreenshotCommand::Result> CaptureLiveScreenshotCommand::run(
         const std::shared_ptr<Context>& context) { return runTyped(context); }
 std::shared_ptr<CaptureLiveScreenshotCommand::Result> CaptureLiveScreenshotCommand::runTyped(std::shared_ptr<Context> ctx) {
@@ -507,7 +523,8 @@ std::shared_ptr<CaptureLiveScreenshotCommand::Result> CaptureLiveScreenshotComma
                 image["type"] = Json(String(compat::RetainedString::fromStaticLiteral("image"))); image["mimeType"] = Json(String(compat::RetainedString::fromStaticLiteral("image/png")));
                 image["data"] = Json(base64({png.buffer.data(), png.length}));
                 meta["width"] = Json(std::int64_t(width)); meta["height"] = Json(std::int64_t(height));
-                meta["worldCapture"] = buildScreenshotWorldCaptureMeta(width, height);
+                meta["worldCapture"] = buildScreenshotWorldCaptureMeta(width, height,
+                    ::nijigenerate::viewport::base::renderedFrame.worldToClip);
                 if (overlayObjects.is_array() && !overlayObjects.as_array().empty()) {
                     auto puppet = project::incActivePuppet();
                     if (!puppet) return failure(String(compat::RetainedString::fromStaticLiteral("No active puppet")));

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
@@ -22,9 +23,7 @@ class SourceHTTPEventRuntime;
 class SourceHTTPServerContext;
 compat::RetainedString sourceHTTPPeerAddress(const boost::asio::ip::tcp::endpoint& endpoint);
 
-// The connection adapter must be independent of any one registration. It parses
-// through the existing Connection/RequestTask engine, selecting a fresh retained
-// defaultRequestHandler() for each request BEFORE reading/parsing can suspend.
+// The listener owns every socket, including idle keep-alive connections.
 using SourceHTTPRequestHandler = compat::SharedDelegate<void(std::shared_ptr<Connection>)>;
 using SourceHTTPAccept = compat::SharedDelegate<void(boost::asio::ip::tcp::socket,
     std::shared_ptr<SourceHTTPServerContext>)>;
@@ -50,14 +49,19 @@ class SourceHTTPServerContext : public std::enable_shared_from_this<SourceHTTPSe
     boost::asio::ip::tcp::acceptor socket_;
     compat::RetainedString bindAddress_;
     std::uint16_t bindPort_;
+    mutable std::mutex hostsMutex_;
     compat::Slice<VirtualHost> hosts_;
     SourceHTTPAccept accept_;
     SourceHTTPListenLog log_;
-    struct PendingAccept { std::shared_ptr<SourceHTTPServerContext> receiver; };
+    struct PendingAccept {
+        std::shared_ptr<SourceHTTPServerContext> receiver;
+        boost::asio::ip::tcp::socket socket;
+        explicit PendingAccept(boost::asio::io_context& loop) : socket(loop) {}
+    };
     std::shared_ptr<PendingAccept> pendingAccept_;
     SourceHTTPServerContext(std::shared_ptr<SourceHTTPEventRuntime>, compat::RetainedString,
         std::uint16_t, SourceHTTPAccept, SourceHTTPListenLog);
-    void acceptNext(bool initial = false);
+    void acceptNext();
     void closeListener();
     bool removeVirtualHost(std::size_t);
 public:

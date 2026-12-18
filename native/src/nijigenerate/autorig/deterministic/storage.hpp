@@ -24,6 +24,10 @@ class RigStateStorage : public framework::AutoRigWorkspace,
         TextTable<RunBuffer> runs;
     };
     std::recursive_mutex mutex_;
+    // Readers only need the last completed snapshot, never the archive lock.
+    std::mutex metricsMutex_;
+    Json publishedMetrics_;
+    void publishMetrics();
     TextTable<Support> supports;
     struct Artifact {
         Json value;

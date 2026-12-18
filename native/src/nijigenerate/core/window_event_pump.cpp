@@ -1,7 +1,12 @@
 #include "nijigenerate/core/window.hpp"
+#include <nijigenerate/api/mcp/task/task.hpp>
+#include <nijigenerate/panels/autorig.hpp>
 #include "nijigenerate/core/window_state_internal.hpp"
 #include "nijigenerate/core/asyncderivedupdate.hpp"
 #include "nijigenerate/core/tasks.hpp"
+#include "nijigenerate/commands/automesh/dynamic.hpp"
+#include "background_failure.hpp"
+#include "nijigenerate/windows/automeshbatch.hpp"
 #include "nijigenerate/core/settings.hpp"
 #include "nijigenerate/backend/renderer.hpp"
 #include "nijigenerate/io/save.hpp"
@@ -26,6 +31,7 @@ void ngBeginLoop() {
     SDL_Event event{};
     static thread_local SDL_Event deferredMouseRelease{};
     static thread_local bool hasDeferredMouseRelease = false;
+    static thread_local bool exitAfterRig = false;
     static thread_local std::uint32_t heldMouseButtons = 0;
 
     bool sawHeldMouseMotion = false;
@@ -43,7 +49,13 @@ void ngBeginLoop() {
         bool stepAfterEvent = false;
         switch (event.type) {
         case SDL_EVENT_QUIT:
-            io::save::incExitSaveAsk();
+            if (api::mcp::task::ngMcpExternalCommandsBlocked()) {
+                exitAfterRig = true;
+                panels::autorig::ngRequestAutoRigCancel();
+            } else {
+                exitAfterRig = false;
+                io::save::incExitSaveAsk();
+            }
             break;
         case SDL_EVENT_DROP_FILE: {
             // SDL3 owns these transient bytes; retain a copy before polling again.
@@ -80,10 +92,21 @@ void ngBeginLoop() {
         }
         if (stepAfterEvent) break;
     }
+    if (exitAfterRig && !api::mcp::task::ngMcpExternalCommandsBlocked()) {
+        exitAfterRig = false;
+        io::save::incExitSaveAsk();
+    }
     asyncderivedupdate::incAsyncDerivedUpdateUpdate();
-    tasks::ngTaskUpdate();
+    try {
+        windows::automeshbatch::ngPollAutoMeshBatches();
+        commands::automesh::dynamic::ngCollectFailedAutoMeshJobs();
+        tasks::ngTaskUpdate();
+    } catch (...) {
+        const auto message = ngReportBackgroundFailure("Editor task", std::current_exception());
+        tasks::ngSetStatus(compat::RetainedStringSlice(message));
+    }
     ngBeginLoopNoEv();
-    if (!pendingProject.empty() && !widgets::modal::ngModalIsOpen() &&
+    if (!pendingProject.empty() && !api::mcp::task::ngMcpExternalCommandsBlocked() && !widgets::modal::ngModalIsOpen() &&
         settings::incSettingsGet<bool>("hasDoneQuickSetup", false) &&
         !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
         io::save::incOpenProjectAsk(std::exchange(pendingProject, {}));

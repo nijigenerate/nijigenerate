@@ -335,6 +335,10 @@ void registerTools(providers::mcp::server::MCPServer& server) {
                 mcpLog("[MCP] call %s: %s",toolName,compat::ngJsonStringify(payload));
                 using Result=std::shared_ptr<commands::CommandResult>;
                 auto result=task::ngRunInMainThread<Result>(task::MainThreadAction<Result>([instance,toolName,payload]() -> Result {
+                    // A command may have been queued before the UI requested shutdown.
+                    if (gServerStarted && !gServerEnabled)
+                        return commands::CommandResult::opCall(false,
+                            compat::RetainedString::fromStaticLiteral("MCP server is stopping"));
                     const bool owned=task::ngMcpExternalCommandsBlocked();
                     const bool presentation=commands::ngIsPresentationCommand(instance);
                     if(owned&&!commands::ngCommandAllowedInCurrentContext(instance))

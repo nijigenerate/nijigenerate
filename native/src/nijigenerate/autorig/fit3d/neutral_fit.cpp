@@ -7,6 +7,7 @@
 #include "hand_embedded.hpp"
 #include "torso_embedded.hpp"
 
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #include <boost/json.hpp>
 #include <numbers>
 #include <set>
@@ -874,6 +875,7 @@ void blendNormals(Surfaces& parts,const Template& stock,const TrunkRegistration&
 
 FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garments& garments,
     const FaceMesh* adjustedHead) {
+    core::processing::ngCheckpoint();
     const auto art=resolveRoles(stock,model);
     const auto& j=model.joints;
     const TrunkRegistration trunk(stock,j,art.trunk);
@@ -881,6 +883,7 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
     const auto color=dominantColor(art.face->image);
     FittedBody result{model.frame,{}};
     const auto emit=[&](Surface surface) {
+        core::processing::ngCheckpoint();
         result.meshes.push_back(fittedMesh(std::move(surface),model.frame));
     };
     Surfaces parts;
@@ -927,6 +930,7 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
         emit(scalpShell(head.points,posterior,art.scalp?art.scalp:art.face,
             art.face->image.width,art.face->image.height,art.face->box[3]));
     for (std::size_t s=0;s<2;++s) {
+        core::processing::ngCheckpoint();
         const char side=s?'R':'L';
         const auto suffix=std::string(".")+side;
         const auto legJoints=[&](const LegRegistration& registration,const FootRegistration* shoe) {
@@ -981,6 +985,7 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
             for (const auto prefix : {"Upper Leg","Lower Leg","Foot"})
                 make(prefix+suffix,leg.guide,[&](XYZ p){return fittedLeg(trunk,leg.registration,p);},leg.guide.details);
         }
+        core::processing::ngCheckpoint();
         auto arm=fitArm(stock,fitter,trunk,j,side,art.arms[s],art.sleeves[s],art.hands[s],art.face,
             std::array{&parts.at("Torso"),&parts.at("Lower Hip")},art.handAnchors[s]);
         result.bodyJoints["Arm.Hang"+suffix]=arm.joints[0];
@@ -1203,6 +1208,7 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
     };
     Surfaces jacketShells;
     for (const auto& [name,mask] : art.panels) {
+        core::processing::ngCheckpoint();
         if (!isJacketShell(name)) continue;
         const auto rear=name.ends_with(" rear");
         const auto shell=rear ? name.substr(0,name.size()-5) : name;
@@ -1278,6 +1284,7 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
         head.details.at("head_depth_offset_px").to_number<double>();
     const auto scalpCenter=skull.slices.at((skull.slices.rows().front()+skull.slices.rows().back())*.5)[2];
     for (const auto& [name,mask] : art.panels) {
+        core::processing::ngCheckpoint();
         if (name.starts_with("Hood") || name.starts_with("Jacket ties")) continue;
         if (isJacketShell(name)) {
             if (const auto fitted=jacketShells.find(name);fitted!=jacketShells.end())

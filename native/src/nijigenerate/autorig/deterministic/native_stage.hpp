@@ -9,6 +9,7 @@
 #include <span>
 #include <vector>
 namespace nijigenerate::actions { class AsyncGroupAction; }
+namespace nicxlive::core::nodes { class GridDeformer; }
 namespace nijigenerate::autorig::deterministic::native_detail {
 using Json=core::settings::SettingsJsonValue;
 using Task=std::shared_ptr<framework::AutoRigTaskContext>;
@@ -22,11 +23,15 @@ ParameterRef parameterByName(PuppetRef,framework::Text);
 Json verifySourceFrames(Json,Task,bool collectFailures=false);
 Json renderFrame(Task,framework::Text,Json cameraFrame={});
 Json renderValidation(Json,Task);
+compat::RetainedString captureEditorSignatureInput(PuppetRef);
+compat::RetainedString editorSignature(compat::RetainedString);
 compat::RetainedString editorSignature(PuppetRef);
 void settleDepthRefresh(Task);
 Json observeModel(Json,Task);
 Json prepareSourceGroups(Json,Task);
 void moveFittedSurfaceUnit(NodeRef unit,NodeRef parent);
+void setRigGridAxes(std::shared_ptr<nicxlive::core::nodes::GridDeformer> grid,
+    std::span<const float> xs, std::span<const float> ys);
 Json meshParts(Json,Json,Task,const std::shared_ptr<actions::AsyncGroupAction>&);
 Json registerSourceUV(Json,Task,const std::shared_ptr<actions::AsyncGroupAction>&);
 Json prepareFeatureComposites(Json,Json,Task);

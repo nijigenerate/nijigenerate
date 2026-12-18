@@ -1,3 +1,4 @@
+#include "queue_sync.hpp"
 #include "context.hpp"
 #include "backend.hpp"
 #include <SDL3/SDL_vulkan.h>
@@ -178,7 +179,7 @@ Context::Context(SDL_Window *window) : window_(window) {
 Context::~Context() { release(); }
 void Context::release() {
   if (device)
-    vkDeviceWaitIdle(device);
+    { std::lock_guard lock(queueMutex); vkDeviceWaitIdle(device); }
   if (renderBackend_)
     renderBackend_->shutdown();
   shutdownImGui();
@@ -205,7 +206,7 @@ void Context::waitForPreviousFrame() {
   }
 }
 void Context::idle() {
-  check(vkDeviceWaitIdle(device));
+  { std::lock_guard lock(queueMutex); check(vkDeviceWaitIdle(device)); }
   lastSubmit_ = VK_NULL_HANDLE;
 }
 void Context::resize() {
@@ -322,7 +323,7 @@ void Context::present(ImDrawData *data) {
   s.pSignalSemaphores =
       &swap_.FrameSemaphores[swap_.FrameIndex].RenderCompleteSemaphore;
   check(vkResetFences(device, 1, &f.Fence));
-  check(vkQueueSubmit(queue, 1, &s, f.Fence));
+  { std::lock_guard lock(queueMutex); check(vkQueueSubmit(queue, 1, &s, f.Fence)); }
   lastSubmit_ = f.Fence;
   if (profile)
     frameProfile.submitted = FrameClock::now();
@@ -333,7 +334,8 @@ void Context::present(ImDrawData *data) {
   p.swapchainCount = 1;
   p.pSwapchains = &swap_.Swapchain;
   p.pImageIndices = &swap_.FrameIndex;
-  auto result = vkQueuePresentKHR(queue, &p);
+  VkResult result;
+  { std::lock_guard lock(queueMutex); result = vkQueuePresentKHR(queue, &p); }
   if (profile) {
     const auto end = FrameClock::now();
     auto &t = frameProfile;
@@ -475,8 +477,11 @@ void Context::flushSceneCommands() {
   check(vkEndCommandBuffer(command));
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount=1; submit.pCommandBuffers=&command;
-  check(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE));
-  check(vkQueueWaitIdle(queue));
+  {
+    std::lock_guard lock(queueMutex);
+    check(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE));
+    check(vkQueueWaitIdle(queue));
+  }
   check(vkResetCommandBuffer(command,0));
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -497,8 +502,11 @@ void Context::immediate(const std::function<void(VkCommandBuffer)> &fn) {
   VkSubmitInfo s{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   s.commandBufferCount = 1;
   s.pCommandBuffers = &cmd;
-  check(vkQueueSubmit(queue, 1, &s, VK_NULL_HANDLE));
-  check(vkQueueWaitIdle(queue));
+  {
+    std::lock_guard lock(queueMutex);
+    check(vkQueueSubmit(queue, 1, &s, VK_NULL_HANDLE));
+    check(vkQueueWaitIdle(queue));
+  }
   vkFreeCommandBuffers(device, uploadPool_, 1, &cmd);
 }
 void Context::upload(Image &t, const std::vector<uint8_t> &pixels) {

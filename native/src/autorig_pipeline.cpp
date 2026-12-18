@@ -16,7 +16,6 @@
 #include <nijigenerate/compat/range_error.hpp>
 #include <nijigenerate/compat/json_stringify.hpp>
 #include <nijigenerate/autorig/detail/json_first_pass_reader.hpp>
-#include <nijigenerate/core/tasks.hpp>
 #include <nijigenerate/compat/phobos_temp_directory.hpp>
 #include <nijigenerate/compat/phobos_build_path.hpp>
 #include <array>
@@ -630,7 +629,7 @@ void ngTestRigPipeline() {
     auto& stages = capture->stages;
     Stage stage = [capture](nijigenerate::compat::RetainedStringSlice stageName, Json state, Json plan,
             nijigenerate::compat::ConstSlice<std::uint8_t>, std::shared_ptr<AutoRigTaskContext> context) {
-        NG_ORIGINAL_ASSERT(nijigenerate::core::tasks::TaskFiber::hasCurrent(), 467);
+        NG_ORIGINAL_ASSERT(context != nullptr, 467);
         capture->stages.append(stageName);
         if (stageName == text("observe-model")) state = roundTrip(ngTestModelObservation());
         else NG_ORIGINAL_ASSERT(length(read(plan,"scaffold","bones")) == 21, 470);

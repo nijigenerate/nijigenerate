@@ -2,7 +2,9 @@
 #include "detail/resource_entry.hpp"
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/core/selector/tokenizer.hpp>
-#include <nijigenerate/ext/nodes/node_name.hpp>
+#include "task/task.hpp"
+#include <optional>
+#include <vector>
 #include <common/resource_key_map.hpp>
 #include <compat/native_access_fault.hpp>
 #include <cstdint>
@@ -54,8 +56,73 @@ std::string encodeComponent(std::string_view value) {
         return result;
     });
 }
+
+// activeProject is thread-local. No model object, borrowed view or allocator
+// tied to the editor thread may escape this single consistent traversal.
+struct ResourceSnapshot {
+    struct Resource { std::uint32_t uuid; std::string name; };
+    struct Binding {
+        std::uint32_t parameter, target;
+        std::string parameterName, name;
+        std::optional<std::string> targetName;
+    };
+    std::vector<Resource> resources;
+    std::vector<Binding> bindings;
+};
+thread_local std::shared_ptr<const ResourceSnapshot> rigResources;
+ResourceSnapshot captureResources() {
+    ResourceSnapshot snapshot;
+    const auto puppet = project::incActivePuppet();
+    if (puppet) {
+        nicxlive::core::common::ResourceKeyMap<std::uint32_t, bool, UuidHash,
+            std::equal_to<std::uint32_t>> seen;
+        const auto addNodeResource = [&](auto&& self, std::shared_ptr<nicxlive::core::nodes::Node> node) -> void {
+            if (!node || seen.contains(node->getUUID())) return;
+            seen[node->getUUID()] = true;
+            const auto uuid = node->getUUID();
+            snapshot.resources.push_back({uuid, std::string(node->getName().view())});
+            const auto children = node->childrenList();
+            for (auto child : children) self(self, child);
+        };
+        addNodeResource(addNodeResource, puppet->root);
+        const auto parametersForResources = puppet->parameters;
+        for (auto parameter : parametersForResources) {
+            if (!parameter || seen.contains(parameter->getUUID())) continue;
+            seen[parameter->getUUID()] = true;
+            const auto uuid = parameter->getUUID();
+            snapshot.resources.push_back({uuid, std::string(parameter->getName().view())});
+        }
+        const auto parametersForBindings = puppet->parameters;
+        for (auto parameter : parametersForBindings) {
+            if (!parameter) continue;
+            const auto bindings = parameter->bindings;
+            for (auto binding : bindings) {
+                const auto bound = nicxlive::core::d_runtime::ngRequireObject(binding)->getTarget();
+                const auto target = bound.getResource();
+                const auto uuid = target ? target->getUUID() :
+                    nicxlive::core::d_runtime::ngRequireObject(binding)->getNodeUUID();
+                snapshot.bindings.push_back({parameter->getUUID(), uuid,
+                    std::string(parameter->getName().view()), std::string(bound.name.view()),
+                    target ? std::optional<std::string>(target->getName().view()) : std::nullopt});
+            }
+        }
+    }
+    return snapshot;
+}
+}
+void ngRefreshRigResources() {
+    rigResources = std::make_shared<ResourceSnapshot>(captureResources());
+}
+void ngClearRigResources() {
+    rigResources.reset();
 }
 SettingsJsonValue buildCurrentResourceList() {
+    using View = std::shared_ptr<const ResourceSnapshot>;
+    const auto captured = task::ngRunInMainThread(task::MainThreadAction<View>([] () -> View {
+        if (rigResources) return rigResources;
+        return std::make_shared<ResourceSnapshot>(captureResources());
+    }));
+    const auto& snapshot = *captured;
     using compat::RetainedString;
     SettingsJsonArray resources;
     resources.append(detail::resourceEntry(
@@ -70,70 +137,24 @@ SettingsJsonValue buildCurrentResourceList() {
     resources.append(detail::resourceEntry(
         RetainedString::fromStaticLiteral("resource://nijigenerate/guides/find"),
         RetainedString::fromStaticLiteral("Find Guide")));
-    const auto puppet = project::incActivePuppet();
-    if (puppet) {
-        nicxlive::core::common::ResourceKeyMap<std::uint32_t, bool, UuidHash,
-            std::equal_to<std::uint32_t>> seen;
-        const auto addNodeResource = [&](auto&& self, std::shared_ptr<nicxlive::core::nodes::Node> node) -> void {
-            if (!node || seen.contains(node->getUUID())) return;
-            seen[node->getUUID()] = true;
-            const auto uuid = node->getUUID();
-            const auto uri = allocateResourceBytes([&] {
-                return RetainedString("resource://nijigenerate/resources/" + std::to_string(uuid));
-            });
-            const auto name = ext::nodes::ngRetainNodeName(node->getName());
-            resources.append(detail::resourceEntry(uri, name));
-            const auto children = node->childrenList();
-            for (auto child : children) self(self, child);
-        };
-        addNodeResource(addNodeResource, puppet->root);
-        const auto parametersForResources = puppet->parameters;
-        for (auto parameter : parametersForResources) {
-            if (!parameter || seen.contains(parameter->getUUID())) continue;
-            seen[parameter->getUUID()] = true;
-            const auto uuid = parameter->getUUID();
-            const auto uri = allocateResourceBytes([&] {
-                return RetainedString("resource://nijigenerate/resources/" + std::to_string(uuid));
-            });
-            const auto name = ext::nodes::ngRetainNodeName(parameter->getName());
-            resources.append(detail::resourceEntry(uri, name));
-        }
-        const auto parametersForBindings = puppet->parameters;
-        for (auto parameter : parametersForBindings) {
-            if (!parameter) continue;
-            const auto bindings = parameter->bindings;
-            for (auto binding : bindings) {
-                const auto bound = nicxlive::core::d_runtime::ngRequireObject(binding)->getTarget();
-                const auto target = bound.getResource();
-                const auto uuid = target ? target->getUUID() :
-                    nicxlive::core::d_runtime::ngRequireObject(binding)->getNodeUUID();
-                // Finish the first argument before evaluating the display name.
-                auto uri = allocateResourceBytes([] {
-                    return std::string("resource://nijigenerate/bindings/get?parameter=");
-                });
-                const auto parameterUuid = parameter->getUUID();
-                append(uri, decimal(parameterUuid));
-                append(uri, "&target=");
-                append(uri, decimal(uuid));
-                append(uri, "&name=");
-                const auto uriBindingName = nicxlive::core::d_runtime::ngRequireObject(binding)->getTarget().name;
-                append(uri, encodeComponent(uriBindingName.view()));
-                const auto retainedUri = retainBytes(std::move(uri));
-                const auto parameterName = parameter->getName();
-                auto name = allocateResourceBytes([&] { return std::string(parameterName.view()); });
-                append(name, " -> ");
-                if (target) {
-                    const auto targetName = target->getName();
-                    append(name, targetName.view());
-                } else {
-                    append(name, decimal(uuid));
-                }
-                append(name, ".");
-                const auto displayBindingName = nicxlive::core::d_runtime::ngRequireObject(binding)->getTarget().name;
-                append(name, displayBindingName.view());
-                resources.append(detail::resourceEntry(retainedUri, retainBytes(std::move(name))));
-            }
-        }
+    for (const auto& item : snapshot.resources) {
+        auto uri = retainBytes("resource://nijigenerate/resources/" + decimal(item.uuid));
+        resources.append(detail::resourceEntry(uri, retainBytes(item.name)));
+    }
+    for (const auto& binding : snapshot.bindings) {
+        std::string uri = "resource://nijigenerate/bindings/get?parameter=";
+        append(uri, decimal(binding.parameter));
+        append(uri, "&target=");
+        append(uri, decimal(binding.target));
+        append(uri, "&name=");
+        append(uri, encodeComponent(binding.name));
+        auto name = binding.parameterName;
+        append(name, " -> ");
+        if (binding.targetName) append(name, *binding.targetName);
+        else append(name, decimal(binding.target));
+        append(name, ".");
+        append(name, binding.name);
+        resources.append(detail::resourceEntry(retainBytes(std::move(uri)), retainBytes(std::move(name))));
     }
     SettingsJsonObject result;
     result["resources"] = SettingsJsonValue(resources);

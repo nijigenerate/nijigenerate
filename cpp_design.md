@@ -293,23 +293,23 @@ FP例外フラグ、トラップ、非既定の丸め・精度モード、非正
 黙って置換しない。未解決の数値実装に依存する本体は未完了として管理する。
 検証はこれらを使うモジュールをまとめたプロジェクト単位で行い、関数ごとのビルドを増やさない。
 
-### 3.4 Fiberとスレッド
+### 3.4 ワーカースレッドとUI
 
 #### 3.4.1 実行領域と現行コードの対応
 
-Fiberによる協調実行とOSスレッドによる並列実行を分離する。以下のパスは`source/nijigenerate/`基準。
-単一の汎用thread poolへ統合せず、まずDの実行領域、順序、待機条件を保持する。
+C++ではAutoMeshと同様、計算をワーカースレッドで実行し、UIで結果を適用する。
+以下のパスはD版の`source/nijigenerate/`基準。
 
-| 対象 | 現行の実行形態 | C++移植方針 |
+| 対象 | D版の実行形態 | C++移植方針 |
 |---|---|---|
-| `core/tasks.d` | UI更新からFIFO先頭のFiberだけを再開 | UI専用stackful scheduler。1更新に1回の再開またはTERM除去を行う |
-| `core/math/path.d`、`core/math/skeletonize.d`、`core/cv/contours.d` | 通常関数の深い呼出し位置でyield | 呼出しスタックを保存する共通Fiber adapter。数値ループとyield位置を保持 |
-| `viewport/vertex/package.d` | ローカルFiberをTERMまで反復再開 | 同じ呼出しスレッド上で完了させる。yieldを自動的なUIフレーム待ちに変えない |
+| `core/tasks.d` | UI更新からFIFO先頭のFiberだけを再開 | FIFO先頭の準備をUIで行い、計算を専用workerに渡す。終了を確認したUI更新でjoinし、成功時に結果を適用 |
+| `core/math/path.d`、`core/math/skeletonize.d`、`core/cv/contours.d` | 通常関数の深い呼出し位置でyield | 数値ループ内のチェックポイントで取消要求を検出 |
+| `viewport/vertex/package.d` | ローカルFiberをTERMまで反復再開 | 同期処理は呼出しスレッドで通常の関数として完了させる |
 | `commands/automesh/dynamic.d` | worker内Fiber、alpha入力cache、UIへ結果をenqueue | CPU入力を先に確保し、worker専有計算とUI適用を分離。結果適用とaction group終了のキュー順を保持 |
 | `windows/automeshbatch.d` | worker内Fiber、mutexでstatus/mesh/cancel管理、終了後joinとtexture unlock | バッチ所有のjobと同期snapshot。textureの寿命・unlockはUI側で管理 |
 | `autorig/framework.d`、`panels/autorig.d` | worker内Fiber、atomic cancel、同期的なeditor dispatch | session/job所有状態、UI往復、taskごとのaction boundaryを保持 |
-| `api/mcp/task.d` | mutex付きUIキュー、通常threadはCondition待機、vibe taskはyield待機 | UI dispatcherと要求単位completionを用意し、OS thread待機とevent loop待機を分離 |
-| `api/mcp/http_transport.d` | vibe event loop、Fiberをキーとするresponse slot、SSE | event loop専有のrequest contextと非同期応答。UI schedulerとは別系統 |
+| `api/mcp/task.d` | mutex付きUIキュー、通常threadはCondition待機、vibe taskはyield待機 | UI上では直接実行し、workerからはUIキューへ渡して要求ごとの完了を待つ |
+| `api/mcp/http_transport.d` | vibe event loop、Fiberをキーとするresponse slot、SSE | リスナーが接続ごとのworkerを管理し、要求ごとに応答先を保持 |
 | `api/acp/client.d`、`panels/agent.d` | pipe読取・stderr読取・agent workerとmutex/Condition | join可能な専用threadと所有キュー。I/O解除と終了通知を先に設計 |
 | `core/asyncderivedupdate.d`、GPU派生更新 | 観測状態とGPU完了の管理 | 観測レジストリをworker schedulerにしない。UI上でgeneration/action tokenを照合 |
 
@@ -319,37 +319,17 @@ workerはコピーしたCPU入力または寿命と排他が証明された入�
 フィールドまで追う。snapshot化で参照同一性や結果が変わる場合は契約差分を記録する。
 上表は調査した境界であり、全モジュールの同期監査が完了したという意味ではない。
 
-#### 3.4.2 stackful Fiberの採用と制約
+#### 3.4.2 ワーカーの実行、取消、例外
 
-深い通常関数からのyieldを保持するため、Boost.Contextをstackful adapterに使用する。
-C++20 coroutineはstacklessであり、呼出し鎖の変換なしにそのまま代替できない。
-`std::async`、OS thread、thread poolへの置換も実行順・TLS・GL所有権を変えるため行わない。
-2026-10-25の現行`native/src/nijigenerate/core/tasks.cpp`にはBoost.Contextによる実装がある。
-既存の[D10契約](native/port/wbs/D10/fiber-contract.md)にはWindowsでの23レコード比較が記録されているが、
-worker内Fiber、HTTP、全OS、終了時unwindまで検証済みと解釈しない。
-
-- Fiberの作成・再開・TERM後のstack解放を同じ所有OS threadへ固定し、thread ID検査を設ける。
-  他threadへの移送、同一Fiberの同時再開、実行中の再入は禁止する。現行adapterへの追加検証事項とする。
-- UI schedulerは終了したフレームには除去しない。次の更新で先頭TERMを除去し、その更新では
-  次のFiberを開始しない。実行中のappend、例外伝播、status/progressもD10に従う。
-- worker内の`while (!TERM) call()`は協調チェックポイントであり、各yieldでUIへ制御を返す契約ではない。
-  cancelを観測する位置と途中結果の扱いを呼出し元ごとに保持する。
-- スタック容量は通常呼出しとDで`defaultStackPages * 4`を指定する処理を区別する。
-  DとC++で同じバイト数が十分とは限らないため、深い輪郭処理・骨格化・AutoRigで上限を試験する。
-- 通常例外は`exception_ptr`で所有callerへ伝え、worker入口で未捕捉のままthreadを終了させない。
-  Boostのforced unwindを`catch (...)`で握り潰さない。adapter以外の広いcatchも監査する。
-- Fiberはschedulerと実行中の強local ownerが通常のsmart pointerで保持する。Implの自己保持循環や
-  GC用stack rootは設けない。終了・取消は明示的な所有者側の処理へ接続し、Boost forced unwindを
-  握り潰さない。通常完了・例外・中断を区別し、将来の実行検証はソース実装とは別工程とする。
-  中断stackの私的cleanupからUIへの同期dispatchを行わせない。
-  cleanupは所有threadのCPU資源解放と明示的なUI終了処理へ分け、Undo終了やtexture unlockを一度だけ行う。
-  UI schedulerには既存契約にないcancel APIを追加しない。worker jobのcancelとは区別する。
-- mutex保持中にyield、UI同期dispatch、callback呼出し、join、長時間I/Oを行わない設計にする。
+- C++の処理はOSスレッドの通常の呼出しスタックを使う。深い輪郭処理・骨格化・AutoRigで動作を検証する。
+- `TaskScheduler`はFIFO先頭のジョブだけを実行する。UI側で`prepare`を実行し、
+  `std::jthread`で計算中はUIの更新を続ける。完了後にjoinして先頭を除き、成功時だけ`apply`を呼ぶ。
+- `CancellationScope`で取消判定を設定し、`ngCheckpoint()`で取消を検出したら`Canceled`を送出する。
+  取消と計算失敗を区別し、途中結果を適用しない。終了時は停止要求の後にworkerをjoinする。
+- worker入口で全例外を捕捉し、`std::exception_ptr`などで所有者に通知する。
+  CPU資源はRAIIで解放し、Undo終了やtexture unlockはUI上で一度だけ行う。
+- mutex保持中にUI同期dispatch、callback呼出し、join、長時間I/Oを行わない設計にする。
   Dのmonitorが再帰取得される箇所は実呼出し鎖を調査し、`std::mutex`へ機械置換しない。
-
-Boost.Contextのスタック破棄と例外制約は[公式Fiber仕様](https://www.boost.org/doc/libs/latest/libs/context/doc/html/context/ff.html)
-を参照する。採用バージョン・backend・コンパイラ・stack設定を固定し、Windows/macOS/Linuxで
-再開、例外、RAII、shutdownを先行試験する。不成立なら明示状態機械を別途設計する。
 
 #### 3.4.3 dispatch、応答、終了のプロトコル
 
@@ -359,29 +339,20 @@ dispatch中に追加された項目は次のdrainに残す。C++でもこのbatc
 
 要求は値を所有する`RequestState`として、request ID、project/session generation、結果、例外、
 完了状態を持つ。非同期lambdaの`[&]`によるローカル参照やHTTPスタック上の応答先をキューへ保存しない。
-通常workerの同期呼出しはmutex＋condition variableのpredicate待機で、結果と例外を同じlockで公開する。
-呼出し側に存在するUI直接実行分岐は、その呼出し側で保持する。M029の`ngRunInMainThread`自体は
-原Dで常にenqueueして待つため、内部にUI thread判定や直接実行を追加しない。UI threadからの
-呼出しを安全化したと主張せず、呼出し側の分岐と実行領域を別途検証する。
-HTTP event loop側はcompletionをloopへpostして再開し、`future.get()`やcondition waitでloopを止めない。
-
-現在のM029実装は共有wait stateに結果・例外・完了を保持し、実行中の`TaskFiber::Impl`の
-`Kind::vibe`（互換名`mcp`）でのみstackful yieldする。分類はFiber自身に保持し、yield中も残る独立TLS boolでは
-代用しない。通常workerには`ManagedThreadScope`を設け、mainは実際の`ngCreateContext`入口で
+M029の`ngRunInMainThread`はUI上で直接実行し、自分自身のキューを待たない。
+workerからの同期呼出しでは結果・例外・完了を要求ごとの共有状態に保持し、条件変数で完了を待つ。
+HTTPでは接続を担当するworkerが待機し、リスナーは新しい接続の受付を続ける。
+workerには`ManagedThreadScope`を設け、mainは実際の`ngCreateContext`入口で
 明示登録する。登録前の判定と別threadからの再登録は検出する。最初の呼出threadをmainと推測しない。
-MCP server/HTTP入口からのMCP-kind生成・イベントループ再開は別の未完了統合範囲であり、
-このwait処理のソース実装をもってHTTP実行を検証済みとはしない。
 
 AutoMeshのC++ jobはjoin可能なworkerを所有し、`ngFinalize`のGL破棄前に受付停止、cancel、
 内部UI queueのdrain、完了callbackでのjoinを行う。結果適用、action group終了、popup終了の
 元キュー順を保持し、未完了workerをdetachしない。Windowsでの実終了動作は全ソース実装後に検証する。
 
-MCPの通常設定stopは原本の40回×50ms待機と、期限後にも生存中server/transportを保持する動作を残す。
-プロセス終了時は別の`ngMcpShutdown`をUI破棄前に呼び、transport受付停止後にもmain-thread queueを
-drainして保有workerをjoinする。Dのdaemon終了時放棄をC++のjoinable thread破棄やdetachへ置き換えない。
-HTTP実providerの終了通知とFiber再開が到着するまで、この終了経路全体を動作確認済みとはしない。
+MCPの設定変更・再起動では`ngMcpStop`が受付を止め、サーバーの終了通知を待つ間もUIキューを処理する。
+接続workerの終了後にサーバースレッドをjoinする。プロセス終了時はUI破棄前に`ngMcpShutdown`を呼ぶ。
 
-Fiber IDに依存していたresponse slotはrequest contextに結び付け、SSE接続はevent loopが所有する。
+response slotは要求に結び付け、SSE接続の読み書きと終了は接続workerで管理する。
 成功・例外・timeout・切断・shutdownの終端を一度だけ確定し、遅延応答は終端状態を確認して破棄する。
 timeoutを「UIで開始済みのコマンドがrollbackされた」と扱わない。通知の204、応答対応、SSE順序と
 既存timeout値は別途D fixtureで固定する。HTTPライブラリの選定だけでこの契約を満たしたことにしない。
@@ -393,7 +364,7 @@ timeoutを「UIで開始済みのコマンドがrollbackされた」と扱わな
    `stop_token`だけでI/Oや任意のCondition待機が解除されるとは仮定しない。
 3. workerが待つ内部UI dispatchは処理または明示的な失敗完了にして、すべての待機元を解放する。
    `panels/autorig.d::stop()`のqueue処理後joinという依存を保持する。UIが先にjoinすると相互待ちになる。
-4. job/Fiberを所有threadで終端化し、workerとI/O threadをjoinする。detachを通常終了の代用にしない。
+4. jobを所有threadで終端化し、workerとI/O threadをjoinする。detachを通常終了の代用にしない。
 5. 未適用結果を無効化し、UI上でaction group、texture、model、GLを依存順に破棄する。
    GPU実行中資源はGPU完了も確認し、CPU threadのjoinだけで破棄可能と判定しない。
 
@@ -444,14 +415,14 @@ immutable snapshot、同期済み共有objectに分け、内部fieldへ無制限
 
 #### 3.5.2 現行状態への適用
 
-- `core/tasks.d`の`__gshared tasks/status_/progress_`はeditor専有。全fieldをatomicにせず、
-  UI thread検査と他threadからのdispatchで保護する。
+- `core/tasks.d`に対応するC++のキューと状態文字列はmutexで保護し、進捗値はatomicで公開する。
+  タスクの開始、結果適用、終了処理はUIが担当する。
 - `api/mcp/task.d`の`gQueue/gQueueMutex`は真に共有する。worker公開前に初期化し、
   無同期のlazy初期化をC++へ持ち込まない。TLSの`externalCommandsBlocked`はUI gateとして扱い、
   workerが自分のTLSコピーを読むことで許可判定を迂回しないAPIにする。
 - `viewport/vertex/automesh/common.d`のalpha入力cacheと`commands/automesh/dynamic.d`の
   set/clearはworker内の呼出し連鎖を監査する。TLSで移す場合はscope guardで以前のcacheを復元し、
-  入力所有者がFiberより長生きすることを保証する。job終了後にpointerを残さない。
+  入力所有者がworkerの処理完了まで生存することを保証する。job終了後にpointerを残さない。
 - `core/asyncderivedupdate.d`の`runRecords/targetRecords/workRecords`とID counterは暗黙TLS。
   初期移植では分離を保持し、UIへ集約するなら全callerがUI専用である証拠を契約に追加する。
   観測結果の更新はUIへdispatchし、workerごとに別のレジストリを誤って作らない。
@@ -466,8 +437,8 @@ OpenGL移植では状態ごとに次の区別を保持する。`runtime_state`�
 clear color、およびOpenGL runtimeのscene target、post-processing stackはthread localとする。
 一方、原本で`__gshared`のPart/Mask shader、uniform location、drawable bufferと共有IBO管理表は
 process共有のままとし、GL contextを所有するrender threadだけが操作する。これらを一律にTLS化したり、
-通常のC++globalへ一律に共有化したりしない。Fiberを別threadへ移す場合、保存したGL handleだけでは
-contextの所有権は移らないため、そのFiberから直接GLを呼ばずrender threadへ要求を渡す。
+通常のC++globalへ一律に共有化したりしない。保存したGL handleだけではcontextの所有権は移らないため、
+workerからのGL操作はrender threadへ要求を渡す。
 
 `DynamicCompositePass`は原本では参照objectであり、beginで保存したframebuffer/viewportをendが読む。
 C++の値objectでは、同じpassを可変参照でbegin/endへ渡し、描画lambdaが保持するpassも可変にする。
@@ -480,10 +451,8 @@ Puppetが実際に使うcommand emitterの生成まで接続する。backendの�
 共有化すると意味が変わり、callback内から時刻getterへ再入した場合のdeadlockも生む。
 初期化時の値resetや未設定callbackの代替時計は原本にないため追加しない。
 
-TLSはOS thread単位でありFiber単位ではない。同一threadのFiber同士はTLSを共有する。
-request ID、jobのcancel、alpha cache等がyieldを跨いで異なる値を必要とする場合は`TaskContext`を
-引数で渡すか、resume/yieldの境界でcontextを退避・復元する。単に`thread_local`へ置くだけでは不十分。
-現行`TaskFiber::Impl::active`のTLSは「現在実行中のFiber」の入口管理であり、job全体の保存領域ではない。
+TLSはOS thread単位である。スレッドを跨ぐrequest IDや取消状態は要求やジョブが所有する。
+取消判定やalpha cache等をTLSに設定した場合は、処理範囲を抜ける際に以前の値を復元する。
 将来thread poolを導入する場合も、worker TLSがjobを跨いで残る問題を別途検証する。
 
 例外の保存領域もOS thread単位で監査する。現在の独立したLDC 1.41の
@@ -506,7 +475,7 @@ M320原本にはCondition待機がないため、利用していない待機機�
 暗黙に`noexcept`のRAII destructorへ移し、`terminate`へ変えてはならない。
 実際の呼出し接続、Error保存領域、後続のWindows検証を確認するまで全体完成とは扱わない。
 
-threadとFiberの寿命・待機・終了処理はC++の通常所有権と実際の同期APIで構成する。
+threadとjobの寿命・待機・終了処理はC++の通常所有権と実際の同期APIで構成する。
 GC用のthread登録・協調停止・safepoint・blocking scopeは撤去し、再導入しない。
 既存のThrowable共有State、OS thread終了時のSourceError TLS解放、承認済みMutex/Conditionは
 例外・同期の実機能として維持し、GC専用接続と混同しない。
@@ -524,7 +493,7 @@ Dで偶然動いた読取順やsleepによる待ちを根拠にしない。
   payloadを変更・解放しない。flagだけatomicにして同時更新中のvector/JSONを読むことは禁止する。
 - `relaxed`への弱化は他データの公開に使わない独立統計値等に限り、根拠を台帳化する。cancel受信は
   worker終了の証拠ではない。結果回収・解放にはcompletionまたはjoinが必要になる。
-- 配列slice、`span`、raw pointer、delegate captureは、キュー、停止中Fiber、UIへの遅延適用までを
+- 配列slice、`span`、raw pointer、delegate captureは、キュー、実行中のworker、UIへの遅延適用までを
   含めて寿命を追う。所有バッファのmoveまたは不変共有snapshotを使い、可変aliasを残さない。
 - `weak_ptr`のlock成功はprojectが現行である保証ではない。結果適用直前にproject/session ID、
   generation、対象ID、Undo action tokenを再確認し、削除・再読込・Undo後の古い結果を適用しない。
@@ -532,21 +501,20 @@ Dで偶然動いた読取順やsleepによる待ちを根拠にしない。
 ### 3.6 並行処理の移植ゲート
 
 実装時は各対象の契約に「D宣言、実際のread/write caller、所有thread、同期手段、公開点、
-yieldの有無、captureの寿命、初期化/終了順、C++対応、差分」を記録する。
+取消判定の位置、captureの寿命、初期化/終了順、C++対応、差分」を記録する。
 `shared`/`__gshared`検索だけでは不十分で、暗黙TLS、通常field、static local、callbackも含める。
 既存D10の完了を全並行処理の完了扱いにせず、該当WBS葉の追加契約・結合検証として追跡する。
 
 | 検証 | 必須シナリオ |
 |---|---|
-| Fiber | FIFO、TERM除去フレーム、深いyield、ネスト、append、例外、RAII一度だけ、所有thread違反、stack容量 |
-| TLS/共有状態 | 2 threadの暗黙TLS分離と共有状態の共通性、同一threadの2 Fiberのcontext復元、cache clear後の次job |
+| worker | FIFO、実行中の追加、UIの応答、深い処理での取消、例外通知、join、RAII一度だけ、所有thread違反 |
+| TLS/共有状態 | 2 threadの暗黙TLS分離と共有状態の共通性、取消判定のネストと復元、cache clear後の次job |
 | dispatcher | 複数producer、drain中enqueue、UI直接実行、worker待機、例外通知、event loopが他要求を処理可能 |
-| cancel/寿命 | yield前後、UI結果待ち、結果適用直前、project close/reload、Undo/Redo、遅延応答、timeoutと完了の競合 |
+| cancel/寿命 | 取消判定の前後、UI結果待ち、結果適用直前、project close/reload、Undo/Redo、遅延応答、timeoutと完了の競合 |
 | shutdown | UI dispatch待ちworker、pipe読取待ち、HTTP/SSE接続中、終了中enqueue、join後callbackなし、GLより先にjob解放 |
 | メモリと競合 | 利用可能な環境でTSan、ASan/UBSan、長時間の反復開始/取消でstack・capture・bufferの解放を確認 |
 
 同期テストはbarrier/latchや制御可能なcompletionで順序を再現し、sleep時間に依存させない。
-Fiber backendとsanitizerのstack切替対応も確認し、非対応環境の無警告を合格証拠にしない。
 三OSのDebug/ReleaseでDとの状態遷移比較と統合試験を行い、未検証OSや既知差分を明示する。
 本節の追加は設計のみであり、追加検査・同期実装・試験を実施済みとはしない。
 
@@ -574,7 +542,7 @@ native/
   src/app.cpp
   src/nijigenerate/<Dと同じ相対パス>.hpp/.cpp
   src/njc/<Dと同じ相対パス>.hpp/.cpp
-  compat/                 # D固有の値・slice・scope・Fiber等の狭い互換層
+  compat/                 # D固有の値・slice・scope等の狭い互換層
   runtime/                # nicxliveとのAPI差分だけを扱うアダプタ
   tests/                  # Dのテスト対応、差分runner、fixture
   port/                   # 参照hash、シンボル対応、依存API差分、検証結果
@@ -610,7 +578,7 @@ OS固有機能を実現するために不可欠な最小部分だけに限定す
 - HTTP/JSON-RPC、接続管理、タイムアウト、キャンセル、非同期I/Oは共通の通信基盤で実装する。
   OS別HTTPサーバや独自のWinSock/POSIX socket実装を並立させず、MCPサーバとnjcクライアントで
   共通のtransport方針を使う。認可、要求処理、エラー変換、task管理はOS非依存層に置く。
-- スレッド、同期、時刻、ファイル操作は標準ライブラリを優先する。Fiber、プロセス起動・pipe・stdio、
+- スレッド、同期、時刻、ファイル操作は標準ライブラリを優先する。プロセス起動・pipe・stdio、
   ファイル監視等は必要に応じクロスプラットフォームライブラリを使い、OS別実装をアプリ各所に持たない。
 - window、入力、clipboard、DPI等はSDL3等の共通APIを優先する。
   ネイティブdialog、portal、OSの保存先規約、アプリ統合など、共通APIでは要件を満たせない箇所だけを
@@ -671,7 +639,7 @@ D参照のWindowsビルドは `dub build --config=win32-full`、回帰用は
 型・field・enum・alias・mixin宣言まで分解し、それぞれ「D契約確定」「C++実装」「比較検証」を
 独立した葉タスクにする。関数を持たないmoduleにも宣言公開・初期化接続とlink検証を置く。
 
-コマンド生成、AutoMesh反射、Undo、Fiber、HTTP、SDL3など、複数シンボルで同じ不変条件を
+コマンド生成、AutoMesh反射、Undo、ワーカー、HTTP、SDL3など、複数シンボルで同じ不変条件を
 共有する箇所は、一括設計する契約単位として対象・不可分な理由・成果物を明示する。
 設計の一括化を複数関数の実装をまとめて完了扱いにする理由にはしない。
 大きい関数の独立した処理領域や登録callbackは子タスクに分け、親は子以外と結合を担当する。
@@ -703,7 +671,7 @@ JSONの無意味なobjectキー順は正規化可能だが、配列順、欠落/
 
 ## 7. リスクと移行終了条件
 
-最優先リスクはUDA生成の漏れ、D配列の共有/null、Fiber、暗黙TLSの共有化、shutdown時の相互待ち、
+最優先リスクはUDA生成の漏れ、D配列の共有/null、ワーカーの寿命、暗黙TLSの共有化、shutdown時の相互待ち、
 nicxliveのエディタ用API不足、
 PSD/KRA互換、GPU非同期処理とUndoの寿命。先行試作が失敗した場合は設計を更新し、stubで先へ進めない。
 

@@ -5,30 +5,21 @@ void testCoreMathPathExtraction() {
     using nijigenerate::compat::SourceMirAbi64;
     using nijigenerate::compat::ngSourceMutableByteArraySlice;
     using nijigenerate::core::math::path::extractPath;
-    using nijigenerate::core::tasks::TaskFiber;
     const auto check = []<std::size_t N>(bool condition, const char (&message)[N]) {
         require(condition, nijigenerate::compat::RetainedString::fromStaticLiteral(message));
-    };
-    const auto runExtract = []<class T>(T skeleton, std::int32_t width, std::int32_t height) {
-        Slice<Vec2u> result;
-        auto fiber = TaskFiber::createSourceDeferred([&] {
-            return [&] { result = extractPath(skeleton, width, height); };
-        });
-        while (fiber->state() != TaskFiber::State::term) fiber->call();
-        return result;
     };
     Slice<std::uint8_t> emptyData;
     emptyData.resize(9);
     std::int32_t error = 0;
     auto empty = ngSourceMutableByteArraySlice<SourceMirAbi64>(emptyData).reshape({3, 3}, error);
-    check(runExtract(empty, 3, 3).size() == 0, "extractPath should return empty path for empty skeleton");
+    check(extractPath(empty, 3, 3).size() == 0, "extractPath should return empty path for empty skeleton");
     Slice<std::uint8_t> data;
     data.resize(25);
     data[2 * 5 + 1] = 1;
     data[2 * 5 + 2] = 1;
     data[2 * 5 + 3] = 1;
     auto line = ngSourceMutableByteArraySlice<SourceMirAbi64>(data).reshape({5, 5}, error);
-    auto path = runExtract(line, 5, 5);
+    auto path = extractPath(line, 5, 5);
     check(path.size() == 3, "extractPath should keep the longest connected line");
     check(path[0] == Vec2u{1, 2} || path[0] == Vec2u{3, 2}, "extractPath should start at one endpoint");
     check(path[path.size() - 1] == Vec2u{1, 2} || path[path.size() - 1] == Vec2u{3, 2},
@@ -39,7 +30,7 @@ void testCoreMathPathExtraction() {
     branches[4 * 6 + 4] = 1;
     branches[5 * 6 + 4] = 1;
     auto branch = ngSourceMutableByteArraySlice<SourceMirAbi64>(branches).reshape({6, 6}, error);
-    auto longest = runExtract(branch, 6, 6);
+    auto longest = extractPath(branch, 6, 6);
     check(longest.size() == 5, "extractPath should select the longest component among disconnected components");
 }
 
@@ -50,7 +41,6 @@ void testCoreMathSkeletonizeInvariants() {
     using nijigenerate::compat::ngSourceMutableByteArraySlice;
     using nijigenerate::core::math::path::extractPath;
     using nijigenerate::core::math::skeletonize::skeletonizeImage;
-    using nijigenerate::core::tasks::TaskFiber;
     const auto check = []<std::size_t N>(bool condition, const char (&message)[N]) {
         require(condition, nijigenerate::compat::RetainedString::fromStaticLiteral(message));
     };
@@ -62,16 +52,13 @@ void testCoreMathSkeletonizeInvariants() {
     auto image = ngSourceMutableByteArraySlice<SourceMirAbi64>(data).reshape({7, 7}, error);
     std::size_t before = 0;
     for (auto value : data) before += value ? 1 : 0;
-    auto fiber = TaskFiber::createSourceDeferred([&] { return [&] { skeletonizeImage(image); }; });
-    while (fiber->state() != TaskFiber::State::term) fiber->call();
+    skeletonizeImage(image);
     std::size_t after = 0;
     for (auto value : data) after += value ? 1 : 0;
     check(after > 0, "skeletonizeImage should preserve a skeleton for a filled square");
     check(after < before, "skeletonizeImage should thin a filled square");
     check(data[3 * 7 + 3] != 0, "skeletonizeImage should keep the center of a symmetric filled square");
-    Slice<Vec2u> path;
-    auto extractFiber = TaskFiber::createSourceDeferred([&] { return [&] { path = extractPath(image, 7, 7); }; });
-    while (extractFiber->state() != TaskFiber::State::term) extractFiber->call();
+    auto path = extractPath(image, 7, 7);
     check(path.size() > 0, "skeletonized bitmap should produce an extractable path");
     for (auto point : path)
         check(point.x < 7 && point.y < 7 && image(point.y, point.x) != 0,
@@ -82,7 +69,6 @@ void testCoreCvImageContoursDistanceTransform() {
     using nijigenerate::compat::Slice;
     using nijigenerate::compat::SourceMirAbi64;
     using nijigenerate::compat::ngSourceMutableByteArraySlice;
-    using nijigenerate::core::tasks::TaskFiber;
     using namespace nijigenerate::core::cv::image;
     using namespace nijigenerate::core::cv::distancetransform;
     using namespace nijigenerate::core::cv::contours;
@@ -128,10 +114,7 @@ void testCoreCvImageContoursDistanceTransform() {
     check(distance.at(1, 1) > 0, "foreground pixels should have positive distance");
     Contours contours;
     Slice<ContourHierarchy> hierarchy;
-    auto fiber = TaskFiber::createSourceDeferred([&] {
-        return [&] { findContours(binary, contours, hierarchy, RetrievalMode::TREE, ApproximationMethod::SIMPLE); };
-    });
-    while (fiber->state() != TaskFiber::State::term) fiber->call();
+    findContours(binary, contours, hierarchy, RetrievalMode::TREE, ApproximationMethod::SIMPLE);
     check(contours.size() > 0, "findContours should find contours in a ring image");
     check(hierarchy.size() == contours.size(), "findContours should return matching hierarchy entries");
     for (auto entry : hierarchy)

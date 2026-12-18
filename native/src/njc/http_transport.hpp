@@ -19,13 +19,14 @@ public:
     HttpTransport(HttpTransport&&) = delete;
     HttpTransport& operator=(HttpTransport&&) = delete;
     virtual ~HttpTransport() = default;
-    nijigenerate::core::settings::SettingsJsonValue postJson(config::Text body);
+    nijigenerate::core::settings::SettingsJsonValue postJson(config::Text body, bool initializing = false);
     virtual nijigenerate::compat::RetainedString toString();
     virtual std::size_t toHash() noexcept;
     virtual bool opEquals(std::shared_ptr<HttpTransport> other);
     virtual int opCmp(std::shared_ptr<HttpTransport> other);
 private:
     config::Endpoint endpoint;
+    std::string sessionId;
     std::string buildRequest(config::Text body) const;
 };
 } // namespace njc::http_transport

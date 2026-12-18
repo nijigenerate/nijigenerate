@@ -7,7 +7,9 @@
 #include <compat/range_error.hpp>
 #include <memory>
 #include <functional>
-#include <common/resource_key_map.hpp>
+#include <mutex>
+#include <vector>
+#include <unordered_map>
 #include <compat/phobos_string_hash.hpp>
 #include <utility>
 
@@ -18,9 +20,10 @@ enum class WorkState { Queued, Running, Applied, Stale, Failed, Canceled };
 struct RunRecord {
     AsyncDerivedUpdateRunHandle handle;
     AsyncDerivedUpdateOrigin origin;
-    compat::Slice<AsyncDerivedUpdateTargetHandle> targets;
+    std::vector<AsyncDerivedUpdateTargetHandle> targets;
     actions::AsyncActionToken ownerToken;
     bool ended{};
+    bool hasTrackedTarget{};
 };
 struct TargetRecord {
     AsyncDerivedUpdateTargetHandle handle;
@@ -95,23 +98,19 @@ struct TargetKeyHash {
             std::string_view(reinterpret_cast<const char*>(&key), sizeof(key)));
     }
 };
-struct UInt64Hash {
-    std::size_t operator()(std::uint64_t value) const noexcept { return static_cast<std::size_t>(value); }
-};
-// Only the key protocol is local; canonical AA owns actual buckets and entries.
-template<class Key, class Value, class Hash = UInt64Hash>
-using Registry = nicxlive::core::common::ResourceKeyMap<Key, Value, Hash, std::equal_to<Key>>;
-// D module globals without __gshared are thread-local.
-thread_local Registry<std::uint64_t, RunRecord> runRecords;
-thread_local Registry<std::uint64_t, TargetRecord> targetRecords;
-thread_local Registry<std::uint64_t, WorkRecord> workRecords;
-thread_local Registry<AsyncDerivedUpdateTargetKey, AsyncDerivedUpdateTargetHandle, TargetKeyHash>
-    activeTargets;
-thread_local std::uint64_t nextRunId = 1, nextTargetId = 1, nextWorkId = 1, nextScopeId = 1;
+// Progress belongs to a project scope, not to the thread producing a mesh.
+// Keep the indexes and their IDs under one lock. Rendering uses only the
+// retained, read-only fields returned by buildSnapshot, outside the lock.
+std::mutex progressMutex;
+std::unordered_map<std::uint64_t, RunRecord> runRecords;
+std::unordered_map<std::uint64_t, TargetRecord> targetRecords;
+std::unordered_map<std::uint64_t, WorkRecord> workRecords;
+std::unordered_map<AsyncDerivedUpdateTargetKey, AsyncDerivedUpdateTargetHandle, TargetKeyHash> activeTargets;
+std::uint64_t nextRunId = 1, nextTargetId = 1, nextWorkId = 1, nextScopeId = 1;
 
-template<class Map, class Key> auto findRecord(Map& map, const Key& key) {
+template<class Map, class Key> auto* findRecord(Map& map, const Key& key) {
     const auto entry = map.find(key);
-    return entry.retainValue();
+    return entry == map.end() ? nullptr : &entry->second;
 }
 std::uint64_t takeId(std::uint64_t& nextId) {
     auto result = nextId++;
@@ -141,7 +140,7 @@ bool terminal(TargetRecord& target) {
     return state == AsyncDerivedUpdateState::Applied || state == AsyncDerivedUpdateState::Failed ||
         state == AsyncDerivedUpdateState::Canceled;
 }
-void leaveInFlight(TargetRecord& target, WorkRecord& work) {
+void leaveInFlight(TargetRecord& target, const WorkRecord& work) {
     switch (work.state) {
     case WorkState::Queued:
         target.queuedUnits = target.queuedUnits >= work.units ? target.queuedUnits - work.units : 0;
@@ -207,51 +206,59 @@ void removeTarget(std::uint64_t targetId) {
     if (auto active = findRecord(activeTargets, target->desc.key)) {
         if (active->id == targetId) activeTargets.erase(target->desc.key);
     }
-    compat::Slice<std::uint64_t> removeWork;
-    for (auto& [workId, work] : workRecords) if (work.target.id == targetId) removeWork.append(workId);
-    for (auto workId : removeWork) workRecords.erase(workId);
+    std::erase_if(workRecords, [targetId](const auto& entry) { return entry.second.target.id == targetId; });
     targetRecords.erase(targetId);
 }
 } // namespace
 
-AsyncDerivedUpdateScopeId incAsyncDerivedUpdateCreateScope() { return {takeId(nextScopeId)}; }
+AsyncDerivedUpdateScopeId incAsyncDerivedUpdateCreateScope() {
+    const std::lock_guard lock(progressMutex);
+    return {takeId(nextScopeId)};
+}
 AsyncDerivedUpdateRunHandle incAsyncDerivedUpdateBeginRun(const AsyncDerivedUpdateOrigin& origin) {
+    const std::lock_guard lock(progressMutex);
     AsyncDerivedUpdateRunHandle handle{takeId(nextRunId)};
     RunRecord record;
     record.handle = handle;
     record.origin = origin;
-    runRecords[handle.id] = record;
+    runRecords.emplace(handle.id, std::move(record));
     return handle;
 }
 void incAsyncDerivedUpdateSetOwnerToken(AsyncDerivedUpdateRunHandle handle, actions::AsyncActionToken token) {
+    const std::lock_guard lock(progressMutex);
     auto run = findRecord(runRecords, handle.id);
     if (!run || run->ended || !token.valid()) return;
     run->ownerToken = std::move(token);
-    const auto targets = run->targets;
+    const auto& targets = run->targets;
     for (auto targetHandle : targets) {
         if (auto target = findRecord(targetRecords, targetHandle.id)) target->changedAt = Clock::now();
     }
 }
 AsyncDerivedUpdateTargetHandle incAsyncDerivedUpdateTrackTarget(
     AsyncDerivedUpdateRunHandle run, AsyncDerivedUpdateTargetDesc& desc) {
+    // An lvalue may still have a mutable producer alias.
+    auto frozen = desc;
+    frozen.visual.outlineWorld = desc.visual.outlineWorld.duplicate();
+    return incAsyncDerivedUpdateTrackTarget(run, std::move(frozen));
+}
+AsyncDerivedUpdateTargetHandle incAsyncDerivedUpdateTrackTarget(
+    AsyncDerivedUpdateRunHandle run, AsyncDerivedUpdateTargetDesc&& desc) {
+    const std::lock_guard lock(progressMutex);
     auto runRecord = findRecord(runRecords, run.id);
     if (!run.valid() || !runRecord || runRecord->ended || !desc.key.scopeId ||
         desc.key.scopeId != runRecord->origin.projectScope.id || desc.key.providerId != runRecord->origin.providerId)
         return {};
+    runRecord->hasTrackedTarget = true;
     if (auto active = findRecord(activeTargets, desc.key)) {
         if (auto previous = findRecord(targetRecords, active->id)) {
             if (!previous->superseded && !terminal(*previous)) {
                 auto transferToCurrentRun = [&] {
                     if (previous->run == run) return;
                     if (auto previousRun = findRecord(runRecords, previous->run.id)) {
-                        compat::Slice<AsyncDerivedUpdateTargetHandle> retainedTargets;
-                        const auto previousTargets = previousRun->targets;
-                        for (auto candidate : previousTargets)
-                            if (candidate != previous->handle) retainedTargets.append(candidate);
-                        previousRun->targets = std::move(retainedTargets);
+                        std::erase(previousRun->targets, previous->handle);
                     }
                     previous->run = run;
-                    runRecord->targets.append(previous->handle);
+                    runRecord->targets.push_back(previous->handle);
                 };
                 switch (desc.mergePolicy) {
                 case AsyncDerivedUpdateMergePolicy::CoalescePending:
@@ -289,18 +296,15 @@ AsyncDerivedUpdateTargetHandle incAsyncDerivedUpdateTrackTarget(
     TargetRecord record;
     record.handle = handle;
     record.run = run;
-    record.desc = desc;
-    record.desc.visual.outlineWorld = desc.visual.outlineWorld.duplicate();
+    record.desc = std::move(desc);
     record.changedAt = Clock::now();
-    targetRecords[handle.id] = record;
-    activeTargets[desc.key] = handle;
-    auto retainedRun = findRecord(runRecords, run.id);
-    if (!retainedRun) throw compat::ngStaticError<nicxlive::core::d_runtime::RangeError>(
-        "source/nijigenerate/core/asyncderivedupdate.d", 357);
-    retainedRun->targets.append(handle);
+    const auto entry = targetRecords.emplace(handle.id, std::move(record)).first;
+    activeTargets[entry->second.desc.key] = handle;
+    runRecord->targets.push_back(handle);
     return handle;
 }
 void incAsyncDerivedUpdateSetExpected(AsyncDerivedUpdateTargetHandle handle, std::uint64_t units) {
+    const std::lock_guard lock(progressMutex);
     auto target = findRecord(targetRecords, handle.id);
     if (!target || target->superseded || target->failed || target->canceled || target->sealed || ownerCanceled(*target))
         return;
@@ -310,6 +314,7 @@ void incAsyncDerivedUpdateSetExpected(AsyncDerivedUpdateTargetHandle handle, std
 }
 void incAsyncDerivedUpdateSetContext(AsyncDerivedUpdateTargetHandle handle, compat::RetainedString reason,
     compat::RetainedString detail, std::uint32_t retryCount) {
+    const std::lock_guard lock(progressMutex);
     auto target = findRecord(targetRecords, handle.id);
     if (!target || target->superseded) return;
     target->desc.reason = std::move(reason);
@@ -318,6 +323,7 @@ void incAsyncDerivedUpdateSetContext(AsyncDerivedUpdateTargetHandle handle, comp
     target->changedAt = Clock::now();
 }
 AsyncDerivedUpdateWorkHandle incAsyncDerivedUpdateQueue(AsyncDerivedUpdateTargetHandle handle, std::uint64_t units) {
+    const std::lock_guard lock(progressMutex);
     auto target = findRecord(targetRecords, handle.id);
     if (!target || target->superseded || target->failed || target->canceled || target->sealed || ownerCanceled(*target) ||
         units == 0) return {};
@@ -336,6 +342,7 @@ AsyncDerivedUpdateWorkHandle incAsyncDerivedUpdateQueue(AsyncDerivedUpdateTarget
     return workHandle;
 }
 void incAsyncDerivedUpdateStart(AsyncDerivedUpdateWorkHandle handle) {
+    const std::lock_guard lock(progressMutex);
     auto work = findRecord(workRecords, handle.id);
     if (!work || work->state != WorkState::Queued) return;
     auto target = findRecord(targetRecords, work->target.id);
@@ -350,6 +357,7 @@ void incAsyncDerivedUpdateStart(AsyncDerivedUpdateWorkHandle handle) {
     target->changedAt = Clock::now();
 }
 void incAsyncDerivedUpdateApplied(AsyncDerivedUpdateWorkHandle handle) {
+    const std::lock_guard lock(progressMutex);
     auto work = findRecord(workRecords, handle.id);
     if (!work || (work->state != WorkState::Queued && work->state != WorkState::Running)) return;
     auto target = findRecord(targetRecords, work->target.id);
@@ -367,6 +375,7 @@ void incAsyncDerivedUpdateApplied(AsyncDerivedUpdateWorkHandle handle) {
     workRecords.erase(handle.id);
 }
 void incAsyncDerivedUpdateRetry(AsyncDerivedUpdateWorkHandle handle, compat::RetainedString reason) {
+    const std::lock_guard lock(progressMutex);
     auto work = findRecord(workRecords, handle.id);
     if (!work || work->state == WorkState::Applied || work->state == WorkState::Failed ||
         work->state == WorkState::Canceled) return;
@@ -382,6 +391,7 @@ void incAsyncDerivedUpdateRetry(AsyncDerivedUpdateWorkHandle handle, compat::Ret
     target->changedAt = Clock::now();
 }
 void incAsyncDerivedUpdateStale(AsyncDerivedUpdateWorkHandle handle, compat::RetainedString detail) {
+    const std::lock_guard lock(progressMutex);
     auto work = findRecord(workRecords, handle.id);
     if (!work || (work->state != WorkState::Queued && work->state != WorkState::Running)) return;
     auto target = findRecord(targetRecords, work->target.id);
@@ -397,6 +407,7 @@ void incAsyncDerivedUpdateStale(AsyncDerivedUpdateWorkHandle handle, compat::Ret
     target->changedAt = Clock::now();
 }
 void incAsyncDerivedUpdateDiscard(AsyncDerivedUpdateWorkHandle handle) {
+    const std::lock_guard lock(progressMutex);
     auto work = findRecord(workRecords, handle.id);
     if (!work || (work->state != WorkState::Queued && work->state != WorkState::Running)) return;
     if (auto target = findRecord(targetRecords, work->target.id)) {
@@ -407,6 +418,7 @@ void incAsyncDerivedUpdateDiscard(AsyncDerivedUpdateWorkHandle handle) {
 }
 void incAsyncDerivedUpdateMarkTargetStale(AsyncDerivedUpdateTargetHandle handle, compat::RetainedString detail,
     std::uint64_t units) {
+    const std::lock_guard lock(progressMutex);
     auto target = findRecord(targetRecords, handle.id);
     if (!target || target->superseded || target->failed || target->canceled || units == 0) return;
     target->staleUnits += units;
@@ -414,49 +426,47 @@ void incAsyncDerivedUpdateMarkTargetStale(AsyncDerivedUpdateTargetHandle handle,
     target->detail = std::move(detail);
     target->changedAt = Clock::now();
 }
-void incAsyncDerivedUpdateFailed(AsyncDerivedUpdateWorkHandle handle, compat::RetainedString detail) {
+namespace {
+void finishTarget(AsyncDerivedUpdateTargetHandle handle, compat::RetainedString detail, WorkState state) {
+    auto target = findRecord(targetRecords, handle.id);
+    if (!target || target->superseded) return;
+    std::erase_if(workRecords, [&](const auto& entry) {
+        const auto& work = entry.second;
+        if (work.target != handle) return false;
+        leaveInFlight(*target, work);
+        return true;
+    });
+    if (state == WorkState::Canceled) target->canceled = true;
+    else target->failed = true;
+    target->detected = false;
+    target->detail = std::move(detail);
+    target->changedAt = Clock::now();
+}
+void finishWork(AsyncDerivedUpdateWorkHandle handle, compat::RetainedString detail, WorkState state) {
     auto work = findRecord(workRecords, handle.id);
     if (!work || work->state == WorkState::Applied || work->state == WorkState::Failed ||
         work->state == WorkState::Canceled) return;
-    incAsyncDerivedUpdateFailTarget(work->target, std::move(detail));
+    finishTarget(work->target, std::move(detail), state);
+}
+} // namespace
+void incAsyncDerivedUpdateFailed(AsyncDerivedUpdateWorkHandle handle, compat::RetainedString detail) {
+    const std::lock_guard lock(progressMutex);
+    finishWork(handle, std::move(detail), WorkState::Failed);
 }
 void incAsyncDerivedUpdateCanceled(AsyncDerivedUpdateWorkHandle handle, compat::RetainedString detail) {
-    auto work = findRecord(workRecords, handle.id);
-    if (!work || work->state == WorkState::Applied || work->state == WorkState::Failed ||
-        work->state == WorkState::Canceled) return;
-    incAsyncDerivedUpdateCancelTarget(work->target, std::move(detail));
+    const std::lock_guard lock(progressMutex);
+    finishWork(handle, std::move(detail), WorkState::Canceled);
 }
 void incAsyncDerivedUpdateFailTarget(AsyncDerivedUpdateTargetHandle handle, compat::RetainedString detail) {
-    auto target = findRecord(targetRecords, handle.id);
-    if (!target || target->superseded) return;
-    compat::Slice<std::uint64_t> removeWork;
-    for (auto& [workId, work] : workRecords) {
-        if (work.target != handle) continue;
-        if (work.state == WorkState::Queued || work.state == WorkState::Running) leaveInFlight(*target, work);
-        removeWork.append(workId);
-    }
-    for (auto workId : removeWork) workRecords.erase(workId);
-    target->failed = true;
-    target->detected = false;
-    target->detail = std::move(detail);
-    target->changedAt = Clock::now();
+    const std::lock_guard lock(progressMutex);
+    finishTarget(handle, std::move(detail), WorkState::Failed);
 }
 void incAsyncDerivedUpdateCancelTarget(AsyncDerivedUpdateTargetHandle handle, compat::RetainedString detail) {
-    auto target = findRecord(targetRecords, handle.id);
-    if (!target || target->superseded) return;
-    compat::Slice<std::uint64_t> removeWork;
-    for (auto& [workId, work] : workRecords) {
-        if (work.target != handle) continue;
-        if (work.state == WorkState::Queued || work.state == WorkState::Running) leaveInFlight(*target, work);
-        removeWork.append(workId);
-    }
-    for (auto workId : removeWork) workRecords.erase(workId);
-    target->canceled = true;
-    target->detected = false;
-    target->detail = std::move(detail);
-    target->changedAt = Clock::now();
+    const std::lock_guard lock(progressMutex);
+    finishTarget(handle, std::move(detail), WorkState::Canceled);
 }
 void incAsyncDerivedUpdateSeal(AsyncDerivedUpdateTargetHandle handle) {
+    const std::lock_guard lock(progressMutex);
     if (auto target = findRecord(targetRecords, handle.id)) {
         target->sealed = true;
         target->detected = false;
@@ -464,9 +474,10 @@ void incAsyncDerivedUpdateSeal(AsyncDerivedUpdateTargetHandle handle) {
     }
 }
 void incAsyncDerivedUpdateEndRun(AsyncDerivedUpdateRunHandle handle) {
+    const std::lock_guard lock(progressMutex);
     if (auto run = findRecord(runRecords, handle.id)) {
         run->ended = true;
-        const auto targets = run->targets;
+        const auto& targets = run->targets;
         for (auto targetHandle : targets) {
             if (auto target = findRecord(targetRecords, targetHandle.id)) {
                 target->sealed = true;
@@ -478,6 +489,7 @@ void incAsyncDerivedUpdateEndRun(AsyncDerivedUpdateRunHandle handle) {
 }
 bool incAsyncDerivedUpdateTargetSnapshot(AsyncDerivedUpdateTargetHandle handle,
     AsyncDerivedUpdateSnapshot& snapshot, bool includeExpired) {
+    const std::lock_guard lock(progressMutex);
     snapshot = {};
     auto target = findRecord(targetRecords, handle.id);
     if (!target || target->superseded || (!includeExpired && successExpired(*target))) return false;
@@ -486,14 +498,17 @@ bool incAsyncDerivedUpdateTargetSnapshot(AsyncDerivedUpdateTargetHandle handle,
 }
 compat::Slice<AsyncDerivedUpdateSnapshot> incAsyncDerivedUpdateSnapshots(AsyncDerivedUpdateScopeId projectScope,
     std::uint32_t viewportChannel, bool includeExpired) {
-    compat::Slice<AsyncDerivedUpdateSnapshot> result;
+    const std::lock_guard lock(progressMutex);
+    std::vector<AsyncDerivedUpdateSnapshot> result;
+    result.reserve(targetRecords.size());
     for (auto& [id, target] : targetRecords) {
         if (target.superseded || target.desc.key.scopeId != projectScope.id ||
             (!includeExpired && successExpired(target))) continue;
         if (viewportChannel != 0 && (target.desc.visual.viewportChannel & viewportChannel) == 0) continue;
-        result.append(buildSnapshot(target));
+        result.push_back(buildSnapshot(target));
     }
-    return result;
+    if (result.empty()) return {};
+    return compat::Slice<AsyncDerivedUpdateSnapshot>(std::move(result));
 }
 float incAsyncDerivedUpdateProgress(const AsyncDerivedUpdateSnapshot& snapshot) {
     if (snapshot.expectedUnits == 0) return 0.0f;
@@ -502,48 +517,56 @@ float incAsyncDerivedUpdateProgress(const AsyncDerivedUpdateSnapshot& snapshot) 
 bool incAsyncDerivedUpdateShowsViewportProgress(const AsyncDerivedUpdateSnapshot& snapshot) {
     return snapshot.state != AsyncDerivedUpdateState::Canceled;
 }
-void incAsyncDerivedUpdateForgetTarget(AsyncDerivedUpdateTargetHandle handle) { removeTarget(handle.id); }
+void incAsyncDerivedUpdateForgetTarget(AsyncDerivedUpdateTargetHandle handle) {
+    const std::lock_guard lock(progressMutex);
+    removeTarget(handle.id);
+}
 void incAsyncDerivedUpdateUpdate() {
-    compat::Slice<std::uint64_t> removeTargets;
+    const std::lock_guard lock(progressMutex);
+    std::vector<std::uint64_t> removeTargets;
     for (auto& [targetId, target] : targetRecords)
-        if (target.superseded || successExpired(target)) removeTargets.append(targetId);
+        if (target.superseded || successExpired(target)) removeTargets.push_back(targetId);
     for (auto targetId : removeTargets) removeTarget(targetId);
-    compat::Slice<std::uint64_t> removeRuns;
+    std::vector<std::uint64_t> removeRuns;
     for (auto& [runId, run] : runRecords) {
         bool hasTarget = false;
-        const auto targets = run.targets;
+        const auto& targets = run.targets;
         for (auto target : targets) {
             if (targetRecords.contains(target.id)) {
                 hasTarget = true;
                 break;
             }
         }
-        if (!hasTarget) removeRuns.append(runId);
+        // A UI frame may run between BeginRun and the first TrackTarget.
+        if (!hasTarget && (run.hasTrackedTarget || run.ended)) removeRuns.push_back(runId);
     }
     for (auto runId : removeRuns) runRecords.erase(runId);
 }
 void incAsyncDerivedUpdateClearScope(AsyncDerivedUpdateScopeId projectScope) {
-    compat::Slice<std::uint64_t> removeTargets;
+    const std::lock_guard lock(progressMutex);
+    std::vector<std::uint64_t> removeTargets;
     for (auto& [targetId, target] : targetRecords)
-        if (target.desc.key.scopeId == projectScope.id) removeTargets.append(targetId);
+        if (target.desc.key.scopeId == projectScope.id) removeTargets.push_back(targetId);
     for (auto targetId : removeTargets) removeTarget(targetId);
-    compat::Slice<std::uint64_t> removeRuns;
-    for (auto& [runId, run] : runRecords) if (run.origin.projectScope == projectScope) removeRuns.append(runId);
+    std::vector<std::uint64_t> removeRuns;
+    for (auto& [runId, run] : runRecords) if (run.origin.projectScope == projectScope) removeRuns.push_back(runId);
     for (auto runId : removeRuns) runRecords.erase(runId);
 }
 void incAsyncDerivedUpdateClearProvider(std::uint32_t providerId) {
-    compat::Slice<std::uint64_t> removeTargets;
+    const std::lock_guard lock(progressMutex);
+    std::vector<std::uint64_t> removeTargets;
     for (auto& [targetId, target] : targetRecords)
-        if (target.desc.key.providerId == providerId) removeTargets.append(targetId);
+        if (target.desc.key.providerId == providerId) removeTargets.push_back(targetId);
     for (auto targetId : removeTargets) removeTarget(targetId);
-    compat::Slice<std::uint64_t> removeRuns;
-    for (auto& [runId, run] : runRecords) if (run.origin.providerId == providerId) removeRuns.append(runId);
+    std::vector<std::uint64_t> removeRuns;
+    for (auto& [runId, run] : runRecords) if (run.origin.providerId == providerId) removeRuns.push_back(runId);
     for (auto runId : removeRuns) runRecords.erase(runId);
 }
 void incAsyncDerivedUpdateClearAll() {
-    runRecords = {};
-    targetRecords = {};
-    workRecords = {};
-    activeTargets = {};
+    const std::lock_guard lock(progressMutex);
+    runRecords.clear();
+    targetRecords.clear();
+    workRecords.clear();
+    activeTargets.clear();
 }
 } // namespace nijigenerate::core::asyncderivedupdate

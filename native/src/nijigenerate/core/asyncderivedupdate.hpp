@@ -151,6 +151,9 @@ AsyncDerivedUpdateRunHandle incAsyncDerivedUpdateBeginRun(const AsyncDerivedUpda
 void incAsyncDerivedUpdateSetOwnerToken(AsyncDerivedUpdateRunHandle handle, actions::AsyncActionToken token);
 AsyncDerivedUpdateTargetHandle incAsyncDerivedUpdateTrackTarget(
     AsyncDerivedUpdateRunHandle run, AsyncDerivedUpdateTargetDesc& desc);
+// Transfer a freshly built visual with no outstanding mutable outline aliases.
+AsyncDerivedUpdateTargetHandle incAsyncDerivedUpdateTrackTarget(
+    AsyncDerivedUpdateRunHandle run, AsyncDerivedUpdateTargetDesc&& desc);
 void incAsyncDerivedUpdateSetExpected(AsyncDerivedUpdateTargetHandle handle, std::uint64_t units);
 void incAsyncDerivedUpdateSetContext(AsyncDerivedUpdateTargetHandle handle, compat::RetainedString reason,
     compat::RetainedString detail = {}, std::uint32_t retryCount = 0);

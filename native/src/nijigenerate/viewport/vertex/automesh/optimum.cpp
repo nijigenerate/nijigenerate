@@ -1,4 +1,5 @@
 #include "optimum_detail.hpp"
+#include <nijigenerate/core/processing_checkpoint.hpp>
 #if defined(NG_DEBUG_AUTOMESH_OPT) || defined(NG_DEBUG_AUTOMESH_OPT_FULL)
 #include "optimum_diagnostics.hpp"
 #endif
@@ -28,6 +29,7 @@ OptimumAutoMeshProcessor::Mesh OptimumAutoMeshProcessor::autoMesh(Target target,
     if (mirrorVert) axisVert += static_cast<float>(height / 2);
     auto binary = Plane::channel(image, 3);
     for (std::size_t y = 0; y < binary.shape()[0]; ++y) {
+        core::processing::ngCheckpoint();
         for (std::size_t x = 0; x < binary.shape()[1]; ++x) {
             const auto threshold = static_cast<std::uint8_t>(compat::ngFloatToInt32(MASK_THRESHOLD));
             binary.at(y, x) = binary.at(y, x) < threshold ? 0 : 255;
@@ -51,6 +53,7 @@ OptimumAutoMeshProcessor::Mesh OptimumAutoMeshProcessor::autoMesh(Target target,
     Contours contourList;
     [[maybe_unused]] std::int32_t regionCount = 0;
     for (const auto region : regions) {
+        core::processing::ngCheckpoint();
         regionCount = add(regionCount, 1);
         contourList.append(region);
 #if defined(NG_DEBUG_AUTOMESH_OPT)
@@ -119,6 +122,7 @@ OptimumAutoMeshProcessor::Mesh OptimumAutoMeshProcessor::autoMesh(Target target,
             compensated.at(y, x) = compensated.at(y, x) != 0 ? 255 : 0;
     }
     for (std::int32_t i = 0; i < 5; ++i) {
+        core::processing::ngCheckpoint();
         const bool updated = detail::completeUncoveredArea(compensated, vertices, triangles, contour,
             minDistance, vertices, triangles, width, height, bounds);
 #if defined(NG_DEBUG_AUTOMESH_OPT)
