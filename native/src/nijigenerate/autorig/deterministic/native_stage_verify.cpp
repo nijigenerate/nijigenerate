@@ -1,6 +1,7 @@
 #include <nijigenerate/autorig/worker_model.hpp>
 #include "native_stage.hpp"
 #include "detail/native_stage.hpp"
+#include "detail/rig_bones.hpp"
 #include "geometry.hpp"
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/ext/nodes/exdepthbone_node.hpp>
@@ -62,7 +63,7 @@ Json verifyRig(Json state, Json program, Task task) {
     }
     std::size_t boneCount = 0, keyCount = 0, intermediateCount = 0;
     const bool humanoid = stringGet(state, "kind", "humanoid") == "humanoid";
-    compat::RetainedString signatureInput;
+    std::vector<std::uint8_t> signatureInput;
     auto sourceFrames = verifySourceFrames(state, task, true);
     for (auto check : sourceFrames.sourceArrayValue())
         if (const auto error = check.sourceObjectRef().if_contains("error"))
@@ -178,14 +179,20 @@ Json verifyRig(Json state, Json program, Task task) {
                 }
             }
             const auto fittedJoints=get(state,"fitted_body_joints",core::settings::SettingsJsonObject{});
+            const auto boneTargets = rigTargets(task,state);
+            std::set<const ext::nodes::ExDepthBone*> checkedBones;
             for (auto definition : field(program, "scaffold", "bones").sourceArrayValue()) {
-                auto bone = readNativeArray(root->depthBones(),0,1660);
-                bool found = false;
-                for (auto candidate : root->depthBones()) if (candidate->boneId.view() == field(definition, "id").as_string().view()) {
-                    bone = candidate; found = true; break;
-                }
-                enforceNative(found,"Saved scaffold bone is missing",1664);
-                const auto* fitted=fittedJoints.sourceObjectRef().if_contains(bone->boneId.view());
+                const auto key = nativeString(field(definition,"id"));
+                const auto tip = definition.sourceObjectRef().if_contains("tip_landmark");
+                const auto tag = tip ? nativeText({"rig/bone/",nativeString(*tip).view()})
+                                     : framework::Text("rig/bone/support");
+                const auto bone = rigBone(root,*boneTargets,tag.view(),key.view());
+                enforceNative(checkedBones.insert(bone.get()).second,"Duplicate scaffold target",1664);
+                const auto parent = field(definition,"parent");
+                NodeRef expectedParent = root;
+                if (!parent.is_null()) expectedParent = rigBone(root,*boneTargets,{},nativeString(parent).view());
+                enforceNative(bone->parentPtr() == expectedParent,"Saved scaffold parent changed",1664);
+                const auto* fitted=fittedJoints.sourceObjectRef().if_contains(key.view());
                 auto head = ngRigNumbers(field(fitted ? *fitted : definition, "head"));
                 auto tail = ngRigNumbers(field(fitted ? *fitted : definition, "tail"));
                 const std::array<double, 3> actualHead{bone->restHead.x, bone->restHead.y, bone->restHead.z};
@@ -213,19 +220,15 @@ Json verifyRig(Json state, Json program, Task task) {
                             expectedZ -= ngRigNumber(field(parent, "pose_origin_z"));
                 enforceNative(std::abs(ngRigNumber(field(data, "transform", "trans").sourceIndexValue(std::size_t(2))) - expectedZ) < .001,"Saved bone Z origin differs from the registered template",1680);
             }
-            const auto roll=parameterByName(puppet,"Face::Roll");
-            for (const auto& bone : root->depthBones()) {
-                if (bone->boneId.view()=="Neck")
-                    enforceNative(bool(roll->getBinding(bone,"transform.r.z")),"Face roll must drive Neck",__LINE__);
-                if (bone->boneId.view()=="Head")
-                    enforceNative(!roll->getBinding(bone,"transform.r.z"),
-                        "Head rotation is already carried by the material origin",__LINE__);
-            }
+            const auto roll=rigParameter(state,puppet,"Face::Roll");
+            const auto neck = rigBone(root,*boneTargets,"rig/bone/head_root");
+            const auto head = rigBone(root,*boneTargets,"rig/bone/head_top");
+            enforceNative(bool(roll->getBinding(neck,"transform.r.z")),"Face roll must drive Neck",__LINE__);
+            enforceNative(!roll->getBinding(head,"transform.r.z"),
+                "Head rotation is already carried by the material origin",__LINE__);
             for (auto driver : field(program, "native_drivers").sourceArrayValue()) {
-                auto parameter = parameterByName(puppet, nativeString(field(driver, "parameter")));
-                NodeRef bone;
-                for (auto candidate : root->depthBones())
-                    if (candidate->boneId.view() == field(driver, "bone").as_string().view()) bone = candidate;
+                auto parameter = rigParameter(state,puppet, nativeString(field(driver, "parameter")));
+                const auto bone = rigBone(root,*boneTargets,{},nativeString(field(driver,"bone")).view());
                 auto binding = std::dynamic_pointer_cast<ValueBinding>(parameter->getBinding(bone, nativeString(field(driver, "binding")).toNullableString()));
                 enforceNative(bool(binding),"Saved native driver is missing",1688);
                 for (auto value : field(driver, "values").sourceArrayValue()) {
@@ -299,7 +302,7 @@ Json verifyRig(Json state, Json program, Task task) {
                     compat::RetainedString::fromStaticLiteral("Face::Roll"),
                     compat::RetainedString::fromStaticLiteral("Body::Yaw-Pitch"),
                     compat::RetainedString::fromStaticLiteral("Body::Roll")}) {
-                auto parameter = parameterByName(puppet, name);
+                auto parameter = rigParameter(state,puppet, name);
                 auto binding = std::dynamic_pointer_cast<DeformationBinding>(parameter->getBinding(grid, "deform"));
                 enforceNativeLazy(bool(binding),[&] { return nativeText({"Saved angle carrier binding missing: ",name.view()}); },1737);
                 for (std::size_t y = 0, ny = parameter->axisPoints[1].size(); y < ny; ++y)
@@ -331,7 +334,7 @@ Json verifyRig(Json state, Json program, Task task) {
                 for (float a : {-1.f, 0.f, 1.f}) for (float b : {-1.f, 0.f, 1.f}) {
                     auto posed = rest.duplicate();
                     for (std::size_t j = 0; j < pair.size(); ++j) {
-                        auto parameter = parameterByName(puppet, pair[j]);
+                        auto parameter = rigParameter(state,puppet, pair[j]);
                         auto binding = std::dynamic_pointer_cast<DeformationBinding>(parameter->getBinding(grid, "deform"));
                         // In carrier-local coordinates a rigid parent adds no grid strain.
                         const float value = j == 0 ? a : b;
@@ -381,7 +384,7 @@ Json verifyRig(Json state, Json program, Task task) {
             ngRigCheckpoint(task);
             task->runOnMainThread([&] {
                 auto puppet = project::incActivePuppet();
-                auto parameter = parameterByName(puppet, nativeString(field(mechanism, "name")));
+                auto parameter = rigParameter(state,puppet, nativeString(field(mechanism, "name")));
                 auto node = puppet->findNodeById(uuid(field(operation, "part")));
                 auto binding = std::dynamic_pointer_cast<DeformationBinding>(parameter->getBinding(node, "deform"));
                 enforceNative(bool(binding),"Saved local control binding is missing",1795);
@@ -417,7 +420,7 @@ Json verifyRig(Json state, Json program, Task task) {
     task->runOnMainThread([&] {
         auto puppet = project::incActivePuppet();
         for (auto headKeys = get(state, "native_head_keys", absentArray()); auto key : headKeys.sourceArrayValue()) {
-            auto parameter = parameterByName(puppet, "Face::Yaw-Pitch");
+            auto parameter = rigParameter(state,puppet, "Face::Yaw-Pitch");
             auto grid = puppet->findNodeById(uuid(field(key, "grid")));
             auto binding = std::dynamic_pointer_cast<DeformationBinding>(parameter->getBinding(grid, "deform"));
             auto indices = ngRigNumbers(field(key, "key")), expected = ngRigNumbers(field(key, "offsets"));
@@ -430,7 +433,7 @@ Json verifyRig(Json state, Json program, Task task) {
         if (auto feet = state.sourceObjectRef().if_contains("fixed_foot_corrections"))
             for (auto operation : field(*feet, "operations").sourceArrayValue()) {
                 auto node = puppet->findNodeById(uuid(field(operation, "grid")));
-                auto parameter = parameterByName(puppet, nativeString(field(operation, "parameter")));
+                auto parameter = rigParameter(state,puppet, nativeString(field(operation, "parameter")));
                 auto binding = std::dynamic_pointer_cast<DeformationBinding>(parameter->getBinding(node, "deform"));
                 auto indices = ngRigNumbers(field(operation, "key")), expected = ngRigNumbers(field(operation, "values"));
                 const Vec2u kp{static_cast<unsigned>(readNativeArray(indices,0,1837)),
@@ -445,7 +448,7 @@ Json verifyRig(Json state, Json program, Task task) {
         if (field(corrections, "applicable").as_bool()) {
             Json unsignedReport=corrections.sourceObjectRef().duplicate(); unsignedReport.sourceObjectRef().erase("content_sha256");
             enforceNative(ngRigDigest(unsignedReport).view() == field(state, "shape_corrections_sha256").as_string().view(),"Saved shape correction report ownership mismatch",1847);
-            auto parameter = parameterByName(puppet, "Face::Yaw-Pitch");
+            auto parameter = rigParameter(state,puppet, "Face::Yaw-Pitch");
             if (const auto id = corrections.sourceObjectRef().if_contains("cheek_path_node")) {
                 auto path = puppet->findNodeById(uuid(*id));
                 enforceNative(path && path->typeId().view() == "PathDeformer",
@@ -491,8 +494,10 @@ Json verifyRig(Json state, Json program, Task task) {
             enforceNative(source && target,"Saved shoulder link Part is missing",1870);
             if (stringGet(pair,"kind")=="layered_ear") {
                 std::size_t driven=0,shared=0;
-                for (auto parameter : puppet->parameters) {
-                    if (!parameter->getName().view().starts_with("Physics::")) continue;
+                const auto identities = get(state,"physics_identities",core::settings::SettingsJsonObject{});
+                for (const auto& member : identities.sourceObjectRef()) {
+                    const auto parameter = puppet->findParameter(uuid(field(member.value(),"parameter")));
+                    enforceNative(bool(parameter),"Saved physics parameter is missing",__LINE__);
                     const bool a=bool(parameter->getBinding(source,"deform"));
                     const bool b=bool(parameter->getBinding(target,"deform"));
                     driven+=a||b;shared+=a&&b;

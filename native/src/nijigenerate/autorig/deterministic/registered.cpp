@@ -565,13 +565,13 @@ void fitCrownEars(Json& program,detail::RegisteredStringAA<Json>& fields,
     attachEarPendants(program,fields,materials,frame,center[0],eye,attachments);
 }
 
-void coupleHeadLookDrivers(SettingsJsonArray& drivers) {
+void coupleHeadLookDrivers(SettingsJsonArray& drivers, const Json& lookKey) {
     const auto missing = drivers.size();
     std::array<std::size_t, 3> indices{missing, missing, missing};
     for (std::size_t i = 0; i < drivers.size(); ++i) {
         const auto& driver = drivers[i];
         if (at(driver,"parameter").as_string().view() != "Face::Yaw-Pitch" ||
-            at(driver,"bone").as_string().view() != "Head") continue;
+            at(driver,"bone") != lookKey) continue;
         const auto binding = at(driver,"binding").as_string();
         if (binding.view() == "transform.r.x") indices[0] = i;
         else if (binding.view() == "transform.r.y") indices[1] = i;
@@ -612,7 +612,7 @@ void coupleHeadLookDrivers(SettingsJsonArray& drivers) {
     for (std::size_t axis = 0; axis < values.size(); ++axis) {
         if (indices[axis] != missing) set(drivers[indices[axis]],"values",values[axis]);
         else drivers.append(object({objectField("parameter",literalKey("Face::Yaw-Pitch")),
-            objectField("bone",literalKey("Head")),objectField("binding",literalKey("transform.r.z")),
+            objectField("bone",lookKey),objectField("binding",literalKey("transform.r.z")),
             objectField("values",values[axis])}));
     }
     // Only the generated head drivers change. Depth baking records this rotation's
@@ -740,11 +740,21 @@ Json ngRigRegisterProgram(Json program, Json observation) {
     enforce(at(common,"template_count").as_int64()==1 && !at(common,"character_selection").as_bool(),
         "Expected one common anatomical template",199);
     detail::RegisteredStringAA<Json> bones;
-    for (auto bone : at(at(program,"scaffold"),"bones").sourceArrayValue()) bones[at(bone,"id").as_string()]=bone;
+    detail::RegisteredStringAA<Json> byEndpoint;
+    for (auto bone : at(at(program,"scaffold"),"bones").sourceArrayValue()) {
+        const auto key = at(bone,"id");
+        bones[key.as_string()] = bone;
+        byEndpoint[at(bone,"tip_landmark").as_string()] = key;
+    }
+    const auto lookKey = aa(byEndpoint,"head_top",202);
+    const auto neckKey = aa(byEndpoint,"head_root",202);
+    const auto chestKey = aa(byEndpoint,"neck_base",202);
+    const auto spineKey = aa(byEndpoint,"chest",202);
+    const auto pelvisKey = aa(byEndpoint,"waist",202);
     auto get = [&](std::string_view name,std::string_view end="head") -> Point2 {
         auto p=ngRigNumbers(at(aa(bones,name,202),end)); return {indexed(p,0,202),indexed(p,1,202)};
     };
-    auto pelvis=get("Pelvis"), neck=get("Neck"), vertical=sub(pelvis,neck);
+    auto pelvis=get(pelvisKey.as_string().view()), neck=get(neckKey.as_string().view()), vertical=sub(pelvis,neck);
     const auto torso=norm(vertical); auto down=vertical; down[0]/=torso; down[1]/=torso;
     Point2 across={down[1],-down[0]};
     const auto upperArmLeft = get("UpperArm.L");
@@ -851,29 +861,40 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         const auto parameter = at(curve,"parameter");
         const auto bone = at(curve,"bone");
         const auto property = at(curve,"property");
-        if (parameter.as_string().view()=="Face::Roll" && bone.as_string().view()=="Head" &&
+        if (parameter.as_string().view()=="Face::Roll" && bone == lookKey &&
             property.as_string().view()=="transform.r.z") continue;
-        const bool sharedBodyYaw = parameter.as_string().view() == "Body::Yaw-Pitch" &&
-            bone.as_string().view() == "Spine" && property.as_string().view() == "transform.r.y";
+        const bool bodyAngles = parameter.as_string().view() == "Body::Yaw-Pitch";
+        const bool sharedBodyYaw = bodyAngles && bone == spineKey && property.as_string().view() == "transform.r.y";
+        const bool counterChestPitch = bodyAngles && bone == chestKey && property.as_string().view() == "transform.r.x";
         double scale = sharedBodyYaw ? .5 : (unit.view()=="torso_length" ? torso : 1.);
         if (parameter.as_string().view() == "Face::Yaw-Pitch" &&
-            bone.as_string().view() == "Head" && property.as_string().view() == "transform.r.y") {
+            bone == lookKey && property.as_string().view() == "transform.r.y") {
             const auto end = at(at(curve,"values"),xs.size()-1);
             const auto templateMagnitude = std::abs(ngRigNumber(at(end,std::size_t{0})));
             scale = headYawDegrees * std::numbers::pi / (180. * templateMagnitude);
         }
-        for(std::size_t i=0;i<xs.size();++i) for(std::size_t j=0;j<ys.size();++j)
-            values.append(object({objectField("key",array({indexed(xs,i,269),indexed(ys,j,269)})),
-                objectField("value",ngRigNumber(at(at(at(curve,"values"),i),j))*scale)}));
+        SettingsJsonArray neckPitch;
+        for(std::size_t i=0;i<xs.size();++i) for(std::size_t j=0;j<ys.size();++j) {
+            const auto pitch = indexed(ys,j,269);
+            const auto key = array({indexed(xs,i,269),pitch});
+            const auto value = ngRigNumber(at(at(at(curve,"values"),i),j))*scale;
+            values.append(object({objectField("key",key),objectField("value",value)}));
+            // On backward lean, keep the spine tilt without adding the chest's extension to the neck.
+            if (counterChestPitch)
+                neckPitch.append(object({objectField("key",key),objectField("value",pitch > 0. ? -value : 0.)}));
+        }
         drivers.append(object({objectField("parameter",parameter),objectField("bone",bone),
             objectField("binding",property),objectField("values",values)}));
+        if (counterChestPitch)
+            drivers.append(object({objectField("parameter",parameter),objectField("bone",neckKey),
+                objectField("binding",property),objectField("values",neckPitch)}));
         // Pelvis-owned surfaces need yaw too. Spine inherits half of the turn
         // through its parent and contributes the remaining half locally.
         if (sharedBodyYaw)
-            drivers.append(object({objectField("parameter",parameter),objectField("bone",literalKey("Pelvis")),
+            drivers.append(object({objectField("parameter",parameter),objectField("bone",pelvisKey),
                 objectField("binding",property),objectField("values",values)}));
     }
-    coupleHeadLookDrivers(drivers);
+    coupleHeadLookDrivers(drivers,lookKey);
     set(program,"native_drivers",drivers);
     const auto domains = at(program,"domains").sourceArrayValue();
     const bool hasChestLayers = std::ranges::any_of(domains, [](const auto& domain) {
@@ -1314,8 +1335,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         // baked skin use the same center. Preserve Head's separate look pivot.
         auto rollBones=at(scaffold,"bones").sourceArrayValue().duplicate();
         for (auto& bone : rollBones) {
-            const auto id=at(bone,"id").as_string().view();
-            if (id=="Neck") {
+            if (at(bone,"id") == neckKey) {
                 const auto head=ngRigNumbers(at(bone,"head"));
                 set(bone,"head",array({rollBase[0],rollBase[1],head[2]}));
                 set(bone,"tail",array({neckCenter,chin,ngRigNumbers(at(bone,"tail"))[2]}));
@@ -1546,7 +1566,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                     double maxYaw=0.;
                     for (const auto& driver : drivers) {
                         if (at(driver,"parameter").as_string().view()!="Face::Yaw-Pitch" ||
-                            at(driver,"bone").as_string().view()!="Head" ||
+                            at(driver,"bone") != lookKey ||
                             at(driver,"binding").as_string().view()!="transform.r.y") continue;
                         for (const auto& key : at(driver,"values").sourceArrayValue())
                             maxYaw=std::max(maxYaw,std::abs(ngRigNumber(at(key,"value"))));
@@ -1606,7 +1626,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                 if (!neckMaterial.is_null()) {
                     auto updated = at(scaffold,"bones").sourceArrayValue().duplicate();
                     for (auto& bone : updated) {
-                        if (at(bone,"id").as_string().view()!="Head") continue;
+                        if (at(bone,"id") != lookKey) continue;
                         const auto head=ngRigNumbers(at(bone,"head"));
                         const auto tail=ngRigNumbers(at(bone,"tail"));
                         set(bone,"head",array({pivot[0],pivot[1],head[2]}));
@@ -1731,7 +1751,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
     set(program,"native_depth_scale",scale);
     if (faceBounds[2]>faceBounds[0] && faceBounds[3]>faceBounds[1])
         set(program,"head_surface_fit",array({faceBounds[0],faceBounds[1],faceBounds[2],faceBounds[3],
-        ngRigNumber(at(at(common,"bone_z"),"Head"))*torso}));
+        ngRigNumber(at(at(common,"bone_z"),lookKey.as_string().view()))*torso}));
     set(program,"reference_template",object({objectField("sha256",at(common,"content_sha256")),objectField("count",1),
         objectField("reference_count",at(common,"reference_count")),objectField("torso_length",torso),
         objectField("motion_policy",at(common,"motion_policy"))}));

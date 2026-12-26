@@ -42,14 +42,13 @@ Json applyControls(Json state, Task task) {
     Json operations;
     compiled = review::ngRigReviewControls(compiled, reviewSettings(task), operations);
     task->previewJson("review-operations", operations);
+    Json parameterIds = get(state,"parameter_uuids",core::settings::SettingsJsonObject{}).sourceObjectRef().duplicate();
     for (auto mechanism : indexNative(compiled, "mechanisms").sourceArrayValue()) {
         std::uint32_t parameterId{};
+        const auto name = nativeString(indexNative(mechanism,"name"));
         task->runOnMainThread([&] {
             auto puppet = project::incActivePuppet();
-            auto name = nativeString(indexNative(mechanism, "name"));
-            const auto parameters=puppet->parameters;
-            for (const auto& parameter : parameters) {
-                if (parameter->getName().view() != name.view()) continue;
+            if (parameterIds.sourceObjectRef().if_contains(name.view())) {
                 bool owned = false;
                 if (task->targetScope())
                     if (auto prior = state.sourceObjectRef().if_contains("controls"))
@@ -58,6 +57,7 @@ Json applyControls(Json state, Task task) {
                 enforceNativeLazy(owned, [&] {
                     return nativeText({"Local control parameter already exists: ", name.view()});
                 }, 1217);
+                const auto parameter = rigParameter(state,puppet,name);
                 const auto xs = nativeNumbers(indexNative(mechanism, "axisX"));
                 const auto ys = nativeNumbers(indexNative(mechanism, "axisY"));
                 enforceNative(parameter->isVec2 && parameter->axisPoints[0].size() == xs.size() &&
@@ -71,6 +71,10 @@ Json applyControls(Json state, Task task) {
                 parameterId = parameter->getUUID();
                 return;
             }
+            for (const auto& parameter : puppet->parameters)
+                enforceNativeLazy(parameter->getName().view() != name.view(),[&] {
+                    return nativeText({"Unowned control parameter name collision: ",name.view()});
+                },1217);
             auto created = std::dynamic_pointer_cast<commands::CreateResult<ParameterRef>>(commandSource(
                 [&] {
                     return createNativeObject<commands::parameter::param::Add2DParameterCommand>(-1, 1);
@@ -90,6 +94,7 @@ Json applyControls(Json state, Task task) {
             parameter->defaults = {0, 0}; parameter->value = parameter->defaults;
             parameterId = parameter->getUUID();
         });
+        assignNative(parameterIds,name,parameterId);
         for (auto operation : indexNative(mechanism, "operations").sourceArrayValue()) {
             for (auto key : indexNative(operation, "keys").sourceArrayValue()) {
                 ngRigCheckpoint(task);
@@ -166,6 +171,7 @@ Json applyControls(Json state, Task task) {
             for (auto parameter : puppet->parameters) parameter->value = parameter->defaults;
         puppet->root->build(); puppet->update();
     });
+    assignNative(state,"parameter_uuids",parameterIds);
     if (!task->targetScope() || !state.sourceObjectRef().if_contains("controls"))
         assignNative(state, "controls", compiled);
     return state;

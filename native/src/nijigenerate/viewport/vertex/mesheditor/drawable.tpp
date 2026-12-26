@@ -70,6 +70,7 @@ void IncMeshEditorOneFor<T, mode>::setTarget(NodeRef value) {
     const auto drawable = std::dynamic_pointer_cast<Drawable>(value);
     if (!drawable) return;
     Base::setTarget(value);
+    previewOutline = {};
     transform = value ? value->transform().matrix() : Mat4::identity();
     auto& sourceMesh = drawable->Drawable::getMesh();
     const auto sourceMeshOwner = drawable->mesh;
@@ -95,8 +96,11 @@ void IncMeshEditorOneFor<T, mode>::refreshMesh() {
     }
     if (previewingTriangulation()) {
         const auto currentMesh = mesh;
-        previewMesh = compat::ngRequireObject(currentMesh)->autoTriangulate();
-    } else previewMesh.reset();
+        previewMesh = common::mesh::ngAutoTriangulate(currentMesh, getTarget(), &previewOutline);
+    } else {
+        previewMesh.reset();
+        previewOutline = {};
+    }
     updateMirrorSelected();
 }
 template<class T, project::EditMode mode>
@@ -165,6 +169,7 @@ requires (mode == project::EditMode::VertexEdit &&
 void IncMeshEditorOneFor<T, mode>::applyPreview() {
     mesh = previewMesh;
     previewMesh.reset();
+    previewOutline = {};
     previewTriangulate = false;
 }
 template<class T, project::EditMode mode>
@@ -248,7 +253,7 @@ bool IncMeshEditorOneFor<T, mode>::updateChanged(bool changed) {
     if (compat::ngRequireObject(mesh)->changed) {
         if (previewingTriangulation()) {
             const auto currentMesh = mesh;
-            previewMesh = compat::ngRequireObject(currentMesh)->autoTriangulate();
+            previewMesh = common::mesh::ngAutoTriangulate(currentMesh, getTarget(), &previewOutline);
         }
         compat::ngRequireObject(mesh)->changed = false;
     }

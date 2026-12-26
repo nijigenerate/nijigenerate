@@ -139,7 +139,7 @@ Json renderValidation(Json state,Task task) {
                         ngRigCheckpoint(task);
                         task->runOnMainThread([&] {
                             auto puppet=project::incActivePuppet();
-                            parameterByName(puppet,"Face::Yaw-Pitch")->value={static_cast<float>(xs[x]),static_cast<float>(ys[y])};
+                            rigParameter(state,puppet,"Face::Yaw-Pitch")->value={static_cast<float>(xs[x]),static_cast<float>(ys[y])};
                             puppet->update();
                         });
                         auto pose=renderFrame(task,nativeText({"head-yaw-",nativeNumber(x).view(),"-pitch-",nativeNumber(y).view()}),camera);
@@ -151,7 +151,7 @@ Json renderValidation(Json state,Task task) {
                             task->runOnMainThread([&] {
                                 auto puppet=project::incActivePuppet();
                                 for(auto parameter:puppet->parameters)parameter->value=parameter->defaults;
-                                parameterByName(puppet,name)->value={static_cast<float>(vx[x]),static_cast<float>(vy[y])};
+                                rigParameter(state,puppet,name)->value={static_cast<float>(vx[x]),static_cast<float>(vy[y])};
                                 puppet->update();
                             });
                             const auto stem=nativeCaptureStem(name.view());

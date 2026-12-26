@@ -79,6 +79,28 @@ void testDepthBoneStandardParameterTemplate() {
     auto root = ExDepthRigRoot::createSourceDeferred([] { return ngRequireObject(incActivePuppet())->root; });
     root->setName(NullableString::fromStaticLiteral("template-depth-param-root"));
     ngAddStandardDepthSkeleton(root, 1000.0f);
+    auto head = findDepthBoneById(root, text("Head"));
+    head->boneId = text("renamed-pivot");
+    head->setName(head->boneId.toNullableString());
+    auto decoy = nijigenerate::ext::nodes::ngCreateDepthBone(root, text("Head"), {0, 0, 0}, {0, 1, 0});
+    namespace rig = nijigenerate::autorig::deterministic::native_detail;
+    rig::RigTargets targets{text("test-model"), {}};
+    rig::Json definition = nijigenerate::core::settings::SettingsJsonObject{};
+    rig::assignNative(definition, "id", "plan-key");
+    rig::assignNative(definition, "tip_landmark", "head_top");
+    rig::associateBone(targets, definition, head);
+    check(rig::rigBone(root, targets, "rig/bone/head_top") == head &&
+          rig::rigBone(root, targets, {}, "plan-key") == head,
+        "The anatomical tag and compiled key must resolve the same registered node");
+    auto duplicated = targets;
+    duplicated.members.push_back({text("rig/bone/head_top"), text("different-target"), decoy->getUUID()});
+    bool rejected = false;
+    try {
+        (void)rig::rigBone(root, duplicated, "rig/bone/head_top");
+    } catch (const nijigenerate::compat::ThrowableException&) {
+        rejected = true;
+    }
+    check(rejected, "A duplicate bone tag must not select the first matching node");
     auto command = constructSourceCommand<AddStandardDepthParametersCommand>();
     command->root = root;
     check(ngRequireObject(command->run(std::allocate_shared<Context>(SourceAllocator<Context>{})))->succeeded,
@@ -99,7 +121,8 @@ void testDepthBoneStandardParameterTemplate() {
         "Face::Roll should use a 5-key 1D grid");
     check(ngRequireObject(bodyRoll)->axisPoints[0].size() == 5 && bodyRoll->axisPoints[1].size() == 1,
         "Body::Roll should use a 5-key 1D grid");
-    auto head = findDepthBoneById(root, text("Head"));
+    check(!faceYaw->getBinding(decoy, NullableString::fromStaticLiteral("transform.r.y")),
+        "An unrelated bone named Head must not receive the standard head binding");
     auto headYaw = std::dynamic_pointer_cast<ValueParameterBinding>(
         faceYaw->getBinding(head, NullableString::fromStaticLiteral("transform.r.y")));
     check(headYaw != nullptr, "Face::Yaw-Pitch should bind Head transform.r.y");

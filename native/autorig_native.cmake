@@ -3,6 +3,12 @@ if(TARGET nijigenerate_runtime_core AND TARGET nijigenerate_autorig_framework
         AND TARGET nijigenerate_autorig_observation AND TARGET nijigenerate_autorig_evidence
         AND TARGET nijigenerate_autorig_controls AND TARGET nijigenerate_autorig_review
         AND TARGET nijigenerate_autorig_physics AND NOT TARGET nijigenerate_autorig_native)
+    if(BUILD_TESTING)
+        add_executable(nijigenerate_autorig_fitted_shell_test tests/source/autorig_fitted_shell_test.cpp)
+        target_include_directories(nijigenerate_autorig_fitted_shell_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src")
+        target_compile_features(nijigenerate_autorig_fitted_shell_test PRIVATE cxx_std_20)
+        add_test(NAME native_autorig_fitted_shell COMMAND nijigenerate_autorig_fitted_shell_test)
+    endif()
     add_executable(nijigenerate_autorig_saved_geometry_replay EXCLUDE_FROM_ALL
         tools/autorig_saved_geometry_replay.cpp)
     if(NIJIGENERATE_RENDERER STREQUAL "METAL")
@@ -70,6 +76,11 @@ if(TARGET nijigenerate_runtime_core AND TARGET nijigenerate_autorig_framework
         nijigenerate_autorig_observation nijigenerate_autorig_evidence
         nijigenerate_autorig_controls nijigenerate_autorig_review nijigenerate_autorig_physics)
     target_link_libraries(nijigenerate_autorig_native PRIVATE nijigenerate_autorig_fit3d)
+    if(BUILD_TESTING)
+        add_executable(nijigenerate_autorig_binary_signature_test tests/source/autorig_binary_signature_test.cpp)
+        target_link_libraries(nijigenerate_autorig_binary_signature_test PRIVATE nijigenerate_autorig_native)
+        add_test(NAME native_autorig_binary_signature COMMAND nijigenerate_autorig_binary_signature_test)
+    endif()
     if(MSVC)
         target_compile_options(nijigenerate_autorig_native PRIVATE /fp:strict)
     else()

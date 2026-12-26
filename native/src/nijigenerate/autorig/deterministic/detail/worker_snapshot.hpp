@@ -2,8 +2,8 @@
 #include "../native_stage.hpp"
 
 namespace nijigenerate::autorig::deterministic::native_detail {
-void beginRigModel(Task task, compat::RetainedString json);
+void beginRigModel(Task task);
 void commitRigStage();
 void restoreRigModel(compat::ConstSlice<std::uint8_t> model);
-compat::Slice<std::uint8_t> rigSnapshot(Task task, compat::RetainedString* signature = nullptr);
+compat::Slice<std::uint8_t> rigSnapshot(Task task, std::vector<std::uint8_t>* signature = nullptr);
 }

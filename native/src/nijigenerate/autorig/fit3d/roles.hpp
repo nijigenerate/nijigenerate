@@ -11,7 +11,7 @@ struct FittingRoles {
     std::array<MaskPtr,2> bust,highlights,arms,armArt,sleeves,hands,feet,legArt;
     std::array<std::array<MaskPtr,5>,2> fingers;
     std::array<std::optional<XY>,2> handAnchors;
-    std::vector<MaskPtr> frills;
+    std::vector<MaskPtr> frills,integratedClothing;
     bool chestPrimary{};
     std::vector<MaskPtr> integratedApron;
     bool compositeSkirt{};

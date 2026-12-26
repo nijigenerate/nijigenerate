@@ -64,40 +64,24 @@ void effectiveDepthBoneRest(std::shared_ptr<ExDepthRigRoot> root, std::shared_pt
     head = {nan, nan, nan};
     tail = {nan, nan, nan};
     head = depthBoneNodeRestPosition(root, bone);
-    // The fitted neck can sit almost on the head pivot. Keep the authored
-    // head axis so seating that joint cannot turn yaw into an oblique motion.
-    if (bone->boneId.view() == "Head") {
-        const auto direction = depthBonePlanarDirection({bone->restTail.x - bone->restHead.x,
-            bone->restTail.y - bone->restHead.y, bone->restTail.z - bone->restHead.z});
-        if (segmentLength({0.0f, 0.0f, 0.0f}, direction) > 1e-4f) {
-            tail = {head.x + direction.x, head.y + direction.y, head.z};
-            return;
+    // An independently driven terminal keeps its authored direction at the
+    // fitted pivot. Inheriting terminals continue along the parent segment.
+    auto direction = depthBonePlanarDirection({bone->restTail.x - bone->restHead.x,
+        bone->restTail.y - bone->restHead.y, bone->restTail.z - bone->restHead.z});
+    const auto valid = [](Vec3 v) { return segmentLength({0.0f, 0.0f, 0.0f}, v) > 1e-4f; };
+    if (auto child = firstDepthBoneChild(bone)) {
+        const auto p = depthBoneNodeRestPosition(root, child);
+        const auto toChild = depthBonePlanarDirection({p.x - head.x, p.y - head.y, 0.0f});
+        if (valid(toChild)) direction = toChild;
+    } else if (bone->allowParentToTargets || !valid(direction)) {
+        if (auto parent = std::dynamic_pointer_cast<ExDepthBone>(bone->parentRef())) {
+            const auto p = depthBoneNodeRestPosition(root, parent);
+            const auto fromParent = depthBonePlanarDirection({head.x - p.x, head.y - p.y, 0.0f});
+            if (valid(fromParent)) direction = fromParent;
         }
     }
-    if (auto childBone = firstDepthBoneChild(bone)) {
-        const auto childPoint = depthBoneNodeRestPosition(root, childBone);
-        auto direction = depthBonePlanarDirection({childPoint.x - head.x, childPoint.y - head.y, childPoint.z - head.z});
-        if (segmentLength({0.0f, 0.0f, 0.0f}, direction) <= 1e-4f)
-            direction = depthBonePlanarDirection({bone->restTail.x - bone->restHead.x,
-                bone->restTail.y - bone->restHead.y, bone->restTail.z - bone->restHead.z});
-        if (segmentLength({0.0f, 0.0f, 0.0f}, direction) <= 1e-4f) direction = {0.0f, 100.0f, 0.0f};
-        tail = {head.x + direction.x, head.y + direction.y, head.z + direction.z};
-        return;
-    }
-    if (auto parentBone = std::dynamic_pointer_cast<ExDepthBone>(bone->parentRef())) {
-        const auto parentPoint = depthBoneNodeRestPosition(root, parentBone);
-        auto direction = depthBonePlanarDirection({head.x - parentPoint.x, head.y - parentPoint.y, head.z - parentPoint.z});
-        if (segmentLength({0.0f, 0.0f, 0.0f}, direction) <= 1e-4f)
-            direction = depthBonePlanarDirection({bone->restTail.x - bone->restHead.x,
-                bone->restTail.y - bone->restHead.y, bone->restTail.z - bone->restHead.z});
-        if (segmentLength({0.0f, 0.0f, 0.0f}, direction) <= 1e-4f) direction = {0.0f, 100.0f, 0.0f};
-        tail = {head.x + direction.x, head.y + direction.y, head.z + direction.z};
-        return;
-    }
-    auto fallback = depthBonePlanarDirection({bone->restTail.x - bone->restHead.x,
-        bone->restTail.y - bone->restHead.y, bone->restTail.z - bone->restHead.z});
-    if (segmentLength({0.0f, 0.0f, 0.0f}, fallback) <= 1e-4f) fallback = {0.0f, 100.0f, 0.0f};
-    tail = {head.x + fallback.x, head.y + fallback.y, head.z + fallback.z};
+    if (!valid(direction)) direction = {0.0f, 100.0f, 0.0f};
+    tail = {head.x + direction.x, head.y + direction.y, head.z};
 }
 
 } // namespace nijigenerate::commands::depth::bone::detail

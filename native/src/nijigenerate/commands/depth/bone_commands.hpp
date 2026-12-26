@@ -10,6 +10,8 @@
 #include <nijigenerate/core/settings_value.hpp>
 #include <nodes/node.hpp>
 #include <limits>
+#include <map>
+#include <string>
 #include <utility>
 
 namespace nijigenerate::commands::depth::bone {
@@ -149,6 +151,9 @@ class AddStandardDepthParametersCommand : public ExCommand<BoneRootArguments> {
         core::settings::SettingsJsonValue definitions);
 public:
     using ArgumentsType = BoneRootArguments;
+    // Keys belong to the compiled plan. Targets are the nodes created for this command.
+    std::map<std::string, std::shared_ptr<nicxlive::core::nodes::Node>, std::less<>> bindingTargets;
+    core::settings::SettingsJsonValue parameterUuids;
     explicit AddStandardDepthParametersCommand(core::settings::SettingsJsonValue definitions = {});
     AddStandardDepthParametersCommand(const AddStandardDepthParametersCommand&) = delete;
     AddStandardDepthParametersCommand& operator=(const AddStandardDepthParametersCommand&) = delete;

@@ -46,6 +46,7 @@ void ExDepthBone::copyFrom(const Node& source, bool clone, bool deepCopy) {
     const auto* bone = dynamic_cast<const ExDepthBone*>(&source);
     if (!bone) return;
     boneId = bone->boneId;
+    standardSlot = bone->standardSlot;
     restHead = bone->restHead;
     restTail = bone->restTail;
     restRoll = bone->restRoll;
@@ -77,6 +78,10 @@ void ExDepthBone::serializeSelfImpl(TypedJsonWriter& serializer, bool recursive,
     serializer.putKey("restHead"); vector(restHead);
     serializer.putKey("restTail"); vector(restTail);
     serializer.putKey("restRoll"); serializer.serializeValue(restRoll);
+    if (standardSlot != StandardDepthSlot::None) {
+        serializer.putKey("standardSlot");
+        serializer.serializeValue(static_cast<std::uint32_t>(standardSlot));
+    }
     if (!constraintType.empty()) {
         serializer.putKey("constraintType");
         const auto currentConstraintType = constraintType;
@@ -108,6 +113,11 @@ ReadError ExDepthBone::deserializeFromFghj(TypedJsonView data) {
         (void)nicxlive::core::math::deserialize(value, data.findFirst(key));
     };
     if (auto error = read("boneId", boneId)) return error;
+    std::uint32_t slot = 0;
+    if (auto error = read("standardSlot", slot)) return error;
+    standardSlot = StandardDepthSlot::None;
+    for (const auto& spec : standardDepthSlots)
+        if (static_cast<std::uint32_t>(spec.slot) == slot) standardSlot = spec.slot;
     vector("restHead", restHead);
     vector("restTail", restTail);
     if (auto error = read("restRoll", restRoll)) return error;

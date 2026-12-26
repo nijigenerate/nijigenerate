@@ -112,7 +112,15 @@ std::shared_ptr<CommandResult> AddStandardDepthParametersCommand::run(std::share
     StandardDepthMap<std::shared_ptr<ext::nodes::ExDepthBone>> bonesById;
     for (auto spec : bindingSpecs) {
         if (bonesById.contains(spec.boneId.view())) continue;
-        auto actualBone = findStandardDepthBone(rigRoot, spec.boneId);
+        std::shared_ptr<ext::nodes::ExDepthBone> actualBone;
+        if (bindingTargets.empty()) {
+            actualBone = findStandardDepthBone(rigRoot, spec.boneId);
+        } else if (auto it = bindingTargets.find(spec.boneId.view()); it != bindingTargets.end()) {
+            actualBone = std::dynamic_pointer_cast<ext::nodes::ExDepthBone>(it->second);
+            auto parent = it->second ? it->second->parentPtr() : nullptr;
+            while (std::dynamic_pointer_cast<ext::nodes::ExDepthBone>(parent)) parent = parent->parentPtr();
+            if (parent != rigRoot) detail::failInput("Depth driver target belongs to another rig", 4283);
+        }
         if (!actualBone)
             detail::failInput(standardDepthNamedError("Missing depth bone '%s'", spec.boneId).view(), 4283);
         bonesById[RetainedStringSlice(spec.boneId)] = actualBone;
@@ -122,9 +130,12 @@ std::shared_ptr<CommandResult> AddStandardDepthParametersCommand::run(std::share
     StandardDepthMap<compat::Slice<StandardDepthBoneBindingSpec>> specsByParameter;
     for (auto spec : bindingSpecs) specsByParameter[RetainedStringSlice(spec.parameterName)].append(spec);
     bool changed = false;
+    parameterUuids = core::settings::SettingsJsonObject{};
     auto parameterSpecs = standardDepthParameterSpecs();
     for (auto& spec : parameterSpecs) {
         auto parameter = detail::findDepthParameterByName(spec.name);
+        if (parameter && !bindingTargets.empty())
+            detail::failInput(standardDepthNamedError("Unowned depth parameter '%s'", spec.name).view(), 4283);
         if (parameter && parameter->isVec2 != spec.isVec2)
             return CommandResult::opCall(false, standardDepthParameterTypeConflictMessage(parameter, spec));
     }
@@ -155,6 +166,7 @@ std::shared_ptr<CommandResult> AddStandardDepthParametersCommand::run(std::share
             changed = changed || parameterChanged;
         }
         parametersByName[RetainedStringSlice(spec.name)] = parameter;
+        parameterUuids.sourceIndexAssignSlot(core::settings::SettingsString(spec.name)) = parameter->getUUID();
     }
     for (auto spec : bindingSpecs) {
         const auto found = parametersByName.find(spec.parameterName.view());

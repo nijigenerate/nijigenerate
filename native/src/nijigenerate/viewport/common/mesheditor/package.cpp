@@ -97,6 +97,7 @@ void IncMeshEditor::resetMesh() {
     if (!map.isNull()) for (const auto& entry : map) { auto editor = entry.second; compat::ngRequireObject(editor)->resetMesh(); }
 }
 void IncMeshEditor::applyPreview() {
+    previewTriangulate = false;
     [[maybe_unused]] const auto receiver = weak_from_this().lock(); const auto map = editors;
     if (!map.isNull()) for (const auto& entry : map) { auto editor = entry.second; compat::ngRequireObject(editor)->applyPreview(); }
 }
@@ -333,8 +334,8 @@ void IncMeshEditor::setMirrorVert(bool value) {
     }
 }
 void IncMeshEditor::setPreviewTriangulate(bool value) {
-    // Preserve the source's self-assignment of mirrorVert, not previewTriangulate.
-    mirrorVert = mirrorVert; const auto map = editors;
+    previewTriangulate = value;
+    const auto map = editors;
     if (!map.isNull()) for (const auto& entry : map) {
         if (!entry.second) compat::ngFailNullAccess(true);
         entry.second->previewTriangulate = value;

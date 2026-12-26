@@ -17,10 +17,7 @@
 // Private source-body adapters; this is not a public replacement image/math API.
 namespace nijigenerate::viewport::vertex::automesh::optimum::detail {
 using Vec2 = nicxlive::core::math::Vec2;
-using Vec4 = nicxlive::core::math::Vec4;
 using Vec2Array = nicxlive::core::math::Vec2Array;
-using Points = compat::Slice<Vec2>;
-using Triangles = compat::Slice<compat::Vec3u>;
 using Bytes = compat::Slice<std::uint8_t>;
 using Image = core::cv::image::Image;
 using Contour = core::cv::contours::Contour;
@@ -36,12 +33,6 @@ template<class T> compat::Slice<T> allocatePlaneArray(std::size_t count,
         throw compat::ngStaticError<compat::OutOfMemoryError>(source);
     }
 }
-#if defined(_WIN32) && defined(_MSC_VER)
-using SourceReal = double;
-#else
-using SourceReal = long double;
-#endif
-
 inline std::int32_t add(std::int32_t a, std::int32_t b) {
     return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a) + static_cast<std::uint32_t>(b));
 }
@@ -77,7 +68,6 @@ public:
     std::uint8_t& operator()(std::ptrdiff_t y, std::ptrdiff_t x) { return at(y, x); }
     Plane rectangle(std::size_t y0, std::size_t y1, std::size_t x0, std::size_t x1) const;
     Plane duplicate() const;
-    Bytes flattened() const;
 private:
     std::size_t offset(std::size_t y, std::size_t x) const;
     Bytes storage_;
@@ -87,31 +77,7 @@ private:
     Kind kind_ = Kind::Contiguous;
 };
 
-Points dense(Vec2Array points);
-Vec2Array fromDense(Points points);
-Vec2Array adjacentUnique(Vec2Array points);
-SourceReal lengthSquared(Vec2 value);
-template<class ContourType> Vec2Array contoursToVec2s(ContourType contours);
-extern template Vec2Array contoursToVec2s<Contours>(Contours contours);
-Vec2 calcMoment(Vec2Array contour);
-Points scaling(Vec2Array contour, Vec2 moment, float scale, std::int32_t erodeDilate);
-Vec2Array horizontalMirrored(Vec2Array sampled, float axis);
-Vec2Array resampling(Vec2Array contour, double rate, bool mirrorHoriz, float axisHoriz,
-    bool mirrorVert, float axisVert);
-Vec2 calculateNormalVector(Vec2 p1, Vec2 p2);
-Vec2Array sampleExpandedFromThinned(Vec2Array points, float distance);
-Vec2Array sampleContractedFromThinned(Vec2Array points, float distance, float factor = 1);
-Vec2Array sampleCentroidContractedContour(Vec2Array points, float scale, float minDistance);
-Vec2Array sampledAtRate(Vec2Array points, float rate);
 double sumWidths(compat::Slice<float> widths);
-template<class T> Plane dupMono(T input);
-extern template Plane dupMono<Plane>(Plane input);
 template<class T> compat::Slice<float> calculateWidthMap(T input, Contour region);
 extern template compat::Slice<float> calculateWidthMap<Plane>(Plane input, Contour region);
-template<class T> bool completeUncoveredArea(T compensated, Vec2Array vertices, Triangles triangles,
-    Vec2Array contour, float minDistance, Vec2Array& outVertices, Triangles& outTriangles,
-    std::int32_t width, std::int32_t height, Vec4 bounds);
-extern template bool completeUncoveredArea<Plane>(Plane compensated, Vec2Array vertices, Triangles triangles,
-    Vec2Array contour, float minDistance, Vec2Array& outVertices, Triangles& outTriangles,
-    std::int32_t width, std::int32_t height, Vec4 bounds);
 } // namespace nijigenerate::viewport::vertex::automesh::optimum::detail

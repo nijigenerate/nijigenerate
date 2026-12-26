@@ -4,151 +4,135 @@
 #include "optimum_diagnostics.hpp"
 #endif
 #include "common.hpp"
-#include "contours.hpp"
+#include "contour_mesh.hpp"
+#include <set>
 #include "nijigenerate/compat/numeric.hpp"
-#include "nijigenerate/compat/native_access_fault.hpp"
-#include "nijigenerate/core/math/triangle.hpp"
 #include <nodes/grid_deformer.hpp>
 #include <cmath>
-#include <limits>
-#include <tuple>
 
 namespace nijigenerate::viewport::vertex::automesh::optimum {
 
-OptimumAutoMeshProcessor::Mesh OptimumAutoMeshProcessor::autoMesh(Target target, Mesh mesh,
-    bool mirrorHoriz, float axisHoriz, bool mirrorVert, float axisVert) {
+OptimumAutoMeshProcessor::Mesh OptimumAutoMeshProcessor::autoMesh(Target target, Mesh mesh, bool mirrorHoriz,
+                                                                  float axisHoriz, bool mirrorVert, float axisVert) {
     using namespace detail;
     [[maybe_unused]] const auto owner = weak_from_this().lock();
     if (std::dynamic_pointer_cast<nicxlive::core::nodes::GridDeformer>(target)) return mesh;
-    [[maybe_unused]] const auto part = std::dynamic_pointer_cast<nicxlive::core::nodes::Part>(target);
+    const bool drawable = bool(std::dynamic_pointer_cast<nicxlive::core::nodes::Drawable>(target));
     auto input = common::getAlphaInput(target);
     if (input.w <= 0 || input.h <= 0 || !input.img) return mesh;
-    auto image = input.img;
     const std::int32_t width = input.w, height = input.h;
     if (mirrorHoriz) axisHoriz += static_cast<float>(width / 2);
     if (mirrorVert) axisVert += static_cast<float>(height / 2);
-    auto binary = Plane::channel(image, 3);
+    auto binary = Plane::channel(input.img, 3).duplicate();
+    const auto threshold = static_cast<std::uint8_t>(compat::ngFloatToInt32(MASK_THRESHOLD));
     for (std::size_t y = 0; y < binary.shape()[0]; ++y) {
         core::processing::ngCheckpoint();
         for (std::size_t x = 0; x < binary.shape()[1]; ++x) {
-            const auto threshold = static_cast<std::uint8_t>(compat::ngFloatToInt32(MASK_THRESHOLD));
             binary.at(y, x) = binary.at(y, x) < threshold ? 0 : 255;
         }
     }
-    const Vec2 center{static_cast<float>(width / 2), static_cast<float>(height / 2)};
     const float averageSize = static_cast<float>(static_cast<double>(add(width, height)) / 2.0);
     const float minDistance = maximum(static_cast<float>(maximum(width, height)) / DIV_PER_PART, MIN_DISTANCE);
-    Vec2Array vertices, boundary;
-    double sumWidth = 0, length = 0, widthMapLength = 0;
+    Vec2Array vertices;
+    sampling::Segments guides;
+    double padding = 0.;
+    const sampling::Mirror mirror{mirrorHoriz, mirrorVert, axisHoriz, axisVert};
+    std::set<std::pair<float, float>> seen;
     Contours regions;
     compat::Slice<core::cv::contours::ContourHierarchy> hierarchy;
-    core::cv::contours::findContours(binary.duplicate(), regions, hierarchy,
-        core::cv::contours::RetrievalMode::EXTERNAL, core::cv::contours::ApproximationMethod::SIMPLE);
+    core::cv::contours::findContours(binary, regions, hierarchy, core::cv::contours::RetrievalMode::EXTERNAL,
+                                     core::cv::contours::ApproximationMethod::NONE);
 #if defined(NG_DEBUG_AUTOMESH_OPT_FULL)
     diagnostics::println("regionContours=%s", diagnostics::contourArgument(regions));
 #endif
 #if defined(NG_DEBUG_AUTOMESH_OPT)
     diagnostics::println("Region contours=%d, Region hierarchy=%d", regions.size(), hierarchy.size());
 #endif
-    Contours contourList;
-    [[maybe_unused]] std::int32_t regionCount = 0;
-    for (const auto region : regions) {
+    sampling::PointSet smallRegions(minDistance);
+    const auto solid = [&](int x, int y) {
+        return x >= 0 && y >= 0 && x < width && y < height && binary.at(y, x) != 0;
+    };
+    const auto order = sampling::componentOrder(regions);
+    for (const auto index : order) {
         core::processing::ngCheckpoint();
-        regionCount = add(regionCount, 1);
-        contourList.append(region);
-#if defined(NG_DEBUG_AUTOMESH_OPT)
-        diagnostics::println("calculateWidthMap for region %d", regionCount);
-#endif
-        const auto widths = detail::calculateWidthMap(binary, region);
-        widthMapLength += static_cast<double>(widths.size());
-#if defined(NG_DEBUG_AUTOMESH_OPT)
-        diagnostics::println("  region %d: widthMapLength=%0.2f", regionCount, widthMapLength);
-#endif
-#if defined(NG_DEBUG_AUTOMESH_OPT_FULL)
-        diagnostics::println("widthMap=%s", widths);
-#endif
-        auto filtered = stdFilter<[](float value) { return value > 0; }>(widths);
-        const auto validWidths = compat::phobos::ngArray(std::move(filtered));
-        sumWidth += sumWidths(validWidths);
-        length += static_cast<double>(validWidths.size());
-    }
-#if defined(NG_DEBUG_AUTOMESH_OPT)
-    diagnostics::println("contours=%d", contourList.size());
-#endif
-    const auto contour = detail::contoursToVec2s(contourList);
-#if defined(NG_DEBUG_AUTOMESH_OPT)
-    diagnostics::println("contourVec=%d", contour.size());
-#endif
-    if (contour.size() < 3) return mesh;
-    compat::ngRequireObject(mesh)->clear();
-    double averageWidth = length > 0 ? sumWidth / length : 0;
-    [[maybe_unused]] double ratio = widthMapLength > 0 ? sumWidth / widthMapLength : 0;
-    double widthLengthRatio = length > 0 ? averageWidth / length : std::numeric_limits<double>::infinity();
-    if (!std::isfinite(averageWidth)) averageWidth = 0;
-    if (!std::isfinite(ratio)) ratio = 0;
-    if (!std::isfinite(widthLengthRatio)) widthLengthRatio = std::numeric_limits<double>::infinity();
-#if defined(NG_DEBUG_AUTOMESH_OPT)
-    diagnostics::println("found=%d: avgW=%0.2f, len=%0.2f, avgW/len=%0.2f, ratio=%0.2f",
-        contourList.size(), averageWidth, length, widthLengthRatio, ratio);
-#endif
-    const bool sharp = averageWidth < LARGE_THRESHOLD
-        && (length < LENGTH_THRESHOLD || widthLengthRatio < RATIO_THRESHOLD);
-    boundary.append(resampling(contour, minDistance, mirrorHoriz, axisHoriz, mirrorVert, axisVert));
-    if (sharp) {
-        vertices.append(sampleExpandedFromThinned(boundary, averageSize * SHARP_EXPANSION_FACTOR));
-    } else {
-        // The source performs this unused duplication before appending vertices.
-        // Preserve its ownership/allocation/failure point, then use current SCALES.
-        [[maybe_unused]] const auto unusedScalesCopy = SCALES.duplicate();
-        vertices.append(boundary);
-        vertices.append(sampleExpandedFromThinned(boundary, averageSize * NONSHARP_EXPANSION_FACTOR));
-        vertices.append(sampleContractedFromThinned(boundary, averageSize * NONSHARP_CONTRACTION_FACTOR, 1));
-        const auto scales = SCALES;
-        for (const float scale : scales) {
-            auto points = sampleCentroidContractedContour(boundary, scale, minDistance);
-            points = sampledAtRate(points, scale);
-            if (mirrorHoriz) points = horizontalMirrored(points, axisHoriz);
-            vertices.append(points);
+        const auto& region = regions[index];
+        const sampling::Ring ring(region);
+        const auto source = mirror.sourceSide(region);
+        const auto insert = [&](sampling::Point point) {
+            source.emit(point, [&](sampling::Point p) {
+                const Vec2 v{float(p.x), float(p.y)};
+                if (seen.emplace(v.x, v.y).second) vertices.push_back(v);
+            });
+        };
+        // A component shorter than three sample intervals cannot supply
+        // a full ring at this pitch. Retain its coverage pixels and avoid
+        // generating several concentric rings around one antialiased texel.
+        if (index != order.front() && ring.perimeter() < 3. * minDistance) {
+            if (smallRegions.insert(ring.center())) insert(ring.center());
+            continue;
         }
-        vertices = adjacentUnique(vertices);
+        const auto widths = detail::calculateWidthMap(binary, region);
+        auto filtered = stdFilter<[](float value) { return value > 0; }>(widths);
+        const auto valid = compat::phobos::ngArray(std::move(filtered));
+        const double length = static_cast<double>(valid.size());
+        const double averageWidth = length > 0. ? sumWidths(valid) / length : 0.;
+        const bool sharp = averageWidth < LARGE_THRESHOLD &&
+                           (length < LENGTH_THRESHOLD || (length > 0. && averageWidth / length < RATIO_THRESHOLD));
+        const auto boundary = ring.sample(minDistance, drawable);
+        const double expansion = averageSize * (sharp ? SHARP_EXPANSION_FACTOR : NONSHARP_EXPANSION_FACTOR);
+        if (drawable || !sharp)
+            for (const auto p : boundary) insert(p);
+        if (drawable) {
+            sampling::traceSegments(guides, boundary, source);
+            padding = std::max(padding, expansion);
+            const auto outer = sampling::stagger(boundary, expansion);
+            for (const auto p : outer) insert(p);
+        } else {
+            for (std::size_t i = 0; i < boundary.size(); ++i) insert(sampling::offset(boundary, i, expansion));
+        }
+        // A short medial path also occurs on broad panels. If two pitches
+        // fit across the shape, use the preset's inner rings to avoid a fan
+        // of long triangles converging on one corner of the outline.
+        if (sharp && ring.breadth() < 2. * minDistance) {
+            if (drawable && ring.breadth() > 2.) {
+                const double inset = std::min(minDistance * .35, ring.breadth() * .25);
+                for (const auto p : sampling::innerRow(boundary, -inset, solid)) insert(p);
+            }
+            continue;
+        }
+        if (drawable) {
+            const double inset = sharp ? minDistance * .5 : averageSize * NONSHARP_CONTRACTION_FACTOR;
+            if (inset > 0. && ring.breadth() > 2.) {
+                const auto inner = sampling::innerRow(boundary, -std::min(inset, ring.breadth() * .5), solid);
+                for (const auto p : inner) insert(p);
+            }
+        } else if (!sharp) {
+            for (std::size_t i = 0; i < boundary.size(); ++i)
+                insert(sampling::offset(boundary, i, -averageSize * NONSHARP_CONTRACTION_FACTOR));
+        }
+        const auto centerPoint = ring.center();
+        for (const float scale : SCALES) {
+            if (scale == 1.f || (sharp && std::abs(scale) > 1.f)) continue;
+            if (drawable && scale > 1.f) {
+                const auto distance = (scale - 1.) * ring.breadth();
+                // Merge an outer scale with the explicit expansion if they
+                // would put nearly coincident points on the same normal.
+                if (std::abs(distance - expansion) < minDistance * .25) continue;
+                padding = std::max(padding, distance);
+                for (const auto p : sampling::stagger(boundary, distance)) insert(p);
+                continue;
+            }
+            if (scale == 0.f) {
+                insert(centerPoint);
+                continue;
+            }
+            const auto inner = ring.sample(minDistance / std::abs(scale));
+            for (const auto p : inner) insert(centerPoint + (p - centerPoint) * scale);
+        }
     }
-    const Vec4 bounds{0, 0, static_cast<float>(width), static_cast<float>(height)};
-    auto result = core::math::triangle::triangulate(dense(vertices), bounds);
-    vertices = std::get<0>(result);
-    auto triangles = std::get<1>(result);
-    auto compensated = detail::dupMono(binary);
-    for (std::size_t y = 0; y < compensated.shape()[0]; ++y) {
-        for (std::size_t x = 0; x < compensated.shape()[1]; ++x)
-            compensated.at(y, x) = compensated.at(y, x) != 0 ? 255 : 0;
-    }
-    for (std::int32_t i = 0; i < 5; ++i) {
-        core::processing::ngCheckpoint();
-        const bool updated = detail::completeUncoveredArea(compensated, vertices, triangles, contour,
-            minDistance, vertices, triangles, width, height, bounds);
-#if defined(NG_DEBUG_AUTOMESH_OPT)
-        diagnostics::println("complete uncovered:%s", updated);
-#endif
-        if (!updated) break;
-    }
-    if (vertices.size() < 1) return mesh;
-    if (std::dynamic_pointer_cast<nicxlive::core::nodes::Drawable>(target) && vertices.size() < 3) return mesh;
-    auto newMesh = ::nijigenerate::viewport::common::mesh::IncMesh::create(mesh);
-    newMesh->changed = true;
-    newMesh->vertices.resize(0);
-    const auto positions = vertices.toArray();
-    Points translatedPositions;
-    translatedPositions.resize(positions.size());
-    for (std::size_t i = 0; i < positions.size(); ++i) {
-        const auto point = positions[i];
-        translatedPositions[i] = Vec2{point.x - center.x, point.y - center.y};
-    }
-    const auto translated = fromDense(translatedPositions);
-    if (std::dynamic_pointer_cast<nicxlive::core::nodes::Drawable>(target)) {
-        newMesh->importVertsAndTris(translated, triangles);
-    } else {
-        for (std::size_t i = 0; i < translated.size(); ++i)
-            newMesh->vertices.append(core::math::mesh::ngCreateMeshVertex(translated.at(i)));
-    }
+    if (vertices.size() < 3) return mesh;
+    auto newMesh = sampling::buildMesh(mesh, vertices, input, threshold, mirror, drawable, true, std::move(guides),
+                                       padding, minDistance);
     common::mapImageCenteredMeshToTargetLocal(newMesh, target, input);
     newMesh->refresh();
     return newMesh;

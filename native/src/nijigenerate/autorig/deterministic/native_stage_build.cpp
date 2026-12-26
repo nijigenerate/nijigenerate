@@ -1,9 +1,11 @@
 #include "detail/native_stage.hpp"
+#include "detail/rig_bones.hpp"
 #include "detail/draw_scope.hpp"
 #include "detail/hair_surface.hpp"
 #include "native_grid_scales.hpp"
 #include "registered.hpp"
 #include <nijigenerate/project.hpp>
+#include <nijigenerate/ext/nodes/exdepthbone_node.hpp>
 #include <nijigenerate/commands/node/node_commands.hpp>
 #include <nijigenerate/commands/depth/bone_commands.hpp>
 #include <nijigenerate/commands/depth/map_commands.hpp>
@@ -202,7 +204,7 @@ void moveFittedSurfaceUnit(NodeRef unit,NodeRef parent) {
     movePreservingFrame(std::move(unit),std::move(parent));
 }
 
-Json buildRig(Json state,Json program,Task task) {
+Json buildRig(Json state,Json program,Task task,framework::AutoRigTargetAssociations& associations) {
     Json result=state;const bool humanoid=stringGet(program,"kind","humanoid")=="humanoid";
     std::optional<hair_surface::Shell> hairShell;
     if (const auto shell=program.sourceObjectRef().if_contains("front_hair_shell"))
@@ -291,12 +293,17 @@ Json buildRig(Json state,Json program,Task task) {
             }
             assignNative(state,"origin_composites",converted);
         }
-        framework::Table<NodeRef> bones,origins,domainGrids;
+        framework::Table<NodeRef> origins,domainGrids;
         framework::Table<double> poseOrigins;
+        const auto rig = std::dynamic_pointer_cast<ext::nodes::ExDepthRigRoot>(root);
+        const auto targetBone = [&](const Json& key) -> NodeRef {
+            return rigBone(rig,associations,{},nativeString(key).view());
+        };
         if(humanoid)for(auto bone:indexNative(indexNative(program,"scaffold"),"bones").sourceArrayValue()) {
+            const auto key = nativeString(indexNative(bone,"id"));
             auto add=createNativeObject<AddDepthBoneCommand>();
-            add->parent=indexNative(bone,"parent").is_null()?root:readNativeMap(bones,nativeString(indexNative(bone,"parent")),918);
-            add->boneId=nativeString(indexNative(bone,"id"));add->restHead=nativeNumbers(indexNative(bone,"head"));
+            add->parent=indexNative(bone,"parent").is_null()?root:targetBone(indexNative(bone,"parent"));
+            add->boneId=key;add->restHead=nativeNumbers(indexNative(bone,"head"));
             add->restTail=nativeNumbers(indexNative(bone,"tail"));add->restRoll=static_cast<float>(ngRigNumber(indexNative(bone,"rest_roll")));
             auto created=createSourceNode(
                 [&] {
@@ -304,9 +311,12 @@ Json buildRig(Json state,Json program,Task task) {
                 },
                 [&] {
                     return editorContext();
-                });bones[nativeString(indexNative(bone,"id"))]=created;
+                });
             auto inheritance=createNativeObject<SetDepthBoneConstraintCommand>();inheritance->bone=created;
-            inheritance->constraint=compat::ngJsonStringify(objectEvidence({{stringLiteralEvidence("allowParentToTargets"),indexNative(bone,"allow_parent_to_targets")}}));
+            auto constraint = objectEvidence({{stringLiteralEvidence("allowParentToTargets"),
+                indexNative(bone,"allow_parent_to_targets")}});
+            associateBone(associations,bone,std::dynamic_pointer_cast<ext::nodes::ExDepthBone>(created));
+            inheritance->constraint=compat::ngJsonStringify(constraint);
             commandSource(
                 [&] {
                     return inheritance;
@@ -323,14 +333,16 @@ Json buildRig(Json state,Json program,Task task) {
                 poseOrigins[nativeString(indexNative(bone,"id"))]=absolute;
             }
         }
-        if(humanoid) {auto parameters=createNativeObject<AddStandardDepthParametersCommand>(indexNative(program,"native_drivers"));
-            parameters->root=root;commandSource(
-                [&] {
-                    return parameters;
-                },
-                [&] {
-                    return editorContext();
-                });}
+        if (humanoid) {
+            auto parameters = createNativeObject<AddStandardDepthParametersCommand>(indexNative(program,"native_drivers"));
+            parameters->root = root;
+            for (const auto& driver : indexNative(program,"native_drivers").sourceArrayValue()) {
+                const auto key = indexNative(driver,"bone");
+                parameters->bindingTargets.emplace(nativeString(key).view(),targetBone(key));
+            }
+            commandSource([&] { return parameters; }, [&] { return editorContext(); });
+            assignNative(result,"parameter_uuids",parameters->parameterUuids);
+        }
         if(humanoid)for(auto definition:indexNative(indexNative(program,"hierarchy"),"groups").sourceArrayValue()) {
             auto parent=puppet->findNodeById(uuid(indexNative(indexNative(definition,"parent"),"node")));
             enforceNative(bool(parent),"Material origin parent disappeared",974);
@@ -389,7 +401,7 @@ Json buildRig(Json state,Json program,Task task) {
                         std::vector<float>(axisX.begin(), axisX.end()),
                         std::vector<float>(axisY.begin(), axisY.end()));
                     for(auto bone:indexNative(carrier,"bones").sourceArrayValue()) {auto add=createNativeObject<AddDepthBoneSourceCommand>();
-                        add->root=root;add->target=grid;add->bone=readNativeMap(bones,nativeString(bone),1000);commandSource(
+                        add->root=root;add->target=grid;add->bone=targetBone(bone);commandSource(
                             [&] {
                                 return add;
                             },

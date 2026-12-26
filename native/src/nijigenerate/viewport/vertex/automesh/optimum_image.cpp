@@ -72,33 +72,6 @@ Plane Plane::duplicate() const {
     }
     return Plane(std::move(result), dimensions_, dimensions_[1]);
 }
-Bytes Plane::flattened() const {
-    if (columnStride_ != 1 || rowStride_ != dimensions_[1])
-        throw std::invalid_argument("Image plane reshape requires contiguous mono storage");
-    return storage_.slice(offset_, offset_ + size());
-}
-template<class T> Plane dupMono(T input) {
-    Bytes data;
-    const auto allocationHeight = input.shape()[0];
-    const auto allocationWidth = input.shape()[1];
-    const auto count = allocationHeight * allocationWidth;
-    if (count) data = allocatePlaneArray<std::uint8_t>(count);
-    const auto height = input.shape()[0];
-    for (std::size_t y = 0; y < height; ++y) {
-        const auto width = input.shape()[1];
-        for (std::size_t x = 0; x < width; ++x)
-            data[y * input.shape()[1] + x] = static_cast<std::uint8_t>(input(y, x));
-    }
-    // Source new allocates its receiver before evaluating constructor arguments.
-    auto image = core::cv::image::ngCreateImageDeferred<>(
-        [&] { return input.shape()[1]; },
-        [&] { return input.shape()[0]; },
-        [] { return core::cv::image::ImageFormat::IF_MONO; },
-        [] { return core::cv::image::BitDepth::BD_8; },
-        [&] { return data; });
-    return Plane::channel(std::move(image), 0);
-}
-template Plane dupMono<Plane>(Plane input);
 template<class T> compat::Slice<float> calculateWidthMap(T input, Contour region) {
     std::int32_t xmin = region[0].x, xmax = region[0].x;
     std::int32_t ymin = region[0].y, ymax = region[0].y;

@@ -8,13 +8,13 @@
 
 namespace nijigenerate::io {
 namespace {
-template<class PuppetType> std::vector<std::uint8_t> writePuppetMemory(PuppetType& puppet) {
+template<class PuppetType> std::vector<std::uint8_t> writePuppetMemory(PuppetType& puppet,
+        nicxlive::core::serde::TypedJsonWriter& serializer) {
     using namespace nicxlive::core;
     [[maybe_unused]] const auto receiverLifetime = puppet.weak_from_this().lock();
     fmt::inpModeFlag() = true;
     // Current independently authored nijilive/ver.d input; no VCS query is performed.
     compat::ngRequireObject(puppet.meta)->version_ = "v1.0.0-alpha1-102-g478654d";
-    serde::TypedJsonWriter serializer;
     serializer.serializeValue(puppet);
     serializer.flush();
     const auto& json = serializer.str();
@@ -66,9 +66,15 @@ template<class PuppetType> std::vector<std::uint8_t> writePuppetMemory(PuppetTyp
 }
 }
 std::vector<std::uint8_t> ngWriteProjectPuppetMemory(const nicxlive::core::Puppet& puppet) {
-    return writePuppetMemory(puppet);
+    nicxlive::core::serde::TypedJsonWriter serializer;
+    return writePuppetMemory(puppet, serializer);
 }
 std::vector<std::uint8_t> ngWriteProjectPuppetMemory(nicxlive::core::Puppet& puppet) {
-    return writePuppetMemory(puppet);
+    nicxlive::core::serde::TypedJsonWriter serializer;
+    return writePuppetMemory(puppet, serializer);
+}
+std::vector<std::uint8_t> ngWriteProjectPuppetMemory(nicxlive::core::Puppet& puppet,
+        nicxlive::core::serde::TypedJsonWriter& serializer) {
+    return writePuppetMemory(puppet, serializer);
 }
 }

@@ -43,6 +43,11 @@ if(TARGET nijigenerate_automesh_processor)
             "${CMAKE_CURRENT_LIST_DIR}/tests/range_bool_probe.cpp")
         target_link_libraries(nijigenerate_range_bool_probe PRIVATE nijigenerate_automesh_processor)
         add_test(NAME native_range_bool_storage COMMAND nijigenerate_range_bool_probe)
+        add_executable(nijigenerate_automesh_contour_sampling_test
+            "${CMAKE_CURRENT_LIST_DIR}/tests/source/automesh_contour_sampling_test.cpp")
+        target_include_directories(nijigenerate_automesh_contour_sampling_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src")
+        target_compile_features(nijigenerate_automesh_contour_sampling_test PRIVATE cxx_std_20)
+        add_test(NAME native_automesh_contour_sampling COMMAND nijigenerate_automesh_contour_sampling_test)
     endif()
 endif()
 
@@ -55,7 +60,6 @@ if(TARGET nijigenerate_automesh_processor AND TARGET nijigenerate_automesh_commo
         "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/viewport/vertex/automesh/optimum.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/viewport/vertex/automesh/optimum_geometry.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/viewport/vertex/automesh/optimum_image.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/viewport/vertex/automesh/optimum_coverage.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/viewport/vertex/automesh/optimum_presets.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/viewport/vertex/automesh/optimum_reflection.cpp")
     target_include_directories(nijigenerate_automesh_optimum PUBLIC "${CMAKE_CURRENT_LIST_DIR}/src")

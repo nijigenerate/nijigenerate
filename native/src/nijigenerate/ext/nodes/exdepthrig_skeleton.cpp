@@ -45,14 +45,16 @@ void ngAddStandardDepthSkeleton(std::shared_ptr<ExDepthRigRoot> root, float scal
         p(-0.14f, 0.25f), p(-0.26f, 0.42f));
     auto forearmL = ngCreateDepthBone(upperArmL, RetainedString::fromStaticLiteral("Forearm.L"),
         p(-0.26f, 0.42f), p(-0.31f, 0.58f));
-    ngCreateDepthBone(forearmL, RetainedString::fromStaticLiteral("Hand.L"), p(-0.31f, 0.58f), p(-0.33f, 0.64f));
+    auto handL = ngCreateDepthBone(forearmL, RetainedString::fromStaticLiteral("Hand.L"),
+        p(-0.31f, 0.58f), p(-0.33f, 0.64f));
     auto clavicleR = ngCreateDepthBone(chest, RetainedString::fromStaticLiteral("Clavicle.R"),
         p(0, 0.25f), p(0.14f, 0.25f));
     auto upperArmR = ngCreateDepthBone(clavicleR, RetainedString::fromStaticLiteral("UpperArm.R"),
         p(0.14f, 0.25f), p(0.26f, 0.42f));
     auto forearmR = ngCreateDepthBone(upperArmR, RetainedString::fromStaticLiteral("Forearm.R"),
         p(0.26f, 0.42f), p(0.31f, 0.58f));
-    ngCreateDepthBone(forearmR, RetainedString::fromStaticLiteral("Hand.R"), p(0.31f, 0.58f), p(0.33f, 0.64f));
+    auto handR = ngCreateDepthBone(forearmR, RetainedString::fromStaticLiteral("Hand.R"),
+        p(0.31f, 0.58f), p(0.33f, 0.64f));
     auto thighL = ngCreateDepthBone(pelvis, RetainedString::fromStaticLiteral("Thigh.L"),
         p(-0.08f, 0.58f), p(-0.12f, 0.76f));
     auto shinL = ngCreateDepthBone(thighL, RetainedString::fromStaticLiteral("Shin.L"),
@@ -67,6 +69,25 @@ void ngAddStandardDepthSkeleton(std::shared_ptr<ExDepthRigRoot> root, float scal
     auto footR = ngCreateDepthBone(shinR, RetainedString::fromStaticLiteral("Foot.R"),
         p(0.12f, 0.94f), p(0.18f, 0.98f));
     compat::ngRequireObject(footR)->lockToRootValue() = true;
+    pelvis->standardSlot = StandardDepthSlot::Pelvis;
+    spine->standardSlot = StandardDepthSlot::Spine;
+    chest->standardSlot = StandardDepthSlot::Chest;
+    neck->standardSlot = StandardDepthSlot::Neck;
+    head->standardSlot = StandardDepthSlot::Head;
+    clavicleL->standardSlot = StandardDepthSlot::ClavicleL;
+    clavicleR->standardSlot = StandardDepthSlot::ClavicleR;
+    upperArmL->standardSlot = StandardDepthSlot::UpperArmL;
+    upperArmR->standardSlot = StandardDepthSlot::UpperArmR;
+    forearmL->standardSlot = StandardDepthSlot::ForearmL;
+    forearmR->standardSlot = StandardDepthSlot::ForearmR;
+    handL->standardSlot = StandardDepthSlot::HandL;
+    handR->standardSlot = StandardDepthSlot::HandR;
+    thighL->standardSlot = StandardDepthSlot::ThighL;
+    thighR->standardSlot = StandardDepthSlot::ThighR;
+    shinL->standardSlot = StandardDepthSlot::ShinL;
+    shinR->standardSlot = StandardDepthSlot::ShinR;
+    footL->standardSlot = StandardDepthSlot::FootL;
+    footR->standardSlot = StandardDepthSlot::FootR;
 }
 
 } // namespace nijigenerate::ext::nodes

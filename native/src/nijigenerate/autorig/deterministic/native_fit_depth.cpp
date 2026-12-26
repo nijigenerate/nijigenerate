@@ -1,10 +1,13 @@
 #include "detail/worker_snapshot.hpp"
+#include "detail/outline_curves.hpp"
 #include <chrono>
 #include "detail/native_stage.hpp"
+#include "detail/rig_bones.hpp"
 #include "controls_skin.hpp"
 #include "geometry.hpp"
 #include "observation.hpp"
 #include "../fit3d/artwork.hpp"
+#include "../fit3d/neutral.hpp"
 #include <nijigenerate/commands/depth/bone_commands.hpp>
 #include <nijigenerate/commands/depth/bone_gpu_async.hpp>
 #include <nijigenerate/commands/depth/bone_packet_build.hpp>
@@ -162,6 +165,8 @@ struct SkirtRim {
 
 struct Surface {
     std::string_view name, zone;
+    std::string garmentRole, side;
+    bool neck;
     std::set<std::string> parts, frontParts, backParts, paintedChest;
     bool rearFacing;
     bool conformsToTrunk;
@@ -169,6 +174,8 @@ struct Surface {
     FittedDepthChart chart;
     Surface(const fit3d::FittedMesh& mesh, const Json& metadata, std::vector<XYZ> points, Matrix rigToArtwork)
         : name(mesh.name), zone(mesh.zone),
+          garmentRole(stringGet(metadata,"garment_role","")), side(stringGet(metadata,"model_side","")),
+          neck(metadata.sourceObjectRef().if_contains("head_section_center") != nullptr),
           rearFacing(stringGet(metadata,"outward","")=="rear"),
           conformsToTrunk(get(metadata,"conforms_to_trunk",false).as_bool()),
           skirt(mesh.mask && get(metadata,"circumferential_skirt",false).as_bool() ?
@@ -252,13 +259,13 @@ Carrier carrierFor(Json target, Json material, std::span<const Surface> surfaces
         role.view()=="hand" || role.view()=="leg" || role.view()=="foot";
     std::vector<const Surface*> chest;
     for (const auto& surface : surfaces) {
-        const auto separatedSide = surface.name.ends_with(".L") || surface.name.ends_with(".R");
-        if (limb && separatedSide && surface.name.back()!=side) continue;
+        const auto separatedSide = !surface.side.empty();
+        if (limb && separatedSide && surface.side.front()!=side) continue;
         if (!result.name.empty() && surface.parts.contains(result.name)) result.painted.push_back(&surface);
         if (!result.rear && surface.paintedChest.contains(result.name)) chest.push_back(&surface);
         if (anatomy && limb && separatedSide && surface.zone=="anatomy") result.anatomy.push_back(&surface);
         if (anatomy && owner.view()=="torso" && (surface.zone=="torso" || surface.zone=="chest") &&
-            (role.view()!="neck" || surface.name=="Neck")) result.anatomy.push_back(&surface);
+            (role.view()!="neck" || surface.neck)) result.anatomy.push_back(&surface);
     }
     // The fit distinguishes explicitly drawn bust shapes from the costume
     // shell, even when both reuse the same source layer.
@@ -335,8 +342,8 @@ void seedDepthFromArtwork(const BodyField& field,std::span<const Surface> surfac
             const auto limb=owner.starts_with("arm:") || owner.starts_with("leg:");
             std::size_t best=0;
             for (const auto& surface : surfaces) {
-                if (limb && (surface.name.ends_with(".L") || surface.name.ends_with(".R")) &&
-                    surface.name.back()!=std::toupper(static_cast<unsigned char>(owner.back()))) continue;
+                if (limb && !surface.side.empty() &&
+                    surface.side.front()!=std::toupper(static_cast<unsigned char>(owner.back()))) continue;
                 std::vector<double> candidate;
                 candidate.reserve(points.size());
                 for (const auto p : points) candidate.push_back(surface.depth(p,carrier.rear));
@@ -372,7 +379,6 @@ Json contourSections(const Carrier& carrier, Matrix partFrame,
     if (size[0]<=1. || size[1]<=1.) return Array{};
     const auto outline = observation::ngRigAlphaContour(carrier.material,task);
     const auto points = ngRigPoints(indexNative(outline,"points"));
-    const auto normals = ngRigPoints(indexNative(outline,"normals"));
     const auto pixel = ngRigNumber(indexNative(outline,"pixel_step"));
     Array sections;
     if (points.empty()) return sections;
@@ -385,29 +391,27 @@ Json contourSections(const Carrier& carrier, Matrix partFrame,
             compat::RetainedString::fromStaticLiteral("alpha_runs_128"),&covered);
         for (std::size_t i=0;i<covered.size();++i) hidden[i]=hidden[i] || covered[i];
     }
-    const auto [left,right] = std::minmax_element(points.begin(),points.end(),
-        [](const auto& a,const auto& b) { return a[0]<b[0]; });
-    const auto [top,bottom] = std::minmax_element(points.begin(),points.end(),
-        [](const auto& a,const auto& b) { return a[1]<b[1]; });
-    const auto band = std::min((*right)[0]-(*left)[0],(*bottom)[1]-(*top)[1])/4.;
-    if (!(band>0. && pixel>0.)) return sections;
-    const auto radius = std::max(pixel*2.,band);
-    std::set<std::pair<long,long>> occupied;
-    const auto stride = std::max(pixel,radius/8.);
-    for (std::size_t i = 0; i < points.size(); ++i) {
-        if (hidden[i]) continue;
-        const XY p{points[i][0],points[i][1]}, n{normals[i][0],normals[i][1]};
-        const std::pair cell{std::lround(p[0]/stride),std::lround(p[1]/stride)};
-        if (occupied.contains(cell)) continue;
-        const auto edge = toPlane(partFrame,p);
-        auto normal = add(toPlane(partFrame,add(p,n)),edge,-1.);
-        const auto length = std::hypot(normal[0],normal[1]);
-        if (!(length>0.)) continue;
-        for (auto& v : normal) v /= length;
-        const Surface* surface = nullptr;
-        for (const auto step : {std::min(pixel*2.,radius/3.),radius/3.,radius/2.}) {
-            const auto inside = toPlane(partFrame,add(p,n,-step));
-            if ((surface = carrier.surface(inside))) break;
+    // Build both curves in one rig frame. Using a separate triangle normal
+    // at each pixel would couple a horizontal turn to the hem height.
+    std::vector<outline::Pixel> pixels;
+    pixels.reserve(points.size());
+    for (std::size_t i=0;i<points.size();++i)
+        pixels.push_back({toPlane(partFrame,{points[i][0],points[i][1]}),hidden[i]});
+    const auto origin=toPlane(partFrame,{});
+    const auto rigPixel=std::min(distance(origin,toPlane(partFrame,{pixel,0.})),
+        distance(origin,toPlane(partFrame,{0.,pixel})));
+    const auto spanOf=[&](unsigned axis) {
+        const auto [a,b]=std::ranges::minmax_element(pixels,{},[axis](const auto& p) { return p.position[axis]; });
+        return b->position[axis]-a->position[axis];
+    };
+    const auto band=std::min(spanOf(0),spanOf(1))/4.;
+    if (!(band>0. && rigPixel>0.)) return sections;
+    const auto radius=std::max(rigPixel*2.,band);
+    const auto stride=std::max(rigPixel,radius/8.);
+    for (const auto& [edge,normal] : outline::curves(pixels,rigPixel,stride)) {
+        const Surface* surface=nullptr;
+        for (const auto step : {std::min(rigPixel*2.,radius/3.),radius/3.,radius/2.}) {
+            if ((surface=carrier.surface(add(edge,normal,-step)))) break;
         }
         std::vector<XYZ> samples;
         // The skirt's outside edge can migrate around the garment when it
@@ -417,7 +421,7 @@ Json contourSections(const Carrier& carrier, Matrix partFrame,
             samples = candidate->skirt->crossSection(edge[1]);
             if (!samples.empty()) { surface=candidate; break; }
         }
-        const auto tolerance=std::max(3.*pixel,radius*.16)*length;
+        const auto tolerance=std::max(3.*rigPixel,radius*.16);
         if (surface && samples.empty() && std::isfinite(surface->depth(add(edge,normal,tolerance),carrier.rear)))
             continue;
         Array pairs;
@@ -433,7 +437,6 @@ Json contourSections(const Carrier& carrier, Matrix partFrame,
             // neutral outline. Follow the continuous section beyond the
             // deformation band, which only controls how the result fades.
             const auto span=surface->chart.projectedSpan();
-            const auto rigPixel=pixel*length;
             const auto pitch=std::max(rigPixel,span/160.);
             bool entered=false;
             for (auto step=-rigPixel;step<=span;step+=pitch) {
@@ -441,7 +444,7 @@ Json contourSections(const Carrier& carrier, Matrix partFrame,
                 const auto visible=carrier.depth(*surface,q,carrier.rear);
                 const auto opposite=carrier.depth(*surface,q,!carrier.rear);
                 if (!std::isfinite(visible) || !std::isfinite(opposite)) {
-                    if (entered || step>radius*length) break;
+                    if (entered || step>radius) break;
                     continue;
                 }
                 entered=true;
@@ -454,11 +457,10 @@ Json contourSections(const Carrier& carrier, Matrix partFrame,
             }
         }
         if (pairs.empty()) continue;
-        occupied.insert(cell);
         Json section = Object{};
-        assignNative(section,"outline",array({p[0],p[1],n[0],n[1],radius*length}));
+        assignNative(section,"radius",radius);
+        assignNative(section,"spacing",stride);
         assignNative(section,"plane",array({edge[0],edge[1],normal[0],normal[1]}));
-        if (transverse) assignNative(section,"transverse",true);
         assignNative(section,"paired_depth_samples",pairs);
         sections.append(section);
     }
@@ -777,7 +779,8 @@ bool trimGridToArtwork(const std::shared_ptr<Grid>& grid,bool extend=false) {
     return true;
 }
 
-void appendGarmentAttachments(Array& pairs,Array& layeredContacts,const std::map<std::uint32_t,BodyField>& fields,
+void appendGarmentAttachments(const Json& state,const RigTargets& boneTargets,Array& pairs,Array& layeredContacts,
+        const std::map<std::uint32_t,BodyField>& fields,
         const PuppetRef& puppet,const std::shared_ptr<RigRoot>& rig,Matrix puppetToRig,Task task) {
     enum class Garment { hood,jacket,sleeve };
     struct Artwork {
@@ -793,13 +796,10 @@ void appendGarmentAttachments(Array& pairs,Array& layeredContacts,const std::map
     for (const auto& [id,field] : fields) for (const auto& carrier : field.carriers) {
         if (!carrier.material.sourceObjectRef().if_contains("alpha_runs_32") ||
             get(carrier.material,"outline_clip_visible",false).as_bool()) continue;
-        const bool hood=std::ranges::any_of(carrier.painted,[](const Surface* surface) { return surface->name=="Hood"; });
-        const bool jacket=std::ranges::any_of(carrier.painted,[](const Surface* surface) {
-            return surface->name.starts_with("Jacket side.") || surface->name.starts_with("Jacket body");
-        });
-        const bool sleeve=std::ranges::any_of(carrier.painted,[](const Surface* surface) {
-            return surface->name.starts_with("Sleeve.");
-        });
+        const auto hasRole = [&](std::string_view role) {
+            return std::ranges::any_of(carrier.painted,[&](const Surface* s) { return s->garmentRole==role; });
+        };
+        const bool hood=hasRole("hood"), jacket=hasRole("jacket"), sleeve=hasRole("sleeve");
         if (!hood && !jacket && !sleeve) continue;
         const auto part=std::dynamic_pointer_cast<nicxlive::core::nodes::Part>(
             puppet->findNodeById(uuid(indexNative(carrier.target,"part"))));
@@ -851,16 +851,13 @@ void appendGarmentAttachments(Array& pairs,Array& layeredContacts,const std::map
         char side='\0';
         if (sleeve) {
             const auto owner=stringGet(receiving.carrier->target,"owner","");
-            if (!owner.starts_with("arm:")) continue;
+            if (owner != "arm:l" && owner != "arm:r" && owner != "arm:L" && owner != "arm:R") continue;
             side=std::toupper(static_cast<unsigned char>(owner.back()));
-            for (const auto& bone : rig->depthBones()) {
-                if (bone->boneId.view().empty() || bone->boneId.view().back()!=side) continue;
-                if (bone->boneId.view().starts_with("UpperArm."))
-                    upperArm=std::array{rigPoint(bone->restHead),rigPoint(bone->restTail)};
-                if (bone->boneId.view().starts_with("Forearm."))
-                    wrist=rigPoint(bone->restTail);
-            }
-            if (!upperArm) continue;
+            const auto upper = rigBone(rig,boneTargets,side == 'L' ? "rig/bone/elbow.L" : "rig/bone/elbow.R");
+            const auto lower = rigBone(rig,boneTargets,side == 'L' ? "rig/bone/wrist.L" : "rig/bone/wrist.R");
+            enforceNative(lower->parentPtr() == upper,"Inconsistent arm chain",__LINE__);
+            upperArm=std::array{rigPoint(upper->restHead),rigPoint(upper->restTail)};
+            wrist=rigPoint(lower->restTail);
         }
         if (sleeve && sleeveBase.at(receiving.grid)!=&receiving) {
             const auto& base=*sleeveBase.at(receiving.grid);
@@ -913,7 +910,7 @@ void appendGarmentAttachments(Array& pairs,Array& layeredContacts,const std::map
             ngRigCheckpoint(task);
             if (other.kind!=Garment::jacket || receiving.grid==other.grid) continue;
             if (sleeve && std::ranges::any_of(other.carrier->painted,[&](const Surface* surface) {
-                    return surface->name.starts_with("Jacket side.") && surface->name.back()!=side;
+                    return surface->garmentRole=="jacket" && !surface->side.empty() && surface->side.front()!=side;
                 })) continue;
             const auto& b=other.bounds;
             const auto left=std::max(a[0],b[0]),right=std::min(a[2],b[2]);
@@ -971,7 +968,7 @@ void appendGarmentAttachments(Array& pairs,Array& layeredContacts,const std::map
     }
     for (const auto& rear : artwork) {
         if (rear.kind!=Garment::hood || !rear.carrier->rear) continue;
-        const auto shell=std::ranges::find_if(rear.carrier->painted,[](const Surface* s) { return s->name=="Hood"; });
+        const auto shell=std::ranges::find_if(rear.carrier->painted,[](const Surface* s) { return s->garmentRole=="hood"; });
         if (shell==rear.carrier->painted.end()) continue;
         const auto cell=gridStep(rear.grid);
         const auto depthLimit=distance(toPlane(puppetToRig,{}),toPlane(puppetToRig,{cell,0.}));
@@ -1126,7 +1123,7 @@ std::vector<double> extendFittedDepth(std::span<const XY> points,std::span<const
     return result;
 }
 
-Json registerFittedBodyJoints(const fit3d::FittedBody& fit,Matrix worldToRig,
+Json registerFittedBodyJoints(const Json& program,const RigTargets& targets,const fit3d::FittedBody& fit,Matrix worldToRig,
         const std::shared_ptr<RigRoot>& root,double headOffset) {
     using Vec3=nicxlive::core::math::Vec3;
     using Bone=std::shared_ptr<ext::nodes::ExDepthBone>;
@@ -1134,9 +1131,13 @@ Json registerFittedBodyJoints(const fit3d::FittedBody& fit,Matrix worldToRig,
         Vec3 position;
         Vec3 head,tail;
     };
-    const auto bones=root->depthBones();
+    const auto definitions = indexNative(indexNative(program,"scaffold"),"bones").sourceArrayValue();
+    const auto look = rigBone(root,targets,"rig/bone/head_top");
+    const auto neck = rigBone(root,targets,"rig/bone/head_root");
     std::map<Bone,Joint> joints;
-    for (const auto& bone : bones) {
+    for (const auto& definition : definitions) {
+        const auto key = nativeString(indexNative(definition,"id"));
+        const auto bone = rigBone(root,targets,{},key.view());
         auto original=bone->localTransform.translation;
         for (auto node=bone;!node->lockToRoot;) {
             node=std::dynamic_pointer_cast<ext::nodes::ExDepthBone>(node->parentPtr());
@@ -1145,19 +1146,21 @@ Json registerFittedBodyJoints(const fit3d::FittedBody& fit,Matrix worldToRig,
         }
         auto position=original;
         auto head=bone->restHead;
-        const auto found=fit.bodyJoints.find(bone->boneId.view());
+        const auto found=fit.bodyJoints.find(key.view());
         if (found!=fit.bodyJoints.end()) {
             const auto& p=found->second;
             position=ngTransformHomogeneousPoint(worldToRig,{float(p[0]),float(p[1]),float(p[2])});
             head=position;
-        } else if (bone->boneId.view()=="Head" || bone->boneId.view()=="Neck") {
+        } else if (bone == look || bone == neck) {
             position.z+=float(headOffset);
             head.z+=float(headOffset);
         }
         joints.emplace(bone,Joint{position,head,bone->restTail+(head-bone->restHead)});
     }
     Json evidence=Object{};
-    for (const auto& bone : bones) {
+    for (const auto& definition : definitions) {
+        const auto key = nativeString(indexNative(definition,"id"));
+        const auto bone = rigBone(root,targets,{},key.view());
         const auto& joint=joints.at(bone);
         auto parent=std::dynamic_pointer_cast<ext::nodes::ExDepthBone>(bone->parentPtr());
         auto local=joint.position;
@@ -1173,7 +1176,7 @@ Json registerFittedBodyJoints(const fit3d::FittedBody& fit,Matrix worldToRig,
         assignNative(record,"local",coords(local));
         assignNative(record,"head",coords(joint.head));
         assignNative(record,"tail",coords(joint.tail));
-        assignNative(evidence,bone->boneId,record);
+        assignNative(evidence,key,record);
     }
     return evidence;
 }
@@ -1216,28 +1219,6 @@ std::vector<XY> projectContourSamples(commands::depth::bone::DepthBoneGpuOffsetP
             result.push_back(toPlane(gridToRig,{vertices[i].x+projected.xs[i],vertices[i].y+projected.ys[i]}));
     }
     return result;
-}
-
-struct OutlineMotion {
-    XY edge;
-    XY offset;
-    double radius;
-};
-
-XY outlineOffsetAt(XY point,std::span<const OutlineMotion> rim) {
-    XY offset{};
-    double total=0.,coverage=0.,coverageWeight=0.;
-    for (const auto& sample : rim) {
-        const auto ratio=distance(point,sample.edge)/sample.radius;
-        if (ratio>=1.) continue;
-        const auto taper=1.-ratio*ratio;
-        const auto weight=taper*taper*taper*taper;
-        offset=add(offset,sample.offset,weight);
-        total+=weight;
-        coverageWeight+=weight*weight;
-        coverage+=weight*weight*taper*taper;
-    }
-    return total>0. ? add({},offset,(coverage/coverageWeight)/total) : XY{};
 }
 
 contracts::Point2 inheritedContourPoint(contracts::Point2 query,std::span<const XY> rest,
@@ -1377,8 +1358,8 @@ void repairWeldedBodyRoll(const Json& state,Task task,const std::set<std::uint32
         using Part=nicxlive::core::nodes::Part;
         using Binding=nicxlive::core::param::DeformationParameterBinding;
         const auto puppet=project::incActivePuppet();
-        const auto roll=parameterByName(puppet,"Body::Roll");
-        const auto yawPitch=parameterByName(puppet,"Body::Yaw-Pitch");
+        const auto roll=rigParameter(state,puppet,"Body::Roll");
+        const auto yawPitch=rigParameter(state,puppet,"Body::Yaw-Pitch");
         if (!roll || !yawPitch) return;
         const auto rollNeutral=roll->findClosestKeypoint(roll->defaults);
         struct Patch {
@@ -1671,8 +1652,8 @@ Json stabilizeFittedBodyGrids(Json state,Task task) {
         using Binding=nicxlive::core::param::DeformationParameterBinding;
         using Part=nicxlive::core::nodes::Part;
         const auto puppet=project::incActivePuppet();
-        const auto yawPitch=parameterByName(puppet,"Body::Yaw-Pitch");
-        const auto roll=parameterByName(puppet,"Body::Roll");
+        const auto yawPitch=rigParameter(state,puppet,"Body::Yaw-Pitch");
+        const auto roll=rigParameter(state,puppet,"Body::Roll");
         struct SeamSample { contracts::Point2 donorPoint,receiverPoint; double distance,anchorDistance; };
         struct SeamBlend {
             std::shared_ptr<Grid> donor;
@@ -2296,13 +2277,29 @@ Json stabilizeFittedBodyGrids(Json state,Task task) {
     return state;
 }
 
-Json applyFittedBodyDepth(Json state, Json program, Task task) {
+Json applyFittedBodyDepth(Json state, Json program, Task task, RigTargets& associations) {
     if (stringGet(state,"kind","humanoid")!="humanoid") return state;
     auto bytes = rigSnapshot(task);
     Json report = Object{};
     fit3d::FittedBody fitted;
     try {
-        fitted = native::ngRigFitBody3d({bytes.data(),bytes.size()},fit3d::ngM40GarmentLibrary());
+        fit3d::detail::RigSources sources{uuid(indexNative(state,"rigRoot")),{},{}};
+        constexpr std::string_view prefix = "rig/bone/";
+        for (const auto& member : associations.members) {
+            const auto tag = member.tag.view();
+            if (!tag.starts_with(prefix) || tag == "rig/bone/support") continue;
+            const auto& spec = anatomicalSpec(tag.substr(prefix.size()));
+            sources.bones.emplace(member.node,static_cast<unsigned>(spec.slot));
+        }
+        for (const auto& target : indexNative(state,"targets").sourceArrayValue()) {
+            const auto owner = stringGet(target,"owner","");
+            auto& frame = sources.parts[uuid(indexNative(target,"part"))];
+            frame.region = owner.substr(0,owner.find(':'));
+            frame.category = stringGet(target,"chart","");
+            if (owner.ends_with(":l")) frame.side = 'L';
+            if (owner.ends_with(":r")) frame.side = 'R';
+        }
+        fitted = fit3d::detail::fitRigSnapshot({bytes.data(),bytes.size()},sources);
     } catch (const std::invalid_argument& error) {
         assignNative(report,"unavailable",core::settings::SettingsString(compat::RetainedString(error.what())));
     }
@@ -2334,7 +2331,7 @@ Json applyFittedBodyDepth(Json state, Json program, Task task) {
             assignNative(entry,"support",*attachment);
             attachmentSurfaces.append(entry);
         }
-        if (mesh.name=="Neck") {
+        if (metadata.sourceObjectRef().if_contains("head_section_center")) {
             const auto center=ngRigNumbers(get(metadata,"head_section_center",Array{}));
             if (center.size()==3) neckContact=XYZ{center[0],center[1],center[2]};
         }
@@ -2385,7 +2382,7 @@ Json applyFittedBodyDepth(Json state, Json program, Task task) {
         const auto puppet = project::incActivePuppet();
         const auto root = std::dynamic_pointer_cast<RigRoot>(puppet->findNodeById(uuid(indexNative(state,"rigRoot"))));
         if (!task->targetScope() && !fitted.bodyJoints.empty())
-            fittedJoints=registerFittedBodyJoints(fitted,worldToRig,root,headOffset);
+            fittedJoints=registerFittedBodyJoints(program,associations,fitted,worldToRig,root,headOffset);
         separateFittedSurfaces(fields,puppet,root);
         std::set<std::uint32_t> sharedGarments;
         if (!task->targetScope()) {
@@ -2461,7 +2458,8 @@ Json applyFittedBodyDepth(Json state, Json program, Task task) {
             written.emplace(id,std::pair{std::move(values),std::move(modelDepth)});
             applied.append(id);
         }
-        if (!task->targetScope()) appendGarmentAttachments(surfacePairs,layeredContacts,fields,puppet,root,puppetToRig,task);
+        if (!task->targetScope())
+            appendGarmentAttachments(state,associations,surfacePairs,layeredContacts,fields,puppet,root,puppetToRig,task);
         if (headOffset==0.) return;
         for (const auto& target : targets) {
             if (stringGet(target,"owner","")!="head") continue;
@@ -2545,16 +2543,14 @@ Json applyFittedBodyDepth(Json state, Json program, Task task) {
     assignNative(state,"surface_pairs",surfacePairs);
     assignNative(state,"fitted_garment_layer_contacts",layeredContacts);
     const auto modelId=framework::Text(std::to_string(uuid(indexNative(state,"rootId"))));
-    framework::AutoRigTargetAssociations attachments{modelId,{}};
     for (const auto& pair : surfacePairs) {
         if (stringGet(pair,"kind","")!="garment_attachment") continue;
         const auto src=uuid(indexNative(pair,"source")),dst=uuid(indexNative(pair,"target"));
         const auto unit=framework::Text(std::string(modelId.view())+"/garment/attachment/"+
             std::to_string(src)+"/"+std::to_string(dst));
-        attachments.members.push_back({"garment/attachment",unit,src});
-        attachments.members.push_back({"garment/attachment",unit,dst});
+        associations.members.push_back({"garment/attachment",unit,src});
+        associations.members.push_back({"garment/attachment",unit,dst});
     }
-    task->publishEvidence("target-associations",std::move(attachments));
     assignNative(state,"fitted_body_outlines",outlines);
     assignNative(state,"fitted_body_joints",fittedJoints);
     assignNative(state,"fitted_surface_parents",surfaceParents);
@@ -2577,7 +2573,7 @@ std::set<std::uint32_t> smoothWeldedGarmentContours(const Json& state,const Arra
     SharedWeldFaces sharedFaces;
     task->runOnMainThread([&] {
         const auto puppet=project::incActivePuppet();
-        const auto yawPitch=parameterByName(puppet,"Body::Yaw-Pitch"), roll=parameterByName(puppet,"Body::Roll");
+        const auto yawPitch=rigParameter(state,puppet,"Body::Yaw-Pitch"), roll=rigParameter(state,puppet,"Body::Roll");
         if (!yawPitch || !roll) return;
         struct Surface {
             std::shared_ptr<Part> part;
@@ -2814,7 +2810,8 @@ std::set<std::uint32_t> smoothWeldedGarmentContours(const Json& state,const Arra
     return corrected;
 }
 
-std::set<std::uint32_t> alignFittedTrunkContacts(const Array& outlines,const Array& authored,Task task) {
+std::set<std::uint32_t> alignFittedTrunkContacts(const Json& state,const Array& outlines,
+        const Array& authored,Task task) {
     if (std::ranges::none_of(outlines,[](const Json& item) {
             return item.sourceObjectRef().if_contains("contact_surface")!=nullptr;
         })) return {};
@@ -2846,8 +2843,8 @@ std::set<std::uint32_t> alignFittedTrunkContacts(const Array& outlines,const Arr
     std::set<std::uint32_t> rollParts;
     task->runOnMainThread([&] {
         const auto puppet=project::incActivePuppet();
-        const auto yawPitch=parameterByName(puppet,"Body::Yaw-Pitch");
-        const auto roll=parameterByName(puppet,"Body::Roll");
+        const auto yawPitch=rigParameter(state,puppet,"Body::Yaw-Pitch");
+        const auto roll=rigParameter(state,puppet,"Body::Roll");
         if (!yawPitch || !roll) return;
         yawPitch->value=yawPitch->defaults;
         roll->value=roll->defaults;
@@ -3032,7 +3029,7 @@ Json applyFittedBodyContours(Json state, Task task) {
     task->runOnMainThread([&] {
         const auto puppet = project::incActivePuppet();
         const auto root = std::dynamic_pointer_cast<RigRoot>(puppet->findNodeById(uuid(indexNative(state,"rigRoot"))));
-        const auto parameter = parameterByName(puppet,"Body::Yaw-Pitch");
+        const auto parameter = rigParameter(state,puppet,"Body::Yaw-Pitch");
         const auto neutral = parameter->findClosestKeypoint(parameter->defaults);
         const auto rigToWorld = root->transform().matrix();
         const auto worldToRig = inverse(rigToWorld);
@@ -3075,7 +3072,7 @@ Json applyFittedBodyContours(Json state, Task task) {
         puppet->update();
         using Packet=commands::depth::bone::DepthBoneGpuOffsetPacket;
         std::map<std::pair<std::uint32_t,Key>,Packet> packets;
-        std::map<std::pair<std::uint32_t,Key>,std::vector<OutlineMotion>> motions;
+        std::map<std::pair<std::uint32_t,Key>,outline::Rim> motions;
         struct PartContour {
             std::shared_ptr<nicxlive::core::nodes::Part> part;
             std::uint32_t grid;
@@ -3121,21 +3118,12 @@ Json applyFittedBodyContours(Json state, Task task) {
                 const auto indices = ngRigNumbers(triangle);
                 faces.push_back({std::size_t(indices[0]),std::size_t(indices[1]),std::size_t(indices[2])});
             }
-            struct Section {
-                XY edge,normal;
-                double radius;
-                std::size_t firstSample{},sampleEnd{};
-                std::optional<std::array<std::size_t,3>> triangle;
-                bool transverse;
-            };
-            std::vector<Section> local;
+            std::vector<outline::Section> local;
             std::vector<XYZ> samples;
             for (const auto& record : sections) {
-                const auto p=ngRigNumbers(indexNative(record,"outline"));
                 const auto q=ngRigNumbers(indexNative(record,"plane"));
-                auto& section=local.emplace_back(Section{
-                    {q[0],q[1]},{q[2],q[3]},p[4],samples.size(),samples.size(),{},
-                    get(record,"transverse",false).as_bool()});
+                auto& section=local.emplace_back(outline::Section{
+                    {q[0],q[1]},{q[2],q[3]},ngRigNumber(indexNative(record,"radius")),samples.size(),samples.size(),{}});
                 double best = section.radius;
                 for (const auto face : faces) {
                     const auto a=rest[face[0]], b=rest[face[1]], c=rest[face[2]];
@@ -3147,6 +3135,7 @@ Json applyFittedBodyContours(Json state, Task task) {
                     if (const auto d=distance(closest,section.edge); d<best) {
                         best=d;
                         section.triangle=face;
+                        section.weights={weight[0],weight[1],weight[2]};
                     }
                 }
                 for (const auto& sample : indexNative(record,"paired_depth_samples").sourceArrayValue()) {
@@ -3189,6 +3178,7 @@ Json applyFittedBodyContours(Json state, Task task) {
                 }
             }
             if (samples.empty()) continue;
+            const auto spacing=ngRigNumber(indexNative(sections[0],"spacing"));
             for (unsigned x=0;x<nx;++x) for (unsigned y=0;y<ny;++y) {
                     const compat::Vec2u key{x,y};
                     if (x==neutral.x && y==neutral.y) continue;
@@ -3202,40 +3192,8 @@ Json applyFittedBodyContours(Json state, Task task) {
                     }
                     const auto projected=projectContourSamples(packet->second,samples,
                         gridFrames.at(grid)[x*ny+y],source.depthScale,source.depthOffset*packet->second.worldScale,task);
-                    auto& rim=motions[{grid,Key{x,y}}];
                     const auto& pose=poses[x*ny+y];
-                    for (std::size_t i=0;i<local.size();++i) {
-                        const auto& s = local[i];
-                        if (!s.triangle) continue;
-                        const auto [a,b,c] = *s.triangle;
-                        const auto& posedVertices=pose.points;
-                        const auto u=add(rest[b],rest[a],-1.), v=add(rest[c],rest[a],-1.);
-                        const auto U=add(posedVertices[b],posedVertices[a],-1.),
-                                   V=add(posedVertices[c],posedVertices[a],-1.);
-                        const auto det=u[0]*v[1]-u[1]*v[0];
-                        const auto j00=(U[0]*v[1]-V[0]*u[1])/det, j01=(V[0]*u[0]-U[0]*v[0])/det;
-                        const auto j10=(U[1]*v[1]-V[1]*u[1])/det, j11=(V[1]*u[0]-U[1]*v[0])/det;
-                        const auto posedDet=j00*j11-j01*j10;
-                        if (posedDet <= 1.e-4) continue;
-                        // The transverse axis comes from the fitted shell.
-                        // Each panel uses the same direction through its joins.
-                        const XY normal = s.transverse ?
-                            add({},XY{j00,j10},std::copysign(1.,s.normal[0])) :
-                            XY{j11*s.normal[0]-j10*s.normal[1],j00*s.normal[1]-j01*s.normal[0]};
-                        const auto norm = std::hypot(normal[0],normal[1]);
-                        if (norm<1.e-8) continue;
-                        const XY n{normal[0]/norm,normal[1]/norm};
-                        // These paired samples use the exact skinning of the carrier.
-                        // The already visible sheet is projected too, so its movement
-                        // cannot itself generate a contour correction.
-                        double painted=-std::numeric_limits<double>::infinity(), recovered=painted;
-                        for (std::size_t j=s.firstSample;j<s.sampleEnd;j+=2) {
-                            recovered=std::max(recovered,dot(projected[j],n));
-                            painted=std::max(painted,dot(projected[j+1],n));
-                        }
-                        const auto grow=std::max(0.,recovered-painted);
-                        rim.push_back({s.edge,add({},n,grow),std::max(s.radius,2.*grow)});
-                    }
+                    motions[{grid,Key{x,y}}].merge(outline::project(local,projected,spacing,rest,pose.points));
             }
         }
         // The silhouette-bearing panels of one shell sample the same
@@ -3261,7 +3219,7 @@ Json applyFittedBodyContours(Json state, Task task) {
                 auto targets=pose.points;
                 if (sample!=motions.end()) for (std::size_t i=0;i<targets.size();++i) {
                     if (input.pinned[i]) continue;
-                    const auto offset=outlineOffsetAt(neutralPose.points[i],sample->second);
+                    const auto offset=sample->second.offset(neutralPose.points[i],pose.points[i]);
                     double gain=1.;
                     if (!input.shoulderDistances.empty()) {
                         // The paired vertices retain their exact weld. Taper the
@@ -3341,14 +3299,14 @@ Json applyFittedBodyContours(Json state, Task task) {
     assignNative(state,"body_contour_corrections",report);
     repairWeldedBodyRoll(state,task);
     repairWeldedBodyRoll(state,task,&adjustedShoulders);
-    const auto contactParts=alignFittedTrunkContacts(outlines,authored,task);
+    const auto contactParts=alignFittedTrunkContacts(state,outlines,authored,task);
     repairWeldedBodyRoll(state,task,&contactParts);
     const auto garmentParts=smoothWeldedGarmentContours(state,authored,task);
     repairWeldedBodyRoll(state,task,&garmentParts);
     const auto joinedParts=smoothWeldedGarmentContours(state,authored,task,true);
     repairWeldedBodyRoll(state,task,&joinedParts);
     const auto layeredContacts=get(state,"fitted_garment_layer_contacts",Array{}).sourceArrayValue();
-    const auto layerParts=alignFittedTrunkContacts(layeredContacts,authored,task);
+    const auto layerParts=alignFittedTrunkContacts(state,layeredContacts,authored,task);
     repairWeldedBodyRoll(state,task,&layerParts);
     return state;
 }

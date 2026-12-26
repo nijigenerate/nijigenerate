@@ -8,6 +8,7 @@
 #include <nijigenerate/compat/array_access.hpp>
 #include <nijigenerate/compat/native_access_fault.hpp>
 #include <nijigenerate/ext/nodes/exdepthrig_data.hpp>
+#include "standard_depth_slot.hpp"
 #include <cstddef>
 #include <memory>
 #include <source_location>
@@ -27,6 +28,7 @@ public:
     bool lockRotation{false};
     bool lockTranslation{false};
     bool allowParentToTargets{true};
+    StandardDepthSlot standardSlot{StandardDepthSlot::None};
     compat::Slice<float> rotationLimits;
     float maxStepRadians{0.0f};
 

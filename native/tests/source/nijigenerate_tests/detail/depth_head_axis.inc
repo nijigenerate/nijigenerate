@@ -6,9 +6,9 @@ void testDepthBoneHeadRestAxis() {
     using nijigenerate::ext::nodes::ngCreateDepthBone;
     using nicxlive::core::math::Vec3;
     const auto root = ExDepthRigRoot::create();
-    const auto neck = ngCreateDepthBone(root, RetainedString::fromStaticLiteral("Neck"),
+    const auto neck = ngCreateDepthBone(root, RetainedString::fromStaticLiteral("support"),
         Vec3{10, 20, 5}, Vec3{10, 18, 5});
-    const auto head = ngCreateDepthBone(neck, RetainedString::fromStaticLiteral("Head"),
+    const auto head = ngCreateDepthBone(neck, RetainedString::fromStaticLiteral("pivot"),
         Vec3{10, 18, -35}, Vec3{10, -82, -15});
     // A separately fitted neck pivot can be very close to the look pivot.
     head->localTransform.translation = {-1.5f, -2.5f, -40.0f};
@@ -36,8 +36,24 @@ void testDepthBoneHeadRestAxis() {
     };
     head->restTail = head->restHead;
     require(usesParent(), RetainedString::fromStaticLiteral("A degenerate Head axis must retain the parent fallback"));
-    // Keep the display name unchanged to verify that the semantic ID selects the axis.
-    head->boneId = RetainedString::fromStaticLiteral("Hand.L");
+    head->boneId = RetainedString::fromStaticLiteral("Head");
+    head->setName(head->boneId.toNullableString());
     head->restTail = {10, -82, -15};
-    require(usesParent(), RetainedString::fromStaticLiteral("Other terminal bones must keep their parent direction"));
+    const auto named = pose();
+    head->allowParentToTargets = true;
+    require(usesParent(), RetainedString::fromStaticLiteral("An inheriting terminal must follow its parent"));
+    head->allowParentToTargets = false;
+    head->boneId = RetainedString::fromStaticLiteral("other");
+    head->setName(head->boneId.toNullableString());
+    const auto renamed = pose();
+    require(near(named->restTail.y, -82.5f) && near(renamed->restTail.y, named->restTail.y),
+        RetainedString::fromStaticLiteral("Renaming a terminal bone must preserve its authored axis"));
+    const auto child = ngCreateDepthBone(head, RetainedString::fromStaticLiteral("tip"),
+        Vec3{10, -82, -15}, Vec3{12, -90, -15});
+    child->localTransform.translation = {20, 0, 5};
+    child->localTransform.update();
+    child->transformChanged();
+    const auto connected = pose();
+    require(near(connected->restTail.x, 28.5f) && near(connected->restTail.y, 17.5f),
+        RetainedString::fromStaticLiteral("A connected bone must use the child pivot in the rest plane"));
 }

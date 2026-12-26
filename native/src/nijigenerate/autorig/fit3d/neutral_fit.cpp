@@ -431,6 +431,8 @@ Surface sleeve(MaskPtr mask,const ArmFit& arm,const Template& stock,std::string 
     volume.details["garment_base"]=base.group;
     volume.details["canonical_samples"]=base.examples.size();
     volume.details["attachment"]=boost::json::array{"UpperArm"+suffix,"Forearm"+suffix,"Hand"+suffix};
+    volume.details["garment_role"]="sleeve";
+    volume.details["model_side"]=suffix.substr(1);
     volume.details["contour_topology"]="closed fitted silhouette";
     return volume;
 }
@@ -676,6 +678,7 @@ void fitHand(const Template& stock,M40TemplateFit& fitter,const ArmFit& arm,cons
         auto surface=fitter.makeSurface(name,name,std::move(out),guide,
             {{"attachment","M40 palm and five fingers share one fitted local frame"}});
         if (name==palm) seatPalm(surface);
+        surface.details["model_side"]=suffix.substr(1);
         parts.emplace(name,std::move(surface));
     }
 }
@@ -921,7 +924,10 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
     chestGuide.solidRgb.reset();
     auto bust=fitChest(stock,fitter,trunk,parts.at("Torso"),chestGuide,art.chest,art.chestAnatomy,
         art.bust,art.highlights,art.face,j.at("Chest")[0],art.chestPrimary);
-    for (auto& part : bust) parts.emplace(part.name,std::move(part));
+    for (std::size_t i=0;i<bust.size();++i) {
+        bust[i].details["model_side"]=i ? "R" : "L";
+        parts.emplace(bust[i].name,std::move(bust[i]));
+    }
     auto [head,neck]=fitHead(stock,fitter,model,trunk,art,adjustedHead,color);
     parts.emplace("Neck",std::move(neck));
     std::vector<Triangle> posterior;
@@ -986,6 +992,8 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
                 make(prefix+suffix,leg.guide,[&](XYZ p){return fittedLeg(trunk,leg.registration,p);},leg.guide.details);
         }
         core::processing::ngCheckpoint();
+        for (const auto prefix : {"Upper Leg","Lower Leg","Foot"})
+            parts.at(prefix+suffix).details["model_side"]=std::string(1,side);
         auto arm=fitArm(stock,fitter,trunk,j,side,art.arms[s],art.sleeves[s],art.hands[s],art.face,
             std::array{&parts.at("Torso"),&parts.at("Lower Hip")},art.handAnchors[s]);
         result.bodyJoints["Arm.Hang"+suffix]=arm.joints[0];
@@ -998,6 +1006,7 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
         }
         fitHand(stock,fitter,arm,j,suffix,art.hands[s],art.fingers[s],art.face,color,parts);
         for (auto& part : arm.parts) {
+            part.details["model_side"]=std::string(1,side);
             if (art.armArt[s]) { part.mask=art.armArt[s]; part.solidRgb.reset(); }
             parts.emplace(part.name,std::move(part));
         }
@@ -1214,8 +1223,11 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
         const auto shell=rear ? name.substr(0,name.size()-5) : name;
         const auto front=art.panels.find(shell), back=art.panels.find(shell+" rear");
         if (rear && front!=art.panels.end()) continue;
-        jacketShells.emplace(name,paired(shell,front!=art.panels.end()?front->second:MaskPtr{},
-            back!=art.panels.end()?back->second:MaskPtr{},torso,false,true,&drape,shell.ends_with(".R")));
+        auto panel=paired(shell,front!=art.panels.end()?front->second:MaskPtr{},
+            back!=art.panels.end()?back->second:MaskPtr{},torso,false,true,&drape,shell.ends_with(".R"));
+        panel.details["garment_role"]="jacket";
+        if (shell.ends_with(".L") || shell.ends_with(".R")) panel.details["model_side"]=shell.substr(shell.size()-1);
+        jacketShells.emplace(name,std::move(panel));
     }
     const auto hood=art.panels.find("Hood front"),hoodBack=art.panels.find("Hood back");
     if (hood!=art.panels.end() || hoodBack!=art.panels.end()) {
@@ -1244,6 +1256,7 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
         if (layerReference.empty()) layerReference=mergeMasks(std::array{art.neck,art.torso})->names;
         const FittedEnvelope support(views,std::move(layerReference));
         auto fittedHood=paired("Hood",front,rear,support,false,true,&drape);
+        fittedHood.details["garment_role"]="hood";
         if (!attachmentSupport.empty()) fittedHood.details["attachment_support"]=std::move(attachmentSupport);
         panels.push_back(std::move(fittedHood));
     }
@@ -1373,6 +1386,11 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
         if (!name.starts_with("Palm.") && name.find("Finger.")==std::string::npos &&
             !name.starts_with("Thumb.") && !name.starts_with("Foot."))
             textureSkin(part);
+        // Some illustrations paint sleeves, gloves or stockings on the limb
+        // itself. Leave uncovered limbs on their existing local contour path.
+        if (part.zone=="anatomy" && part.mask &&
+            std::ranges::find(art.integratedClothing,part.mask)!=art.integratedClothing.end())
+            part.details["integrated_clothing"]=true;
         part.details["body_preview_color"]=rgb;
         emit(std::move(part));
     }
@@ -1394,6 +1412,11 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
     return result;
 }
 }
+}
+
+FittedBody detail::fitRigSnapshot(std::span<const std::uint8_t> inx,const RigSources& sources) {
+    return fitNeutral(ngM40BodySurfaceTemplate(),readNeutralModel(inx,nullptr,&sources),
+        readGarments(ngM40GarmentLibrary()),nullptr);
 }
 
 FittedBody ngFitBody3d(const Template& model,std::span<const std::uint8_t> inx,std::string_view garmentJson,

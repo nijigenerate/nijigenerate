@@ -10,6 +10,7 @@ if(TARGET nijigenerate_automesh_processor AND TARGET nijigenerate_automesh_commo
         AND TARGET nijigenerate_category AND TARGET nijigenerate_drag
         AND TARGET nijigenerate_label AND TARGET nijigenerate_dummy AND TARGET nijigenerate_button)
     add_library(nijigenerate_automesh_contours STATIC
+        "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/viewport/vertex/automesh/contour_mesh.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/viewport/vertex/automesh/contours.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/viewport/vertex/automesh/contours_presets.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/viewport/vertex/automesh/contours_reflection.cpp")

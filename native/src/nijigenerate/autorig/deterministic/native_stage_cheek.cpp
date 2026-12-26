@@ -62,7 +62,7 @@ Json applyFixedFootCorrections(Json state, Json feet, Task task) {
         auto indices = ngRigNumbers(indexNative(operation, "key"));
         task->runOnMainThread([&] {
             auto puppet = project::incActivePuppet(); auto node = puppet->findNodeById(uuid(indexNative(operation, "grid")));
-            auto parameter = parameterByName(puppet, nativeString(indexNative(operation, "parameter")));
+            auto parameter = rigParameter(state,puppet, nativeString(indexNative(operation, "parameter")));
             auto context = editorContext({node}); context->parameters({parameter});
             context->keyPoint({static_cast<std::uint32_t>(readNativeArray(indices,0,1394)),
                 static_cast<std::uint32_t>(readNativeArray(indices,1,1394))});
@@ -123,7 +123,7 @@ Json applyCheekCorrections(Json state, Json report, Task task) {
         if (const auto siblings = previous->sourceObjectRef().if_contains("face_origin_sibling_roots"))
             originSiblings = siblings->sourceArrayValue().duplicate();
     task->runOnMainThread([&] {
-        auto puppet = project::incActivePuppet(); auto parameter = parameterByName(puppet, "Face::Yaw-Pitch");
+        auto puppet = project::incActivePuppet(); auto parameter = rigParameter(state,puppet, "Face::Yaw-Pitch");
         enforceNative(bool(parameter),"Cheek correction parameter is missing",1410);
         const auto skinId = uuid(indexNative(report, "skin"));
         if (previous && stringGet(report,"mechanism","")=="fitted_face_grid") {
@@ -226,7 +226,7 @@ Json applyCheekCorrections(Json state, Json report, Task task) {
         auto offsets = nativeNumbers(indexNative(operation, "values")); auto indices = ngRigNumbers(indexNative(operation, "key"));
         task->runOnMainThread([&] {
             auto puppet = project::incActivePuppet(); auto node = puppet->findNodeById(uuid(indexNative(operation, "part")));
-            auto parameter = parameterByName(puppet, "Face::Yaw-Pitch");
+            auto parameter = rigParameter(state,puppet, "Face::Yaw-Pitch");
             auto context = editorContext({node}); context->parameters({parameter});
             context->keyPoint({static_cast<std::uint32_t>(readNativeArray(indices,0,1426)),
                 static_cast<std::uint32_t>(readNativeArray(indices,1,1426))});
@@ -249,7 +249,7 @@ Json applyCheekCorrections(Json state, Json report, Task task) {
         });
     }
     task->runOnMainThread([&] {
-        auto puppet = project::incActivePuppet(); auto parameter = parameterByName(puppet, "Face::Yaw-Pitch");
+        auto puppet = project::incActivePuppet(); auto parameter = rigParameter(state,puppet, "Face::Yaw-Pitch");
         parameter->value = parameter->defaults; puppet->update();
         enforceNative(skeletonDigest(puppet->findNodeById(uuid(indexNative(state, "rigRoot")))) == rootSignature,"Cheek correction changed the native skeleton or depth authority",1439);
         for (auto key : indexNative(state, "native_head_keys").sourceArrayValue()) {

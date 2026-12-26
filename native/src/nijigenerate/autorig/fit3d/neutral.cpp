@@ -1,4 +1,5 @@
 #include "neutral.hpp"
+#include <nijigenerate/ext/nodes/standard_depth_slot.hpp>
 
 #include <imagefmt/reader.hpp>
 #include <boost/json.hpp>
@@ -82,28 +83,6 @@ XY inversePlane(XY p,const Matrix& m) {
     return {(m[1][1]*x-m[0][1]*y)/det,(m[0][0]*y-m[1][0]*x)/det};
 }
 
-struct LayerFrame {
-    std::string region,category;
-    char side{};
-};
-
-LayerFrame semantic(std::string name,LayerFrame inherited) {
-    name=artworkKey(name);
-    while (!name.empty() && name.back()>='0' && name.back()<='9') name.pop_back();
-    if (!name.starts_with("autorig::") || !name.ends_with("@semantic")) return inherited;
-    const auto slash=name.find('/');
-    if (slash==std::string::npos) return inherited;
-    const auto source=name.substr(9,slash-9);
-    const auto colon=source.find(':');
-    const auto region=source.substr(0,colon);
-    if (region!="head" && region!="torso" && region!="leg" && region!="arm") return inherited;
-    if (colon!=std::string::npos && (source.size()!=colon+2 || (source.back()!='l' && source.back()!='r')))
-        return inherited;
-    const auto end=name.find("@semantic",slash);
-    const auto category=name.substr(slash+1,end==std::string::npos?end:end-slash-1);
-    return {region,category,colon==std::string::npos?char{}:static_cast<char>(source[colon+1]-'a'+'A')};
-}
-
 Image sourceImage(const ArtworkPixels& pixels) {
     const auto width=std::int64_t(pixels.box[2])-pixels.box[0];
     const auto height=std::int64_t(pixels.box[3])-pixels.box[1];
@@ -163,7 +142,8 @@ MaskPtr raster(const Json& part,const Matrix& matrix,const Image& texture,std::s
 }
 }
 
-NeutralModel readNeutralModel(std::span<const std::uint8_t> bytes,const SourceArtwork* artwork) {
+NeutralModel readNeutralModel(std::span<const std::uint8_t> bytes,const SourceArtwork* artwork,
+        const RigSources* sources) {
     if (text(take(bytes,8))!=std::string_view("TRNSRTS\0",8)) throw std::invalid_argument("Expected an INX model");
     const auto length=number(bytes);
     boost::json::parse_options options;
@@ -192,27 +172,45 @@ NeutralModel readNeutralModel(std::span<const std::uint8_t> bytes,const SourceAr
     std::map<std::string,LayerFrame,std::less<>> semanticParts;
     auto lower=XY{inf,inf},upper=XY{-inf,-inf};
     const auto visit=[&](auto&& self,const Json& node,const Matrix& parent,const Matrix& parentPlane,
-        Matrix rigPlane,LayerFrame meaning,double order,bool active)->void {
+        Matrix rigPlane,bool selectedRig,double order,bool active)->void {
         auto name=field(node,"name");
         while (!name.empty() && (name.back()=='\0' || name.back()==' ')) name.pop_back();
         const auto type=field(node,"type");
         const auto locked=flag(node,"lockToRoot",false);
         const auto matrix=locked?transform(node):multiply(parent,transform(node));
         const auto plane=locked?transform(node,true):multiply(parentPlane,transform(node,true));
-        meaning=semantic(name,std::move(meaning));
         order+=number(node,"zsort",0.);
         active=active && flag(node,"enabled",true);
-        if (type=="DepthRigRoot") rigPlane=plane;
-        if (type=="DepthBone") {
-            const auto position=canvas(world({},plane));
-            model.joints.try_emplace(name,position);
-            const auto restHead=values(node,"restHead"),restTail=values(node,"restTail");
-            if (restHead.size()==3 && restTail.size()==3)
-                model.bones.try_emplace(name,DepthBone{position,
+        if (type=="DepthRigRoot") {
+            rigPlane=plane;
+            selectedRig=!sources || number(node,"uuid",-1.)==sources->root;
+        }
+        if (selectedRig && type=="DepthBone") {
+            auto slot=number(node,"standardSlot",0.);
+            if (sources) {
+                const auto member=sources->bones.find(node.at("uuid").to_number<std::uint32_t>());
+                slot=member==sources->bones.end() ? 0. : member->second;
+            }
+            for (const auto& spec : ext::nodes::standardDepthSlots) {
+                if (slot!=static_cast<unsigned>(spec.slot)) continue;
+                const std::string key(spec.templateKey);
+                const auto position=canvas(world({},plane));
+                if (!model.joints.emplace(key,position).second)
+                    throw std::invalid_argument("Duplicate anatomical slot in the saved skeleton");
+                const auto restHead=values(node,"restHead"),restTail=values(node,"restTail");
+                if (restHead.size()==3 && restTail.size()==3)
+                    model.bones.emplace(key,DepthBone{position,
                     canvas(world({restHead[0],restHead[1],restHead[2]},rigPlane)),
                     canvas(world({restTail[0],restTail[1],restTail[2]},rigPlane))});
+                break;
+            }
         }
         if (type=="Part" && !name.empty() && !name.starts_with('#')) {
+            LayerFrame meaning;
+            if (sources) {
+                const auto id=node.at("uuid").to_number<std::uint32_t>();
+                if (const auto it=sources->parts.find(id);it!=sources->parts.end()) meaning=it->second;
+            }
             const auto key=artworkKey(name);
             semanticParts[key]=meaning;
             if (active) model.drawOrder[key]=order;
@@ -233,9 +231,9 @@ NeutralModel readNeutralModel(std::span<const std::uint8_t> bytes,const SourceAr
         }
         if (const auto* children=node.if_contains("children"))
             for (const auto& item : children->as_array())
-                self(self,item.as_object(),matrix,plane,rigPlane,meaning,order,active);
+                self(self,item.as_object(),matrix,plane,rigPlane,selectedRig,order,active);
     };
-    visit(visit,document.as_object().at("nodes").as_object(),identity,identity,identity,{},0.,true);
+    visit(visit,document.as_object().at("nodes").as_object(),identity,identity,identity,false,0.,true);
     if (artwork) {
         lower={0.,0.};
         upper={double(model.composite.width),double(model.composite.height)};
@@ -250,6 +248,8 @@ NeutralModel readNeutralModel(std::span<const std::uint8_t> bytes,const SourceAr
             model.layers.push_back({std::move(mask),frame.region,frame.category,frame.side,order,true});
         }
     }
+    if (sources && model.joints.size()!=sources->bones.size())
+        throw std::invalid_argument("Saved skeleton does not match the rig target associations");
     if (!model.joints.contains("Pelvis") || !(upper[1]>lower[1]))
         throw std::invalid_argument("INX model needs visible artwork and its saved DepthBones");
     model.frame={model.joints.at("Pelvis")[0],upper[1],1.68/(upper[1]-lower[1])};

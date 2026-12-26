@@ -98,7 +98,7 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
         enforceNative(bytesDigest(model.view()).view()==indexNative(state,"model_sha256").as_string().view(),
             "Model snapshot hash mismatch",2048);
         std::weak_ptr<nicxlive::core::Puppet> capturedPuppet;
-        compat::RetainedString signatureInput;
+        std::vector<std::uint8_t> signatureInput;
         const auto rootId = uuid(indexNative(state, "rootId"));
         task->runOnMainThread([&] {
             const auto current = project::incActivePuppet();
@@ -107,7 +107,7 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
             signatureInput = captureEditorSignatureInput(current);
             capturedPuppet = current;
         });
-        const auto signature = editorSignature(signatureInput);
+        const auto signature = editorSignature(std::move(signatureInput));
         const auto previousSignature = indexNative(state, "editor_signature").as_string();
         ngRigCheckpoint(task);
         task->runOnMainThread([&] {
@@ -124,13 +124,12 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
                     "Editor model changed since the previous AutoRig stage; regenerate its observation",2056);
                 if (workerModelActive) restoreRigModel(model);
                 else project::ngRestorePuppetMemory(compat::Slice<std::uint8_t>(model.begin(),model.end()));
-                signatureInput = captureEditorSignatureInput(project::incActivePuppet());
             }
         });
         if (stage == "build-native-rig" || stage == "weld-shoulders" || stage == "apply-rig-controls" ||
             stage == "validate-depth-inputs" || stage == "bake-depth-angles" || stage == "apply-fixed-foot" ||
             stage == "apply-rear-hair" || stage == "apply-shape-corrections" || stage == "apply-secondary-physics")
-            beginRigModel(task, std::move(signatureInput));
+            beginRigModel(task);
     }
     if(stage=="verify-saved-rig") {auto result=verifyRig(state,program,task);task->publishJson("review",review::ngRigReviewCompact(result));return result;}
     auto before=reviewModel(task);std::shared_ptr<actions::AsyncGroupAction> owner;
@@ -157,7 +156,13 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
         else if(stage=="register-source-uv")state=registerSourceUV(state,task,owner);
         else if(stage=="prepare-feature-composites")state=prepareFeatureComposites(state,program,task);
         else if(stage=="compile-domain-layout")state=registerDomainParents(state,program,task);
-        else if(stage=="build-native-rig")state=applyFittedBodyDepth(buildRig(state,program,task),program,task);
+        else if (stage=="build-native-rig") {
+            framework::AutoRigTargetAssociations associations{
+                framework::Text(std::to_string(uuid(indexNative(state,"rootId")))),{}};
+            state=buildRig(state,program,task,associations);
+            state=applyFittedBodyDepth(state,program,task,associations);
+            task->publishEvidence("target-associations",std::move(associations));
+        }
         else if(stage=="weld-shoulders")state=weldShoulders(state,task);
         else if(stage=="validate-depth-inputs")state=validateDepthInputs(state,program,task);
         else if(stage=="bake-depth-angles")state=bakeAngles(state,program,task);
@@ -180,12 +185,12 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
             return nativeText({"Unknown native rig stage: ",stage});
         },2101);
         ngRigCheckpoint(task);settleDepthRefresh(task);compat::Slice<std::uint8_t> snapshot;
-        compat::RetainedString signatureInput;
+        std::vector<std::uint8_t> signatureInput;
         task->runOnMainThread([&] {
             auto puppet=project::incActivePuppet();puppet->root->notifyChange(puppet->root,nicxlive::core::nodes::NotifyReason::StructureChanged);
         });
         snapshot = rigSnapshot(task, &signatureInput);
-        const auto signature = editorSignature(signatureInput);
+        const auto signature = editorSignature(std::move(signatureInput));
         assignNative(state, "editor_signature", core::settings::SettingsString(signature));
         task->runOnMainThread([&] { liveRigSignatures[task->sessionId()] = signature; });
         assignNative(state,"model_sha256",bytesDigest({snapshot.data(),snapshot.size()}));

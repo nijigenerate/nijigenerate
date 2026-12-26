@@ -3,6 +3,7 @@
 #include <nijigenerate/compat/scope_exit.hpp>
 #include "review.hpp"
 #include "detail/native_stage.hpp"
+#include "detail/rig_bones.hpp"
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/ext/nodes/exdepthbone_node.hpp>
 #include <nijigenerate/commands/parameter/param_commands.hpp>
@@ -25,6 +26,7 @@ using namespace physics;
 
 Json applyPhysics(Json state, Json program, Task task) {
     if (stringGet(program, "kind", "humanoid") != "humanoid") return state;
+    const auto boneTargets = rigTargets(task,state);
     PhysicsAssets assets;
     auto structure = ngRigPhysicsStructure(state, program, assets, task);
     PhysicsMeshes meshes;
@@ -182,8 +184,7 @@ Json applyPhysics(Json state, Json program, Task task) {
             if (auto it=fringeGrids.find(partId);it!=fringeGrids.end()) {
                 parent=puppet->findNodeById(it->second);
             } else {
-                for (const auto& bone : root->depthBones())
-                    if (bone->boneId.view()==nativeString(indexNative(group,"parent_bone")).view()) parent=bone;
+                parent = rigBone(root,*boneTargets,{},nativeString(indexNative(group,"parent_bone")).view());
             }
             enforceNative(bool(parent),"Physics support bone is missing",2010);
             auto instance = std::dynamic_pointer_cast<nicxlive::core::nodes::SimplePhysicsDriver>(createSourceNode(

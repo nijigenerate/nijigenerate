@@ -1,6 +1,7 @@
 #include "skeletonize.hpp"
 #include "meta.hpp"
 #include "common.hpp"
+#include "nijigenerate/viewport/common/mesh_triangulation.hpp"
 #include "nijigenerate/compat/array_range_error.hpp"
 #include "nijigenerate/compat/assert_error.hpp"
 #include "nijigenerate/compat/contiguous_view.hpp"
@@ -99,7 +100,8 @@ SkeletonExtractor::Mesh SkeletonExtractor::autoMesh(Target target, Mesh mesh,
         mesh->vertices.append(vertex);
     }
     common::mapImageCenteredMeshToTargetLocal(mesh, target, input);
-    if (std::dynamic_pointer_cast<nicxlive::core::nodes::Drawable>(target)) return mesh->autoTriangulate();
+    if (std::dynamic_pointer_cast<nicxlive::core::nodes::Drawable>(target))
+        return ::nijigenerate::viewport::common::mesh::ngAutoTriangulate(mesh, target);
     return mesh;
 }
 

@@ -1,5 +1,9 @@
 // Copyright 2022 Inochi2D Project, 2024 nijigenerate Project. BSD-2-Clause; see LICENSE.
 #include "mesh.hpp"
+#include "mesh_triangulation.hpp"
+#include <nijigenerate/core/math/triangle_outline.hpp>
+#include <nijigenerate/viewport/vertex/automesh/contour_triangulation.hpp>
+#include <nodes/part.hpp>
 #include <nijigenerate/core/math/triangulate.hpp>
 #include <nijigenerate/core/math/homogeneous.hpp>
 #include <nijigenerate/compat/native_access_fault.hpp>
@@ -45,6 +49,10 @@ using core::math::mesh::ngCreateMeshVertex;
 Vec3 point3(Vec2 point) { return {point.x, point.y, 0}; }
 // Actual independent nijilive/math/package.d segment-intersection provider.
 bool areLineSegmentsIntersecting(Vec2 p1, Vec2 p2, Vec2 p3, Vec2 p4) {
+    // Shared endpoints are not proper intersections. On a shallow bend,
+    // cancellation in the float determinant can move both parameters inside.
+    const auto same = [](Vec2 a, Vec2 b) { return a.x == b.x && a.y == b.y; };
+    if (same(p1, p3) || same(p1, p4) || same(p2, p3) || same(p2, p4)) return false;
     constexpr float epsilon = 0.00001f;
     const float denominator = (p4.y - p3.y) * (p2.x - p1.x) - (p4.x - p3.x) * (p2.y - p1.y);
     if (denominator == 0) return false;
@@ -190,6 +198,25 @@ void IncMesh::mImport(MeshData& data, bool reset, Mat4 matrix) {
     refresh();
 }
 
+namespace {
+// Three connected edges can bound several smaller faces. Such a cycle
+// has no crossing edges, but exporting it would paint the interior twice.
+bool isFace(MeshVertex* a, MeshVertex* b, MeshVertex* c) {
+    const auto side = [](Vec2 p, Vec2 q, Vec2 r) {
+        return (double(q.x) - p.x) * (double(r.y) - p.y) - (double(q.y) - p.y) * (double(r.x) - p.x);
+    };
+    const auto x = a->position, y = b->position, z = c->position;
+    const auto area = side(x, y, z);
+    if (area == 0.) return false;
+    for (auto* corner : {a, b, c}) for (auto* neighbor : corner->connections) {
+        if (neighbor == a || neighbor == b || neighbor == c) continue;
+        const auto p = neighbor->position;
+        if (side(x, y, p) * area > 0. && side(y, z, p) * area > 0. && side(z, x, p) * area > 0.) return false;
+    }
+    return true;
+}
+}
+
 MeshData IncMesh::mExport() {
     auto newData = std::allocate_shared<MeshData>(
         nicxlive::core::d_runtime::SourceAllocator<MeshData>{});
@@ -222,11 +249,10 @@ MeshData IncMesh::mExport() {
     };
     const auto intersectsTriangles = [&](const std::array<Vec2, 3>& triangle) {
         for (std::size_t i = 0; i < newData->indices.size() / 3; ++i) {
-            // The current independent source repeats the first index three times.
             const std::array<Vec2, 3> points{
                 newData->vertices[newData->indices[i * 3]],
-                newData->vertices[newData->indices[i * 3]],
-                newData->vertices[newData->indices[i * 3]]};
+                newData->vertices[newData->indices[i * 3 + 1]],
+                newData->vertices[newData->indices[i * 3 + 2]]};
             if (intersectsEdges(triangle, points)) return true;
         }
         return false;
@@ -238,6 +264,7 @@ MeshData IncMesh::mExport() {
                 if (goesBackToRoot(vertex, second)) {
                     const auto a = indices.at(vertex), b = indices.at(connection), c = indices.at(second);
                     if (hasSequence(a, b, c)) continue;
+                    if (!isFace(vertex, connection, second)) continue;
                     if (intersectsTriangles({vertex->position, connection->position, second->position})) continue;
                     newData->indices.push_back(a);
                     newData->indices.push_back(b);
@@ -446,34 +473,162 @@ void IncMesh::importVertsAndTris(Vec2Array positions, compat::Slice<compat::Vec3
         connect(vertices[triangle.z], vertices[triangle.x]);
     }
 }
-std::shared_ptr<IncMesh> IncMesh::autoTriangulate() {
-    [[maybe_unused]] const auto receiverLifetime = weak_from_this().lock();
-#if defined(NG_DEBUG_DELAUNAY)
-    providers::mcp::stdio::standardOutput().writeln("==== autoTriangulate ====");
-#endif
-    if (vertices.size() < 3) return ownedData_ ? create(ownedData_) : create(*data_);
-    Vec2 minimum, maximum;
-    getBounds(minimum, maximum);
-    auto [positions, triangles] = core::math::triangle::triangulate(vertices,
-        Vec4{minimum.x, minimum.y, maximum.x, maximum.y});
-    auto result = ownedData_ ? create(ownedData_) : create(*data_);
-    result->changed = true;
-    result->vertices.resize(0);
-    result->importVertsAndTris(positions, triangles);
-    nicxlive::core::common::SharedArray<bool> used(vertices.size(), false);
-    for (auto* vertex : result->vertices) for (std::size_t i = 0; i < vertices.size(); ++i) {
-        auto* original = vertices[i];
-        if (!used[i] && vertex->position.x == original->position.x && vertex->position.y == original->position.y) {
-            vertex->originalIndex = original->originalIndex;
-            used[i] = true;
-            break;
+namespace {
+// Keep the boundary of an existing triangulated surface even without an image.
+// Point clouds and partially connected meshes have no closed domain yet.
+struct SurfaceBoundary {
+    std::vector<std::pair<Vec2, Vec2>> edges;
+
+    explicit SurfaceBoundary(const MeshVertexArray& vertices) {
+        const bool loops =
+            std::all_of(vertices.begin(), vertices.end(), [](auto* p) { return p->connections.size() == 2; });
+        for (auto* p : vertices) {
+            if (p->connections.size() < 2) {
+                edges.clear();
+                return;
+            }
+            const auto a = p->position;
+            for (auto* q : p->connections) {
+                const auto b = q->position;
+                if (std::tie(a.x, a.y) >= std::tie(b.x, b.y)) continue;
+                if (loops) {
+                    edges.emplace_back(a, b);
+                    continue;
+                }
+                bool left = false, right = false;
+                for (auto* r : p->connections) {
+                    if (r == q || !isConnectedTo(q, r)) continue;
+                    const auto c = r->position;
+                    const auto side =
+                        (double(b.x) - a.x) * (double(c.y) - a.y) - (double(b.y) - a.y) * (double(c.x) - a.x);
+                    left |= side < 0.;
+                    right |= side > 0.;
+                }
+                if (!left && !right) {
+                    edges.clear();
+                    return;
+                }
+                if (left != right) edges.emplace_back(a, b);
+            }
         }
     }
+
+    bool accepts(Vec2 a, Vec2 b, Vec2 c) const {
+        if (edges.empty()) return true;
+        const double x = (double(a.x) + b.x + c.x) / 3., y = (double(a.y) + b.y + c.y) / 3.;
+        bool inside = false;
+        for (const auto& [p, q] : edges) {
+            if (areLineSegmentsIntersecting(a, b, p, q) || areLineSegmentsIntersecting(b, c, p, q) ||
+                areLineSegmentsIntersecting(c, a, p, q))
+                return false;
+            if ((p.y > y) != (q.y > y) && x < p.x + (y - p.y) * (q.x - p.x) / (q.y - p.y)) inside = !inside;
+        }
+        return inside;
+    }
+};
+
+std::shared_ptr<IncMesh> triangulateMesh(const std::shared_ptr<IncMesh>& mesh,
+                                         const core::math::triangle::Outline* outline = nullptr, Vec2 origin = {}) {
+    const auto vertices = mesh->vertices;
+    auto result = IncMesh::create(mesh);
+    if (vertices.size() < 3) return result;
+    Vec2 minimum, maximum;
+    mesh->getBounds(minimum, maximum);
+    const SurfaceBoundary boundary(vertices);
+    auto [positions, triangles] =
+        core::math::triangle::triangulate(vertices, Vec4{minimum.x, minimum.y, maximum.x, maximum.y});
+    // Give a small preference to an existing edge that continues into
+    // another nearly collinear segment. Leave isolated diagonals unconstrained.
+    const auto continuesAt = [](MeshVertex* p, MeshVertex* q) {
+        const auto u = q->position - p->position;
+        for (auto* r : p->connections) {
+            if (r == q) continue;
+            const auto v = r->position - p->position;
+            const double dot = double(u.x) * v.x + double(u.y) * v.y;
+            const double cross = double(u.x) * v.y - double(u.y) * v.x;
+            if (dot < 0. && 3. * cross * cross <= dot * dot) return true;
+        }
+        return false;
+    };
+    const auto continues = [&](unsigned a, unsigned b) {
+        auto* p = vertices[a];
+        auto* q = vertices[b];
+        return isConnectedTo(p, q) && (continuesAt(p, q) || continuesAt(q, p));
+    };
+    namespace sampling = ::nijigenerate::viewport::vertex::automesh::sampling;
+    sampling::Segments guides;
+    guides.reserve(boundary.edges.size());
+    for (const auto& [p, q] : boundary.edges)
+        guides.push_back({{p.x + origin.x, p.y + origin.y}, {q.x + origin.x, q.y + origin.y}});
+    sampling::alignToOutline(positions, triangles, outline, guides, origin, continues);
+    compat::Slice<compat::Vec3u> kept;
+    for (const auto t : triangles) {
+        if (boundary.accepts(positions.at(t.x), positions.at(t.y), positions.at(t.z))) kept.append(t);
+    }
+    // A closed triangulation uses each interior edge twice and each
+    // boundary edge once. If Delaunay lost a shallow cap, recover the
+    // surface from the live graph and only flip diagonals within its faces.
+    if (!boundary.edges.empty()) {
+        std::size_t degree = 0;
+        for (const auto* p : vertices) degree += p->connections.size();
+        if (3 * kept.size() + boundary.edges.size() < degree) {
+            MeshPointerMap<std::uint32_t> indices;
+            for (std::uint32_t i = 0; i < vertices.size(); ++i) indices[vertices[i]] = i;
+            sampling::Triangles original;
+            for (std::uint32_t i = 0; i < vertices.size(); ++i) {
+                auto* p = vertices[i];
+                for (auto* q : p->connections) {
+                    if (!indices.contains(q) || indices.at(q) <= i) continue;
+                    for (auto* r : p->connections) {
+                        if (!indices.contains(r) || indices.at(r) <= indices.at(q)) continue;
+                        if (isConnectedTo(q, r) && isFace(p, q, r) &&
+                            boundary.accepts(p->position, q->position, r->position))
+                            original.append(compat::Vec3u{i, indices.at(q), indices.at(r)});
+                    }
+                }
+            }
+            if (3 * original.size() + boundary.edges.size() == degree) {
+                sampling::alignToOutline(positions, original, outline, guides, origin, continues);
+                if (original.size() > kept.size()) kept = std::move(original);
+            }
+        }
+    }
+    result->changed = true;
+    result->vertices.resize(0);
+    result->importVertsAndTris(positions, kept);
+    // The triangulator strips its construction vertices and retains the input
+    // order. Preserve identity even when two source vertices coincide.
+    for (std::size_t i = 0; i < vertices.size(); ++i) result->vertices[i]->originalIndex = vertices[i]->originalIndex;
     result->refresh();
-#if defined(NG_DEBUG_DELAUNAY)
-    providers::mcp::stdio::standardOutput().writeln("==== autoTriangulate done ====");
-#endif
     return result;
+}
+}
+
+std::shared_ptr<IncMesh> IncMesh::autoTriangulate() {
+    return triangulateMesh(shared_from_this());
+}
+
+std::shared_ptr<IncMesh> ngAutoTriangulate(const std::shared_ptr<IncMesh>& mesh,
+                                           const std::shared_ptr<nicxlive::core::nodes::Node>& target,
+                                           PreviewOutline* cache) {
+    const auto part = std::dynamic_pointer_cast<nicxlive::core::nodes::Part>(target);
+    const auto texture = part ? part->textures[0] : nullptr;
+    if (!texture) return compat::ngRequireObject(mesh)->autoTriangulate();
+    const int w = texture->width(), h = texture->height();
+    PreviewOutline temporary;
+    auto& preview = cache ? *cache : temporary;
+    if (!preview.mask || preview.texture.lock() != texture) {
+        // Read back the texture only once during a continuous vertex drag.
+        const auto rgba = texture->getSourceTextureData();
+        if (w <= 0 || h <= 0 || rgba.size() != std::size_t(w) * h * 4) return mesh->autoTriangulate();
+        preview.mask = std::make_shared<core::math::triangle::Outline>(
+            w, h, [&](int x, int y) { return rgba[(std::size_t(y) * w + x) * 4 + 3] != 0; });
+        preview.texture = texture;
+    }
+    if (preview.mask->empty()) return mesh->autoTriangulate();
+    // Auto Triangulate is a connectivity edit. Texture alpha selects the
+    // diagonal, while the existing mesh defines the user's outer envelope.
+    return triangulateMesh(mesh, preview.mask.get(), Vec2{float(w / 2), float(h / 2)});
 }
 void IncMesh::copyFromMeshData(MeshData data) {
     [[maybe_unused]] const auto receiverLifetime = weak_from_this().lock();

@@ -1,5 +1,6 @@
 #pragma once
 #include <nijigenerate/viewport/common/mesheditor/operations/impl.hpp>
+#include <nijigenerate/viewport/common/mesh_triangulation.hpp>
 #include <nijigenerate/project.hpp>
 #include <nodes/drawable.hpp>
 #include <concepts>
@@ -23,6 +24,7 @@ protected:
     }
     void substituteMeshVertices(MeshVertex*) override;
     MeshRef previewMesh;
+    common::mesh::PreviewOutline previewOutline;
     std::shared_ptr<actions::mesheditor::MeshEditorAction<actions::mesheditor::DeformationAction>> editorAction;
     ActionRef getDeformActionImpl(bool reset);
 public:

@@ -1,4 +1,5 @@
 #include "detail/native_stage.hpp"
+#include "detail/rig_bones.hpp"
 #include "native_stage.hpp"
 #include "detail/evidence.hpp"
 #include "detail/head_draw_order.hpp"
@@ -401,7 +402,8 @@ struct FaceChart {
 
 // Translation comes from sampling the parent grid at the neck tip. Only
 // the independent angular component belongs on the editable head origin.
-void fitNeckRoll(PuppetRef puppet, const NodeRef& origin, const std::shared_ptr<ext::nodes::ExDepthRigRoot>& rig,
+void fitNeckRoll(const Json& state, const RigTargets& boneTargets, PuppetRef puppet, const NodeRef& origin,
+                 const std::shared_ptr<ext::nodes::ExDepthRigRoot>& rig,
                  contracts::Point2 skinTop) {
     namespace rt = nicxlive::core;
     using Grid = rt::nodes::GridDeformer;
@@ -412,19 +414,24 @@ void fitNeckRoll(PuppetRef puppet, const NodeRef& origin, const std::shared_ptr<
     using core::math::source_matrix::inverse;
     auto carrier=std::dynamic_pointer_cast<Grid>(origin->parentPtr());
     enforceNative(carrier && carrier->translateChildren,"Head root must follow its parent grid",__LINE__);
-    std::shared_ptr<ext::nodes::ExDepthBone> neck,head;
-    for (auto bone : rig->depthBones()) {
-        if (bone->boneId.view()=="Neck") neck=bone;
-        if (bone->boneId.view()=="Head") head=bone;
-    }
-    auto roll = puppet->findParameterByName("Face::Roll");
-    auto rotation = roll ? std::dynamic_pointer_cast<Scalar>(roll->getBinding(neck,"transform.r.z")) : nullptr;
-    enforceNative(rotation && head && neck,"Missing head and neck roll sources",__LINE__);
+    const auto head = rigBone(rig,boneTargets,"rig/bone/head_top");
+    const auto neck = rigBone(rig,boneTargets,"rig/bone/head_root");
+    const auto roll = rigParameter(state,puppet,"Face::Roll");
+    auto rotation = std::dynamic_pointer_cast<Scalar>(roll->getBinding(neck,"transform.r.z"));
+    enforceNative(rotation && head->parentPtr() == neck,"Missing head and neck roll sources",__LINE__);
     for (auto p : puppet->parameters) p->value = p->defaults;
     puppet->update();
 
     // Grids with these semantic roles carry the actual painted neck, either
     // as a separate layer or integrated in the torso. Clothing has zero weight.
+    NativeIntegerMap<std::uint32_t,bool> skinGrids;
+    for (const auto& target : indexNative(state,"targets").sourceArrayValue()) {
+        const auto chart = stringGet(target,"chart","");
+        const auto id = uuid(indexNative(target,"grid"));
+        const bool skin = stringGet(target,"owner","") == "torso" && (chart == "body" || chart == "neck");
+        if (skin || !skinGrids.contains(id)) skinGrids[id] = skin;
+    }
+    skinGrids[carrier->getUUID()] = true;
     const auto targets = roll->bindings;
     auto angle=std::dynamic_pointer_cast<Scalar>(roll->getOrAddBinding(origin,"transform.r.z"));
     for (unsigned x=0;x<roll->axisPoints[0].size();++x)
@@ -442,9 +449,9 @@ void fitNeckRoll(PuppetRef puppet, const NodeRef& origin, const std::shared_ptr<
         auto binding=std::dynamic_pointer_cast<Field>(b);
         auto grid=std::dynamic_pointer_cast<Grid>(b->getTarget().getResource());
         if (!binding || !grid) continue;
-        const auto label=grid->getName().view();
-        if (!label.starts_with("AutoRig::")) continue;
-        const bool skin=grid==carrier || label.starts_with("AutoRig::torso/body@") || label.starts_with("AutoRig::torso/neck@");
+        const auto found = skinGrids.find(grid->getUUID());
+        if (found == skinGrids.end()) continue;
+        const bool skin = found->second;
         const auto matrix=toRoot * grid->transform().matrix();
         const auto back=inverse(matrix);
         const auto vertices=grid->getVertices();
@@ -476,6 +483,7 @@ void fitNeckRoll(PuppetRef puppet, const NodeRef& origin, const std::shared_ptr<
 
 Json bakeAngles(Json state, Json program, Task task) {
     if (stringGet(state, "kind", "humanoid") != "humanoid") return state;
+    const auto boneTargets = rigTargets(task,state);
     std::optional<FaceChart> face;
     if (const auto surface=program.sourceObjectRef().if_contains("head_fitted_surface");
         surface && surface->sourceObjectRef().if_contains("painted_rim")) face.emplace(*surface);
@@ -506,7 +514,7 @@ Json bakeAngles(Json state, Json program, Task task) {
         for (auto source : get(state, "source_group_grids", core::settings::SettingsJsonArray{}).sourceArrayValue())
             grids[uuid(source.sourceIndexValue("grid"))]=true;
         for (const auto& name : names) {
-            auto parameter = parameterByName(puppet, name);
+            auto parameter = rigParameter(state,puppet, name);
             enforceNativeLazy(bool(parameter),[&] { return nativeText({"Standard rig parameter missing: ",name.view()}); },1541);
             auto context = editorContext(); context->parameters({parameter});
             const auto bindings = parameter->bindings;
@@ -532,7 +540,7 @@ Json bakeAngles(Json state, Json program, Task task) {
     for (const auto& name : names) {
         std::size_t nx = 0, ny = 0;
         task->runOnMainThread([&] {
-            auto parameter = parameterByName(project::incActivePuppet(), name);
+            auto parameter = rigParameter(state,project::incActivePuppet(), name);
             enforceNativeLazy(bool(parameter),[&] { return nativeText({"Standard rig parameter missing: ",name.view()}); },1557);
             nx = parameter->axisPoints[0].size(); ny = parameter->axisPoints[1].size();
         });
@@ -540,7 +548,7 @@ Json bakeAngles(Json state, Json program, Task task) {
             ngRigCheckpoint(task);
             std::shared_ptr<commands::CommandResult> result;
             task->runOnMainThread([&] {
-                auto puppet = project::incActivePuppet(); auto parameter = parameterByName(puppet, name);
+                auto puppet = project::incActivePuppet(); auto parameter = rigParameter(state,puppet, name);
                 const auto parameters = puppet->parameters;
                 for (auto other : parameters) other->value = other->defaults;
                 parameter->value = parameter->unmapValue({readNativeArray(parameter->axisPoints[0],x,1566),
@@ -559,7 +567,7 @@ Json bakeAngles(Json state, Json program, Task task) {
             result = result->waitForCompletion(); enforceNativeLazy(result->succeeded,[&] { return result->message; },1574);
             settleDepthRefresh(task);
             if (name.view() == "Body::Roll") task->runOnMainThread([&] {
-                auto puppet=project::incActivePuppet();auto parameter=parameterByName(puppet,name);
+                auto puppet=project::incActivePuppet();auto parameter=rigParameter(state,puppet,name);
                 NativeIntegerMap<std::uint32_t,bool> seen;
                 for(auto target:state.sourceIndexValue("targets").sourceArrayValue()) {
                     const auto gridId=uuid(target.sourceIndexValue("grid"));
@@ -576,10 +584,9 @@ Json bakeAngles(Json state, Json program, Task task) {
                 }
             });
             if (name.view() == "Face::Yaw-Pitch") task->runOnMainThread([&] {
-                auto puppet = project::incActivePuppet(); auto parameter = parameterByName(puppet, name);
+                auto puppet = project::incActivePuppet(); auto parameter = rigParameter(state,puppet, name);
                 auto root = std::dynamic_pointer_cast<ext::nodes::ExDepthRigRoot>(puppet->findNodeById(uuid(state.sourceIndexValue("rigRoot"))));
-                std::uint64_t head = 0;
-                for (auto bone : root->depthBones()) if (bone->boneId.view() == "Head") head = bone->getUUID();
+                const auto head = rigBone(root,*boneTargets,"rig/bone/head_top")->getUUID();
                 compat::Vec2u index{static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y)};
                 auto projection = commands::depth::bone::ngDepthBoneKeyProjection(root, head, parameter, index);
                 // Registered facial surfaces and their direct Part keys use
@@ -642,7 +649,7 @@ Json bakeAngles(Json state, Json program, Task task) {
         }
         task->runOnMainThread([&] {
             auto puppet = project::incActivePuppet();
-            auto parameter = parameterByName(puppet, name);
+            auto parameter = rigParameter(state,puppet, name);
             if (name.view()=="Face::Yaw-Pitch") {
                 assignNative(state,"head_draw_order",head_draw_order::apply(state,program,headKeys,puppet,parameter));
             }
@@ -730,7 +737,7 @@ Json bakeAngles(Json state, Json program, Task task) {
             auto puppet=project::incActivePuppet();
             auto origin=puppet->findNodeById(uuid(indexNative(indexNative(state,"material_origins"),"Head::Root")));
             auto rig=std::dynamic_pointer_cast<ext::nodes::ExDepthRigRoot>(puppet->findNodeById(uuid(indexNative(state,"rigRoot"))));
-            fitNeckRoll(puppet,origin,rig,ngRigPoint(*top));
+            fitNeckRoll(state,*boneTargets,puppet,origin,rig,ngRigPoint(*top));
         });
     }
     assignNative(state,"fitted_face_grid",usedFaceEnvelope);

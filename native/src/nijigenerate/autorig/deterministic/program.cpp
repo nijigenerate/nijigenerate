@@ -108,20 +108,11 @@ double clamp(double value,double lower,double upper){
 // Use the same anatomical frame as the registered depth surfaces.
 auto chestCharts(const Json& observation, const Json& scaffold) {
     native_detail::NativeIntegerMap<std::uint64_t,String> result;
-    Point2 pelvis{}, neck{}, left{}, right{};
-    for (const auto& bone : sourceArray(at(scaffold,lit("bones")))) {
-        const auto id = str(at(bone,lit("id"))).view();
-        Point2* landmark = nullptr;
-        if (id == "Pelvis") landmark = &pelvis;
-        else if (id == "Neck") landmark = &neck;
-        else if (id == "UpperArm.L") landmark = &left;
-        else if (id == "UpperArm.R") landmark = &right;
-        if (landmark) {
-            const auto point = ngRigNumbers(at(bone,lit("head")));
-            if (point.size() < 2) return result;
-            *landmark = {point[0],point[1]};
-        }
-    }
+    const auto landmarks = at(scaffold,lit("landmarks"));
+    const auto pelvis = ngRigPoint(at(landmarks,lit("pelvis")));
+    const auto neck = ngRigPoint(at(landmarks,lit("neck_base")));
+    const auto left = ngRigPoint(at(landmarks,lit("shoulder.L")));
+    const auto right = ngRigPoint(at(landmarks,lit("shoulder.R")));
     const double length = std::hypot(pelvis[0]-neck[0], pelvis[1]-neck[1]);
     if (length <= 0.) return result;
     const Point2 down{(pelvis[0]-neck[0])/length, (pelvis[1]-neck[1])/length};

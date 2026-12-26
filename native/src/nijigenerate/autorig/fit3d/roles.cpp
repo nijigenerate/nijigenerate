@@ -377,13 +377,13 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
     if (!torsoLayer) throw std::invalid_argument("Cannot identify the INX torso layer");
     result.torso=torsoLayer->mask;
     const auto color=referenceSkin(*result.face);
-    std::vector<MaskPtr> primary,chestParts,anatomical,hems,skirts,rear,dress,waist,waistMarker,wrapBelt,rearBelt,neck,sharedLeg,
+    std::vector<MaskPtr> primary,chestParts,anatomical,hems,skirts,rear,dress,waist,waistMarker,wrapBelt,rearBelt,neck,neckBands,sharedLeg,
         shirt,corset,chestTrim,explicitFront,frills,pelvis;
     std::array<std::vector<MaskPtr>,2> bust,highlight,leg,legAnatomy,arm,armArt,sleeve,hand,foot,handwear,
         armAlternatives,inferredArms,inferredHands;
     std::vector<MaskPtr> sharedLegAnatomy,sharedFoot;
     std::array<std::array<std::vector<MaskPtr>,5>,2> fingers;
-    std::array<bool,2> authoredSleeve{};
+    std::array<bool,2> authoredSleeve{},glove{};
     std::map<std::string,std::vector<MaskPtr>,std::less<>> panels;
     for (const auto& entry : parts) {
         const auto& layer=*entry.source;
@@ -395,6 +395,8 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
         const auto back=rearLabel(label),shade=shadow(label);
         const auto word=headWord(label);
         const auto jacketPanel=garment::jacketPanel(label,' ');
+        const bool jacketTie=(label.starts_with("jacket") || label.starts_with("hood")) &&
+            (label.find("string")!=std::string::npos || label.find("tie")!=std::string::npos);
         const auto hoodShell=word=="hood" && !hasWord(label,"string") &&
             !hasWord(label,"tie") && !hasWord(label,"cord") &&
             !hasWord(label,"sleeve") && !hasWord(label,"cuff");
@@ -413,7 +415,7 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
                 highlight[s].push_back(mask);
         }
         if (oneOf(label,{"neck","neck shadow","首","首影","neck band"})) neck.push_back(mask);
-        if (label=="neck band") result.neckTrim=mask;
+        if (label=="neck band" || (back && label.starts_with("neck band "))) neckBands.push_back(mask);
         if (label.starts_with("corset")) corset.push_back(mask);
         const auto ribbon=label=="ribbon" || label.starts_with("ribbon ");
         const auto waistRibbon=ribbon && y>chest[1] && b>j.at("Spine")[1] && b-y>=(r-x)*.4;
@@ -426,7 +428,7 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
         if (scalp && layer.active) result.scalp=mask;
         const bool topwear=(role=="topwear_front" && !back) || oneOf(label,{"topwear back","cloths torso",
             "clothes torso","cloths shoulder","vest","torso string","torso ribbon"});
-        if (topwear && !shade && !breast && !hoodShell && !jacketPanel && !label.starts_with("dress skirt") &&
+        if (topwear && !shade && !breast && !hoodShell && !jacketPanel && !jacketTie && !label.starts_with("dress skirt") &&
             !label.starts_with("ribbon") && label.find("highlight")==std::string::npos &&
             label.find("pattern")==std::string::npos && !label.starts_with("hood") && !label.starts_with("collar"))
         {
@@ -493,8 +495,10 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
                 inferredArms[s].push_back(mask);
             if (!shade && (oneOf(word,{"hand","handwear","手のひら"}) || hasWord(label,"glove")))
                 inferredHands[s].push_back(mask);
-            if (palmCandidate(label))
+            if (palmCandidate(label)) {
                 hand[s].push_back(mask);
+                glove[s]|=hasWord(label,"glove");
+            }
             for (std::size_t finger=0;finger<digits.size();++finger)
                 if (label==digits[finger] || label==digitAliases[finger] || (finger==0 && label=="thmb"))
                     fingers[s][finger].push_back(mask);
@@ -528,11 +532,11 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
             panels["Fringe and side locks"].push_back(mask);
         else if (role=="headwear" || label.starts_with("goggle") || label.starts_with("headband"))
             panels["Head accessories"].push_back(mask);
+        // Specific clothing evidence takes precedence over an inferred trailing appendage.
+        else if (jacketTie)
+            panels[back?"Jacket ties back":"Jacket ties"].push_back(mask);
         else if (label.starts_with("tail") || label.starts_with("尻尾") || role=="tail")
             panels["Tail fitted volume"].push_back(mask);
-        else if ((label.starts_with("jacket") || label.starts_with("hood")) &&
-            (label.find("string")!=std::string::npos || label.find("tie")!=std::string::npos))
-            panels[back?"Jacket ties back":"Jacket ties"].push_back(mask);
         else if (label.starts_with("hood")) panels[back?"Hood back":"Hood front"].push_back(mask);
         else if (jacketPanel) {
             const auto panel=entry.side ? std::string("Jacket side.")+entry.side : std::string("Jacket body");
@@ -555,6 +559,7 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
         else if (entry.region=="torso" && oneOf(label,{"lower hip","pelvis","骨盤"})) pelvis.push_back(mask);
         else if (role.starts_with("attachment:pelvis")) panels["Waist accessories"].push_back(mask);
     }
+    result.neckTrim=mergeMasks(neckBands);
     result.corset=mergeMasks(corset);
     auto torso=result.torso;
     if (torsoLayer->category!="topwear_front" && skin(*torso,color)) result.trunk.torso=torso;
@@ -619,8 +624,8 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
         result.skirt=compositeColor(model,result.skirt);
     }
     if (result.hem && !wrap) {
-        result.waistband=mergeMasks(waist);
-        result.trunk.waistband=result.waistband?result.waistband:mergeMasks(waistMarker);
+        result.waistband=mergeMasks(waist.empty() ? waistMarker : waist);
+        result.trunk.waistband=result.waistband;
         std::erase_if(wrapBelt,[&](const auto& panel) {
             return std::ranges::find(waist,panel)!=waist.end();
         });
@@ -690,6 +695,11 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
                 return oneOf(labelOf(artworkKey(name),side),{"foot","足"});
             });
         }
+        // Only assess whole painted limb regions. Cropped fingers and
+        // individual shadows are too small to classify by skin coverage.
+        for (const auto& painted : {result.armArt[s],result.legArt[s],result.feet[s]})
+            if (painted && !skin(*painted,color)) result.integratedClothing.push_back(painted);
+        if (glove[s] && result.hands[s]) result.integratedClothing.push_back(result.hands[s]);
         result.trunk.shoulders[s]={result.arms[s],result.sleeves[s]};
         result.compositeSleeve[s]=!authoredSleeve[s] && bool(result.sleeves[s]);
     }

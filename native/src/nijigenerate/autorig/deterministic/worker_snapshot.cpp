@@ -1,5 +1,6 @@
 #include "detail/worker_snapshot.hpp"
 #include "detail/native_stage.hpp"
+#include "native_signature.hpp"
 #include "native_state.hpp"
 #include <nijigenerate/api/mcp/task/task.hpp>
 #include <nijigenerate/api/mcp/resource_listing.hpp>
@@ -11,6 +12,7 @@
 #include <nijigenerate/io/imagefmt/writer.hpp>
 #include <fmt/fmt.hpp>
 #include <nodes/initialization.hpp>
+#include <serde_json.hpp>
 #include <timing.hpp>
 #include <algorithm>
 #include <chrono>
@@ -29,6 +31,15 @@ struct Workspace {
     bool committed = false;
 };
 thread_local Workspace workspace;
+
+// Only restoration, undo and the INX checkpoint need the on-disk encoding.
+compat::RetainedString projectJson(const PuppetRef& puppet) {
+    auto writer = createNativeObject<nicxlive::core::serde::TypedJsonWriter>();
+    writer->serializeValue(puppet);
+    writer->flush();
+    const auto& encoded = writer->str();
+    return compat::RetainedString::retainedView(writer, encoded.data(), encoded.size());
+}
 
 void word(std::vector<std::uint8_t>& data, std::uint32_t n) {
     for (int shift = 24; shift >= 0; shift -= 8) data.push_back(static_cast<std::uint8_t>(n >> shift));
@@ -66,16 +77,18 @@ void cacheImages(Task task, const Slots& slots) {
 }
 
 namespace deterministic::native_detail {
-void beginRigModel(Task task, compat::RetainedString json) {
+void beginRigModel(Task task) {
     if (!rigWorker || workerModelActive) return;
 
     // Older actions may hold aliases into the current nodes and parameters.
     // Preserve that graph only when there is history to replay against it.
     std::shared_ptr<project::Project> active;
+    compat::RetainedString json;
     bool preserveOriginal = false;
     task->runOnMainThread([&] {
         active = project::incActiveProject();
         if (modelOnWorker) throw std::logic_error("AutoRig already owns the editor model");
+        json = projectJson(active->puppet);
         preserveOriginal = core::actionstack::incActionCanUndo() || core::actionstack::incActionCanRedo() ||
             core::actionstack::ngActionStackGroupDepth() != 0 || core::actionstack::ngActionStackLevel() != 0;
         rigViewBounds = active->puppet->getCombinedBounds();
@@ -141,13 +154,14 @@ void restoreRigModel(compat::ConstSlice<std::uint8_t> model) {
     }});
 }
 
-compat::Slice<std::uint8_t> rigSnapshot(Task task, compat::RetainedString* signature) {
+compat::Slice<std::uint8_t> rigSnapshot(Task task, std::vector<std::uint8_t>* signature) {
     if (!rigWorker) {
         compat::Slice<std::uint8_t> result;
         task->runOnMainThread([&] {
             auto puppet = project::incActivePuppet();
-            result = compat::Slice<std::uint8_t>(io::ngWriteProjectPuppetMemory(*puppet));
-            if (signature) *signature = captureEditorSignatureInput(puppet);
+            writeCheckpoint([&](auto& writer) {
+                result = compat::Slice<std::uint8_t>(io::ngWriteProjectPuppetMemory(*puppet, writer));
+            }, signature);
         });
         return result;
     }
@@ -158,7 +172,11 @@ compat::Slice<std::uint8_t> rigSnapshot(Task task, compat::RetainedString* signa
         const auto puppet = project::incActivePuppet();
         nicxlive::core::fmt::inpModeFlag() = true;
         puppet->meta->version_ = "v1.0.0-alpha1-102-g478654d";
-        json = captureEditorSignatureInput(puppet);
+        writeCheckpoint([&](auto& writer) {
+            writer.serializeValue(puppet);
+            writer.flush();
+            json = compat::RetainedString(std::move(writer).takeString());
+        }, signature);
         slots = puppet->textureSlots;
         if (!puppet->extData.empty()) {
             const auto& tag = nicxlive::core::fmt::EXT_SECTION;
@@ -179,7 +197,6 @@ compat::Slice<std::uint8_t> rigSnapshot(Task task, compat::RetainedString* signa
         if (workerModelActive) throw std::runtime_error("AutoRig changed the source texture set");
         cacheImages(task, slots);
     }
-    if (signature) *signature = json;
     const auto& magic = nicxlive::core::fmt::MAGIC_BYTES;
     std::vector<std::uint8_t> result;
     result.reserve(12 + json.size() + workspace.images.size() + extensions.size());

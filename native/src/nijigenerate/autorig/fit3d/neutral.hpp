@@ -4,6 +4,17 @@
 #include "artwork.hpp"
 
 namespace nijigenerate::autorig::fit3d::detail {
+struct LayerFrame {
+    std::string region,category;
+    char side{};
+};
+
+struct RigSources {
+    std::uint32_t root;
+    std::map<std::uint32_t,LayerFrame> parts;
+    std::map<std::uint32_t,unsigned> bones;
+};
+
 struct NeutralLayer {
     MaskPtr mask;
     std::string region,category;
@@ -21,5 +32,7 @@ struct NeutralModel {
     Frame frame;
 };
 
-NeutralModel readNeutralModel(std::span<const std::uint8_t> inx,const SourceArtwork* artwork);
+NeutralModel readNeutralModel(std::span<const std::uint8_t> inx,const SourceArtwork* artwork,
+    const RigSources* sources=nullptr);
+FittedBody fitRigSnapshot(std::span<const std::uint8_t> inx,const RigSources& sources);
 }

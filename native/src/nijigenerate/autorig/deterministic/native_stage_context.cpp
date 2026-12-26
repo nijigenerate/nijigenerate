@@ -5,7 +5,6 @@
 #include "detail/evidence.hpp"
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/core/thread_context.hpp>
-#include <nijigenerate/autorig/json.hpp>
 #include <nijigenerate/commands/depth/detail/bone_flush.hpp>
 #include <nijigenerate/commands/depth/detail/bone_pivot_cache.hpp>
 #include <nijigenerate/commands/depth/bone_effective_pivots.hpp>
@@ -36,11 +35,11 @@ std::shared_ptr<commands::Context> editorContext(compat::Slice<NodeRef> nodes) {
     auto context=createNativeObject<commands::Context>();context->puppet(project::incActivePuppet());
     if(!nodes.isNull())context->nodes(nodes);return context;
 }
-ParameterRef parameterByName(PuppetRef puppet,framework::Text name) {
-    const auto parameters=puppet->parameters;
-    for(auto p:parameters)if(p->getName().view()==name.view())return p;
-    throw compat::ThrowableException(nativeText({"Rig parameter not found: ",name.view()}),
-        compat::RetainedString::fromStaticLiteral("source/nijigenerate/autorig/deterministic/native.d"),231);
+ParameterRef rigParameter(const Json& state, const PuppetRef& puppet, framework::Text key) {
+    const auto id = uuid(indexNative(indexNative(state,"parameter_uuids"),key.view()));
+    auto parameter = puppet->findParameter(id);
+    enforceNativeLazy(bool(parameter),[&] { return nativeText({"Missing rig parameter: ",key.view()}); },231);
+    return parameter;
 }
 Json textureMapping(std::shared_ptr<nicxlive::core::nodes::Part> part) {
     enforceNative(workerModelActive || core::thread_context::ngIsMainThreadOrUnattached(),"Rig mesh snapshot requires the model owner",253);
@@ -51,18 +50,12 @@ Json textureMapping(std::shared_ptr<nicxlive::core::nodes::Part> part) {
     for(std::size_t i=0;i<mesh.indices.size()/3;++i)triangles.append(array({mesh.indices[i*3],mesh.indices[i*3+1],mesh.indices[i*3+2]}));
     return objectEvidence({{stringLiteralEvidence("vertices"),coordinates},{stringLiteralEvidence("uv"),texture},{stringLiteralEvidence("triangles"),triangles}});
 }
-compat::RetainedString captureEditorSignatureInput(PuppetRef puppet) {
+std::vector<std::uint8_t> captureEditorSignatureInput(PuppetRef puppet) {
     enforceNative(workerModelActive || core::thread_context::ngIsMainThreadOrUnattached(),"Rig model snapshot requires the model owner",395);
-    auto writer = createNativeObject<nicxlive::core::serde::TypedJsonWriter>();
-    writer->serializeValue(puppet);
-    writer->flush();
-    const auto& encoded = writer->str();
-    return compat::RetainedString::retainedView(writer, encoded.data(), encoded.size());
+    return captureAuthoredState([&](auto& writer) { writer.serializeValue(puppet); });
 }
-compat::RetainedString editorSignature(compat::RetainedString encoded) {
-    auto snapshot = json::ngParseAutoRigJson(encoded);
-    authoredState(indexNative(snapshot, "nodes"));
-    return contracts::ngRigDigest(snapshot).retainedString();
+compat::RetainedString editorSignature(std::vector<std::uint8_t> encoded) {
+    return bytesDigest(encoded).retainedString();
 }
 compat::RetainedString editorSignature(PuppetRef puppet) {
     return editorSignature(captureEditorSignatureInput(std::move(puppet)));

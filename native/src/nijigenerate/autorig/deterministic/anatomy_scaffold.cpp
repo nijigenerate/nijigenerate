@@ -253,12 +253,13 @@ SettingsJsonValue ngRigSolveScaffold(SettingsJsonValue evidence, SettingsJsonVal
         SettingsJsonObject bone;
         bone[literal("id")] = definition.sourceIndexValue(std::size_t{0});
         bone[literal("parent")] = definition.sourceIndexValue(std::size_t{1});
+        const auto endpoint = definition.sourceIndexValue(std::size_t{3});
+        bone[literal("tip_landmark")] = endpoint;
         bone[literal("head")] = SettingsJsonArray{
             SettingsJsonValue(first[0]), SettingsJsonValue(first[1]), SettingsJsonValue(0.)};
         bone[literal("tail")] = SettingsJsonArray{
             SettingsJsonValue(last[0]), SettingsJsonValue(last[1]), SettingsJsonValue(0.)};
-        bone[literal("lock_to_root")] =
-            definition.sourceIndexValue(std::size_t{0}).as_string().view().starts_with("Foot.");
+        bone[literal("lock_to_root")] = endpoint.as_string().view().starts_with("foot_tip.");
         bone[literal("rest_roll")] = 0.;
         bones.append(SettingsJsonValue(bone));
     }

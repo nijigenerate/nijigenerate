@@ -119,8 +119,12 @@ compat::Slice<AutoRigTaskSpec> ngRigPipelineTasks() {
             entry.conditionTags = {s("body/shoulder"), s("body/hip"), s("head/ear"), s("garment/attachment")};
         }
         if (id == "plan-cheek" || id == "prepare-shoulders" || id == "detect-layered-ears" ||
-            id == "detect-hip-attachments" || id == "build-native-rig")
+            id == "detect-hip-attachments")
             entry.outputs.append(port("target-associations", AutoRigValueKind::Object, false));
+        if (id == "build-native-rig")
+            entry.outputs.append(port("target-associations", AutoRigValueKind::Object));
+        if (id == "bake-depth-angles" || id == "apply-secondary-physics" || id == "verify-saved-rig")
+            entry.inputs.append(port("rig-targets", AutoRigValueKind::Object));
         if (id == "prepare-shoulders") entry.targetTags = {s("body/shoulder")};
         if (id == "detect-hip-attachments") entry.targetTags = {s("body/hip")};
         if (id == "detect-layered-ears") entry.targetTags = {s("head/ear")};
@@ -196,6 +200,8 @@ AutoRigWorkflowSpec ngRigModelWorkflow(compat::RetainedString provider) {
     connect("shoulders", "pairs", "mesh", "shoulder-pairs");
     connect("ear-attachments", "pairs", "mesh", "ear-pairs");
     connect("hip-attachments", "pairs", "mesh", "hip-pairs");
+    for (auto step : {s("bake"),s("physics"),s("verify")})
+        connect("build", "target-associations", step, "rig-targets");
     auto previous = s("groups");
     for (auto step : {s("mesh"), s("uv"), s("composites"), s("layout"), s("build"), s("weld"),
             s("controls"), s("depth"), s("bake"), s("feet"), s("rear"), s("corrections"), s("physics"), s("verify")}) {

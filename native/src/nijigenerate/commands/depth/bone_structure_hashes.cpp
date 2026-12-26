@@ -80,7 +80,6 @@ std::uint64_t depthBoneRigStructureHash(std::shared_ptr<ExDepthRigRoot> root) {
     hash = hashMatrix(hash, root->transform().matrix());
     for (auto bone : root->depthBones()) {
         hash = hashInt(hash, signedHashInput(compat::ngRequireObject(bone)->getUUID()));
-        hash = hashStringValue(hash, bone->boneId);
         hash = hashVec3(hash, bone->restHead);
         hash = hashVec3(hash, bone->restTail);
         hash = hashFloat(hash, bone->restRoll);

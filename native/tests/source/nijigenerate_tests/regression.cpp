@@ -15,6 +15,7 @@
 #include <nijigenerate/commands/depth/map_composition.hpp>
 #include <nijigenerate/autorig/json.hpp>
 #include <nijigenerate/autorig/deterministic/native.hpp>
+#include <nijigenerate/autorig/deterministic/detail/rig_bones.hpp>
 #include <nijigenerate/panels/inspector/depthbone.hpp>
 #include <nijigenerate/core/dpi.hpp>
 #include <nijigenerate/compat/phobos_unicode_cursor.hpp>
