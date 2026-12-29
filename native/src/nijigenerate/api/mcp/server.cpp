@@ -1,4 +1,5 @@
 #include "server_state.hpp"
+#include <nijigenerate/commands/mcp_tool_name.hpp>
 
 namespace nijigenerate::api::mcp::server {
 namespace detail {
@@ -9,15 +10,8 @@ constinit bool gServerEnabled = false;
 constinit bool gLoadHookRegistered = false;
 
 bool _mcpValidToolName(std::string_view text) {
-    if (text.empty()) return false;
-    for (unsigned char value : text) {
-        // Exact char-domain specialization of pinned Phobos std.uni.isAlphaNum.
-        const bool alphaNum = (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') ||
-            (value >= 'a' && value <= 'z') || value == 0xaa || value == 0xb2 || value == 0xb3 ||
-            value == 0xb5 || value == 0xb9 || value == 0xba || (value >= 0xbc && value <= 0xbe) ||
-            (value >= 0xc0 && value <= 0xd6) || (value >= 0xd8 && value <= 0xf6) || value >= 0xf8;
-        if (!(alphaNum || value == '_' || value == '-')) return false;
-    }
+    if (text.empty() || text.size() > commands::detail::mcpToolNameLimit) return false;
+    for (unsigned char c : text) if (!commands::detail::isMcpToolCharacter(c)) return false;
     return true;
 }
 }

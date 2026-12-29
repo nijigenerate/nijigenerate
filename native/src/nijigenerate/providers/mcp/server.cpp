@@ -162,6 +162,9 @@ Json MCPServer::executeTool(String name,Json arguments){
 void MCPServer::addTool(String name,String description,schema::SchemaBuilder::Ref schema,tools::ToolHandler handler) {
     compat::ngRequireObject(state_->toolRegistry)->addTool(name,description,schema,handler);
 }
+void MCPServer::addToolAlias(String alias, String name) {
+    compat::ngRequireObject(state_->toolRegistry)->addToolAlias(alias,name);
+}
 void MCPServer::addPrompt(String name,String description,compat::Slice<prompts::PromptArgument> arguments,prompts::PromptHandler handler) {
     state_->promptRegistry->addPrompt({name,description,arguments},handler);
 }

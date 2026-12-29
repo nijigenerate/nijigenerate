@@ -276,6 +276,7 @@ void SettingsWindow::onUpdate() {
             bool enabled = incSettingsGet<bool>(literal("MCP.Enabled"), false);
             if (ngCheckbox(core::translation::ngTranslateCString("Enable MCP HTTP Server").data(), &enabled)) incSettingsSet(literal("MCP.Enabled"), enabled);
             if (enabled) {
+                ngTextWrapped(tr("Use 'ng' as the server name in your MCP client to keep tool names within 64 characters."));
                 auto host = incSettingsGet<SettingsString>(literal("MCP.Host"), literal("127.0.0.1"));
                 int port = incSettingsGet<int>(literal("MCP.Port"), 8088);
                 std::array<char,128> hostBuffer; hostBuffer.fill(static_cast<char>(0xff));

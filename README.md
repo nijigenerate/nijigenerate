@@ -29,6 +29,11 @@ We have a nightly build binary and a weekly build Flatpak available, but we do n
 
 &nbsp;
 
+## MCP clients
+
+Register the native editor as **`ng`** in your MCP client. This keeps tool names within 64 characters
+even when the client adds the `mcp__ng__` prefix. See the [MCP connection example](doc/mcp_api.md#client-setup).
+
 ## For package maintainers
 We do not officially support packages that we don't officially build ourselves, we ask that you build using the barebones configurations, as the branding assets are copyright the nijigenerate Project.  
 You may request permission to use our branding assets in your package by submitting an issue.

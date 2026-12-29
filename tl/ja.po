@@ -2706,6 +2706,10 @@ msgstr ""
 msgid "Enable MCP HTTP Server"
 msgstr "MCP HTTP サーバーを有効化"
 
+#: native/src/nijigenerate/windows/settings.cpp:279
+msgid "Use 'ng' as the server name in your MCP client to keep tool names within 64 characters."
+msgstr "ツール名を64文字以内に収めるため、MCPクライアントでのサーバー登録名には「ng」を使用してください。"
+
 #: source/nijigenerate/commands/depth/psd_dialog.d:1019
 msgid "Enable or attach depth for the selected layer."
 msgstr ""

@@ -4,6 +4,10 @@ if(TARGET nijigenerate_runtime_core AND TARGET nijigenerate_window_base
         "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/windows/settings.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/windows/settings_shortcuts.cpp")
     target_sources(nijigenerate_runtime_core PRIVATE ${_settings_window_sources})
+    if(NIJIGENERATE_BUILD_EDITOR AND NIJIGENERATE_EDITOR_HAVE_MCP)
+        set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/windows/settings.cpp"
+            APPEND PROPERTY COMPILE_DEFINITIONS NIJIGENERATE_HAVE_MCP=1)
+    endif()
     target_sources(nijigenerate_runtime_core PUBLIC
         FILE_SET settings_window_headers TYPE HEADERS BASE_DIRS "${CMAKE_CURRENT_LIST_DIR}/src"
         FILES "${CMAKE_CURRENT_LIST_DIR}/src/nijigenerate/windows/settings.hpp"

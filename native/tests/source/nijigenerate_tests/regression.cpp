@@ -242,6 +242,10 @@
 #include <nijigenerate/commands/parameter/param_commands.hpp>
 #include <nijigenerate/commands/parameter/paramedit_commands.hpp>
 #include <nijigenerate/api/mcp/server.hpp>
+#include <nijigenerate/api/mcp/server_registration.hpp>
+#include <nijigenerate/commands/command_scope_command.hpp>
+#include <nijigenerate/commands/mcp_tool_name.hpp>
+#include <unordered_set>
 #include <nijigenerate/api/acp/protocol.hpp>
 #include <nijigenerate/api/acp/types.hpp>
 #include <nijigenerate/autorig/detail/json_first_pass_reader.hpp>
@@ -3219,6 +3223,8 @@ void assertMaskOrder(std::shared_ptr<nicxlive::core::nodes::Part> part,
     for (std::size_t i = 0; same && i < actual.size(); ++i) same = actual[i] == expected[i];
     require(same, label);
 }
+
+#include "detail/mcp_tool_names.inc"
 
 // Original regression.d19046-19116. The authored queue and real Thread are used.
 void testMcpTaskQueueMainThreadDispatch() {
@@ -7384,6 +7390,7 @@ bool runAutomatedScenario(nijigenerate::compat::RetainedString id) {
         return true;
     }
     if (id.view() == "api.mcp-server") {
+        runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("mcp-tool-names"), &testMcpToolNames);
         runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("mcp-failed-startup-retry"), &testMcpFailedStartupRetry);
         runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("api-transport-server-contracts"), &testApiTransportAndServerContracts);
         runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("mcp-resource-listing-context-helpers"), &testMcpResourceListingAndContextHelpers);

@@ -9,11 +9,10 @@
 #include <nijigenerate/compat/json_stringify.hpp>
 #include <nijigenerate/compat/native_access_fault.hpp>
 #include <nijigenerate/compat/scope_exit.hpp>
-#include <nijigenerate/compat/phobos_string_hash.hpp>
+#include <nijigenerate/commands/mcp_tool_name.hpp>
 #include <nijigenerate/commands/concrete_catalog.hpp>
 #include <nijigenerate/commands/all_command_maps.hpp>
 #include <nijigenerate/commands/fields.hpp>
-#include <common/resource_key_map.hpp>
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -28,13 +27,6 @@ namespace {
 template<std::size_t N> String literal(const char (&value)[N]) {
     return compat::RetainedString::fromStaticLiteral(value);
 }
-struct RegisteredNameHash {
-    std::size_t operator()(const String& value) const noexcept {
-        return compat::ngPhobosStringHash(value.view());
-    }
-};
-using RegisteredNames=nicxlive::core::common::ResourceKeyMap<String,bool,
-    RegisteredNameHash,core::selector::SelectorStringEqual>;
 template<class T> struct McpAAKeyPattern {
     using type=void;
 };
@@ -68,19 +60,6 @@ struct _McpKeyTypeOfAA : McpAAKeyPattern<std::remove_cvref_t<decltype(AliasBindi
         std::string result;
         for(auto member:commands::detail::CommandMapKeyMetadata<K>::members) {result+=member.name;result+=',';}
         return result.empty()?compat::RetainedString{}:compat::RetainedString(std::move(result));
-    });
-}
-bool nameCharacter(unsigned char c) {
-    return (c>='0'&&c<='9')||(c>='A'&&c<='Z')||(c>='a'&&c<='z')||c==0xaa||c==0xb2||c==0xb3||
-        c==0xb5||c==0xb9||c==0xba||(c>=0xbc&&c<=0xbe)||(c>=0xc0&&c<=0xd6)||
-        (c>=0xd8&&c<=0xf6)||c>=0xf8||c=='_'||c=='-';
-}
-String safeName(std::string_view input) {
-    return allocateMcpText([&]() -> String {
-        std::string result(input);
-        for(auto& c:result) if(!nameCharacter(static_cast<unsigned char>(c))) c='_';
-        if(result.empty()) return {};
-        return compat::RetainedString(std::move(result));
     });
 }
 struct EnumAlias {
@@ -283,9 +262,15 @@ Json encodeResult(std::shared_ptr<commands::CommandResult> result) {
     if(!compat::ngRequireObject(result)->succeeded) mcpLog("[MCP] command failed: %s",result->message);
     return _mcpUnwrapDirectToolResult(helpers::commandResultToJsonRuntime(result));
 }
+commands::detail::McpToolName registerName(commands::detail::McpToolNames& registered,
+        String id, const std::shared_ptr<commands::Command>& instance) {
+    return allocateMcpText([&] {
+        return registered.add(id.view(), [&] { return commands::ngCommandSourceClassName(instance); });
+    });
+}
 }
 void registerTools(providers::mcp::server::MCPServer& server) {
-    RegisteredNames registered;
+    commands::detail::McpToolNames registered;
     auto visit=[&]<class C>(auto key,std::shared_ptr<commands::Command> instance,std::string id,
             const String& originalDescription,std::size_t& mapAdded) {
         const String newBaseName=allocateMcpText([&] {return compat::RetainedString(std::move(id));});
@@ -304,29 +289,14 @@ void registerTools(providers::mcp::server::MCPServer& server) {
             }(),...);},commands::CommandFields<Storage>::descriptors);
         }
         for(const auto originalName:baseNames) {
-            const auto name=safeName(originalName.view());
-            auto capturedName=name;
-            if(registered.contains(capturedName)) {
-                const auto className=safeName(commands::ngCommandSourceClassName(instance).view());
-                capturedName=allocateMcpText([&] {
-                    return compat::RetainedString(std::string(capturedName.view())+"_"+std::string(className.view()));
-                });
-                std::size_t n=1;
-                while(registered.contains(capturedName)) {
-                    capturedName=allocateMcpText([&] {
-                        return compat::RetainedString(std::string(capturedName.view())+"_"+std::to_string(n));
-                    });
-                    ++n;
-                }
-            }
-            if(!_mcpValidToolName(capturedName.view())) {
+            const auto names=registerName(registered,originalName,instance);
+            const String toolName=text(names.name);
+            if(!_mcpValidToolName(toolName.view())) {
                 mcpLog("[MCP][WARN] skip tool with invalid sanitized name: '%s' (base='%s')",
-                    capturedName,originalName);
+                    toolName,originalName);
                 continue;
             }
-            registered[capturedName]=true;
             ++mapAdded;
-            const String toolName=capturedName;
             mcpLog("[MCP] addTool: %s params=[%s]",toolName,joinParameterLog(parameterLog));
             const auto description=allocateMcpText([&] {return compat::RetainedString("Action: "+(originalDescription.empty()?"Run command "+std::string(toolName.view()):
                 std::string(originalDescription.view()))+
@@ -373,6 +343,7 @@ void registerTools(providers::mcp::server::MCPServer& server) {
                 }));
                 return encodeResult(result);
             });
+            if(names.legacy!=names.name) server.addToolAlias(text(names.legacy),toolName);
         }
     };
     const auto registerMap=[&]<class AliasBinding>() {

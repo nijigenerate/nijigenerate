@@ -2,6 +2,39 @@
 
 This document defines the public MCP surface of `nijigenerate` in terms that a client can follow without reading server code.
 
+## Client setup
+
+Enable **MCP HTTP Server** in the native editor's integration settings and click **Done**.
+Use **`ng`** as the server key in your client. For example, in Antigravity's `mcp_config.json`
+with the default host and port, use the following entry.
+
+```json
+{
+  "mcpServers": {
+    "ng": {
+      "serverUrl": "http://127.0.0.1:8088/mcp"
+    }
+  }
+}
+```
+
+If you already have an entry, rename its key to `ng` and keep the URL, headers and authorization settings.
+Reload the client's tool list. Updating the editor leaves existing client registrations unchanged.
+The longer `mcp_nijigenerate_` prefix can still exceed the 64-character limit.
+The editor's ACP integration defaults to `ng` unless you set `MCP.Name`.
+
+The native editor publishes tool names up to 55 characters long. This leaves room for `mcp_ng_` or
+`mcp__ng__` in clients with a 64-character limit. Use the names from `tools/list` for direct MCP calls.
+Existing scripts can still call the five previous names below. The internal command IDs are unchanged.
+
+| Published name | Previous name accepted by `tools/call` |
+| --- | --- |
+| `PsdDepthDialog_SetLayerMappingIgnored` | `PsdDepthDialogCommand_SetPsdDepthDialogLayerMappingIgnored` |
+| `PsdDepthDialog_SetLayerMappingTarget` | `PsdDepthDialogCommand_SetPsdDepthDialogLayerMappingTarget` |
+| `PsdDepthDialog_SetLayerDepthEnabled` | `PsdDepthDialogCommand_SetPsdDepthDialogLayerDepthEnabled` |
+| `PsdDepthDialog_SetLayerDepthInverted` | `PsdDepthDialogCommand_SetPsdDepthDialogLayerDepthInverted` |
+| `PsdDepthDialog_ResetLayerDepthTransform` | `PsdDepthDialogCommand_ResetPsdDepthDialogLayerDepthTransform` |
+
 ## Core Split
 
 - `resources` are for exploration and reading.

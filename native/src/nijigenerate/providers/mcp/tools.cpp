@@ -37,11 +37,18 @@ void ToolRegistry::addTool(String name,String description,schema::SchemaBuilder:
     if(description.empty())throw ToolExecutionError(text("Tool description cannot be empty"));
     if(!schema)throw ToolExecutionError(text("Tool schema cannot be null"));
     if(!handler)throw ToolExecutionError(text("Tool handler cannot be null"));
-    if(tools.contains(name))throw protocol::MCPError(static_cast<std::int32_t>(protocol::ErrorCode::invalidRequest),
+    if(tools.contains(name)||aliases.contains(name))throw protocol::MCPError(static_cast<std::int32_t>(protocol::ErrorCode::invalidRequest),
         text("Tool already exists: "+std::string(name.view())));
     tools[name]=std::make_shared<Tool>(name,description,schema,handler);
 }
+void ToolRegistry::addToolAlias(String alias, String name) {
+    if(alias.empty()||tools.contains(alias)||aliases.contains(alias))
+        throw ToolExecutionError(text("Invalid or duplicate tool alias: "+std::string(alias.view())));
+    // Old clients may still call this spelling, but tools/list only advertises the primary name.
+    aliases[alias]=getTool(name);
+}
 std::shared_ptr<Tool> ToolRegistry::getTool(String name) {
+    if(const auto alias=aliases.find(name);alias!=aliases.end())return alias->second;
     const auto found=tools.find(name);
     if(found==tools.end())throw protocol::MCPError(static_cast<std::int32_t>(protocol::ErrorCode::methodNotFound),
         text("Tool not found: "+std::string(name.view())));

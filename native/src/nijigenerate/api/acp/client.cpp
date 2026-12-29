@@ -434,7 +434,7 @@ JsonValue ACPClient::currentMcpServers() {
     if (host.empty()) host = literal("127.0.0.1");
     const auto portText = allocateClientStorage([&] { return std::to_string(port); });
     const auto url = concatenateClientText({"http://", host.view(), ":", portText, "/mcp"});
-    const auto name = incSettingsGet<core::settings::SettingsString>("MCP.Name", "nijigenerate");
+    const auto name = incSettingsGet<core::settings::SettingsString>("MCP.Name", "ng");
     const auto raw = incSettingsGet<core::settings::SettingsString>("MCP.Headers", "[]");
     JsonValue headers;
     try { headers = parse(raw); }

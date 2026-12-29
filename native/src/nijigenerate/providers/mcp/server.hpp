@@ -16,6 +16,7 @@ public:
     virtual ~MCPServer()=default;
     virtual Json executeTool(String name,Json arguments);
     virtual void addTool(String name,String description,schema::SchemaBuilder::Ref schema,tools::ToolHandler handler);
+    void addToolAlias(String alias, String name);
     virtual void addPrompt(String name,String description,compat::Slice<prompts::PromptArgument> arguments,
         prompts::PromptHandler handler);
     virtual resources::ResourceNotifier addResource(String uri,String name,String description,resources::StaticResourceReader reader);

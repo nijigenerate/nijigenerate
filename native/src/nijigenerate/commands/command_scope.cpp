@@ -1,5 +1,6 @@
 #include "command_scope_command.hpp"
 #include "concrete_catalog.hpp"
+#include "mcp_tool_name.hpp"
 #include "register_command.hpp"
 #include <nijigenerate/compat/native_access_fault.hpp>
 #include <nijigenerate/compat/out_of_memory_error.hpp>
@@ -19,7 +20,7 @@ using Json = core::settings::SettingsJsonValue;
 using Object = core::settings::SettingsJsonObject;
 using Array = core::settings::SettingsJsonArray;
 using String = compat::RetainedString;
-using StringSet = nicxlive::core::common::StringKeyMap<bool>;
+using ToolMap = nicxlive::core::common::StringKeyMap<String>;
 
 template<class Operation> auto allocateString(Operation operation) {
     try { return operation(); }
@@ -35,25 +36,6 @@ template<std::size_t N> core::settings::SettingsString key(const char (&text)[N]
 }
 Json stringValue(String text) { return Json(core::settings::SettingsString(text)); }
 
-// Source foreach(char) passes each unsigned byte to std.uni.isAlphaNum(dchar).
-// This is the installed Phobos Alphabetic|Nd|Nl|No table restricted to 0..255.
-bool isToolNameAlphaNum(unsigned char value) {
-    return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z')
-        || (value >= 'a' && value <= 'z') || value == 0xAA
-        || (value >= 0xB2 && value <= 0xB3) || value == 0xB5
-        || (value >= 0xB9 && value <= 0xBA) || (value >= 0xBC && value <= 0xBE)
-        || (value >= 0xC0 && value <= 0xD6) || (value >= 0xD8 && value <= 0xF6)
-        || value >= 0xF8;
-}
-String mcpToolName(String commandId) {
-    if (commandId.empty()) return {};
-    return allocateString([&] {
-        std::string result;
-        for (unsigned char ch : commandId.view())
-            result += (isToolNameAlphaNum(ch) || ch == '_' || ch == '-') ? static_cast<char>(ch) : '_';
-        return String(std::move(result));
-    });
-}
 Json scopeToJson(std::shared_ptr<CommandScope> scope) {
     Object result;
     result[key("id")] = stringValue(compat::ngRequireObject(scope)->id());
@@ -61,14 +43,17 @@ Json scopeToJson(std::shared_ptr<CommandScope> scope) {
     result[key("description")] = stringValue(compat::ngRequireObject(scope)->description());
     return Json(result);
 }
-Json transitionsToJson(compat::Slice<CommandScopeTransition> transitions, StringSet& availableCommandIds) {
+Json transitionsToJson(compat::Slice<CommandScopeTransition> transitions, const ToolMap& availableTools) {
     Array result;
     for (const auto transition : transitions) {
         Object entry;
         entry[key("commandId")] = stringValue(transition.commandId);
-        entry[key("tool")] = stringValue(mcpToolName(transition.commandId));
+        const auto tool = availableTools.find(transition.commandId.view());
+        entry[key("tool")] = stringValue(tool ? *tool : allocateString([&] {
+            return String(detail::publicMcpName(detail::sanitizedMcpName(transition.commandId.view())));
+        }));
         entry[key("description")] = stringValue(transition.description);
-        entry[key("available")] = Json(availableCommandIds.contains(transition.commandId.view()));
+        entry[key("available")] = Json(tool != nullptr);
         result.append(Json(entry));
     }
     return Json(result);
@@ -105,29 +90,20 @@ std::shared_ptr<CommandResult> GetCurrentCommandScopeCommand::run(std::shared_pt
 std::shared_ptr<GetCurrentCommandScopeCommand::Result> GetCurrentCommandScopeCommand::runTyped(std::shared_ptr<Context>) {
     const auto receiver = weak_from_this().lock();
     compat::Slice<AvailableCommand> entries;
-    StringSet availableIds, registeredTools;
+    ToolMap availableTools;
+    detail::McpToolNames registeredTools;
     ngForEachCommandMap([&](const auto& table) {
         const auto evaluatedTable = table;
         for (const auto [sourceKey, command] : evaluatedTable) {
-            if (!command || !command->mcpExposed() || !ngCommandAllowedInCurrentContext(command)) continue;
+            if (!command || !command->mcpExposed()) continue;
             auto sourceId = ngCommandIdFromKey(sourceKey);
+            // Resolve collisions against the full server catalog before applying the current scope.
+            const auto tool = allocateString([&] {
+                return String(registeredTools.add(sourceId, [&] { return ngCommandSourceClassName(command); }).name);
+            });
+            if (!ngCommandAllowedInCurrentContext(command)) continue;
             const String id = allocateString([&] { return String(std::move(sourceId)); });
-            auto tool = mcpToolName(id);
-            if (registeredTools.contains(tool.view())) {
-                const auto typeSuffix = mcpToolName(ngCommandSourceClassName(command));
-                tool = allocateString([&] {
-                    return String(std::string(tool.view()) + "_" + std::string(typeSuffix.view()));
-                });
-                std::size_t suffix = 1;
-                while (registeredTools.contains(tool.view())) {
-                    tool = allocateString([&] {
-                        return String(std::string(tool.view()) + "_" + std::to_string(suffix));
-                    });
-                    ++suffix;
-                }
-            }
-            registeredTools[tool] = true;
-            availableIds[id] = true;
+            availableTools[id] = tool;
             const auto label = command->label();
             const auto description = command->description();
             entries.append({id, tool, label, description});
@@ -149,8 +125,8 @@ std::shared_ptr<GetCurrentCommandScopeCommand::Result> GetCurrentCommandScopeCom
     for (const auto scope : scopes) stack.append(scopeToJson(scope));
     const auto current = ngCurrentCommandScope();
     Object lifecycle;
-    lifecycle[key("finish")] = transitionsToJson(compat::ngRequireObject(current)->completionCommands(), availableIds);
-    lifecycle[key("cancel")] = transitionsToJson(compat::ngRequireObject(current)->cancellationCommands(), availableIds);
+    lifecycle[key("finish")] = transitionsToJson(compat::ngRequireObject(current)->completionCommands(), availableTools);
+    lifecycle[key("cancel")] = transitionsToJson(compat::ngRequireObject(current)->cancellationCommands(), availableTools);
     Object result;
     result[key("scope")] = scopeToJson(current);
     result[key("scopeStack")] = Json(stack);

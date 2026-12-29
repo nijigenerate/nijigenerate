@@ -22,8 +22,10 @@ public:
 };
 class ToolRegistry {
     StringMap<std::shared_ptr<Tool>> tools;
+    StringMap<std::shared_ptr<Tool>> aliases;
 public:
     void addTool(String name,String description,schema::SchemaBuilder::Ref schema,ToolHandler handler);
+    void addToolAlias(String alias, String name);
     std::shared_ptr<Tool> getTool(String name);
     Json listTools();
 };
