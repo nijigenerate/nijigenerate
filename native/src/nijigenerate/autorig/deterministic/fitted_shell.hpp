@@ -270,28 +270,38 @@ inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> 
             const auto original=area(rest[face[0]],rest[face[1]],rest[face[2]]);
             if (std::abs(original)<=1.e-6) continue;
             if (original<0.) std::swap(face[1],face[2]);
-            const auto minimum=.025*std::abs(original);
-            for (unsigned u=0;u<=(nx-1)*4;++u) for (unsigned v=0;v<=(ny-1)*4;++v) {
-                const auto x=std::min(nx-2,u/4),y=std::min(ny-2,v/4),base=x*ny+y;
-                const double s=u*.25-x,t=v*.25-y;
-                const unsigned index[]{base,base+ny,base+1,base+ny+1};
+            // The editor samples the grid and stores the residual as floats.
+            // A fraction of a nearly collinear triangle's area can be smaller
+            // than the rounding error in one coordinate. Reserve a few ulps
+            // of altitude, fading that margin out at the immutable rest key.
+            double scaleBound=0.,edgeBound=0.;
+            for (const auto& key : keys) for (unsigned i=0;i<3;++i) {
+                const auto a=key[face[i]],b=key[face[(i+1)%3]];
+                scaleBound=std::max({scaleBound,std::abs(a[0]),std::abs(a[1])});
+                edgeBound=std::max(edgeBound,std::abs(a[0]-b[0])+std::abs(a[1]-b[1]));
+            }
+            const auto roundoff=8.*std::numeric_limits<float>::epsilon()*scaleBound*edgeBound;
+            const auto constrain=[&](const std::array<unsigned,4>& index,double s,double t) {
                 const double weight[]{(1.-s)*(1.-t),s*(1.-t),(1.-s)*t,s*t};
                 XY p[3]{};
                 for (unsigned j=0;j<4;++j) if (weight[j]>0.)
                     for (unsigned i=0;i<3;++i) for (unsigned d=0;d<2;++d)
                         p[i][d]+=weight[j]*keys[index[j]][face[i]][d];
+                double movable=1.;
+                for (unsigned j=0;j<4;++j) if (index[j]==neutral) movable-=weight[j];
+                const auto minimum=std::max(.025*std::abs(original),roundoff*movable);
                 const auto deficit=minimum-area(p[0],p[1],p[2]);
-                if (deficit<=minimum*1.e-3) continue;
+                if (deficit<=minimum*1.e-3) return;
                 // At strongly pinned joins a positive minimum can be
                 // infeasible. Back off only corrections introducing a new
                 // reversal, keeping the same gain at every key of a vertex.
                 if (pass>=24) {
-                    if (deficit<minimum) continue;
+                    if (deficit<minimum) return;
                     XY originalPose[3]{};
                     for (unsigned j=0;j<4;++j) if (weight[j]>0.)
                         for (unsigned i=0;i<3;++i) for (unsigned d=0;d<2;++d)
                             originalPose[i][d]+=weight[j]*inherited(index[j],face[i])[d];
-                    if (area(originalPose[0],originalPose[1],originalPose[2])<=0.) continue;
+                    if (area(originalPose[0],originalPose[1],originalPose[2])<=0.) return;
                     for (auto i : face) if (!pinned[i] && retries[i]<3 && !next[i]) {
                         const auto gain=++retries[i]==3 ? 0. : .5;
                         for (unsigned j=0;j<keys.size();++j) if (j!=neutral)
@@ -300,7 +310,7 @@ inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> 
                         next[i]=true;
                         changed=true;
                     }
-                    continue;
+                    return;
                 }
                 XY grad[3]{};
                 double scale=0.,total=0.;
@@ -310,12 +320,35 @@ inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> 
                     scale+=grad[i][0]*grad[i][0]+grad[i][1]*grad[i][1];
                 }
                 for (unsigned j=0;j<4;++j) if (index[j]!=neutral) total+=weight[j]*weight[j];
-                if (scale*total<1.e-12) continue;
+                if (scale*total<1.e-12) return;
                 for (unsigned j=0;j<4;++j) if (index[j]!=neutral && weight[j]>0.)
                     for (unsigned i=0;i<3;++i) for (unsigned d=0;d<2;++d)
                         keys[index[j]][face[i]][d]+=grad[i][d]*(deficit*weight[j]/(scale*total));
                 for (auto i : face) next[i]=true;
                 changed=true;
+            };
+            for (unsigned x=0;x+1<nx;++x) for (unsigned y=0;y+1<ny;++y) {
+                const auto base=x*ny+y;
+                const std::array<unsigned,4> index{base,base+ny,base+1,base+ny+1};
+                // The area is the weighted sum of cross(u_i,v_j) over the
+                // four pairs of corner edges, with weights w_i*w_j. Pair
+                // symmetric terms to bound the entire cell before sampling.
+                XY u[4],v[4];
+                for (unsigned j=0;j<4;++j) {
+                    const auto& key=keys[index[j]];
+                    for (unsigned d=0;d<2;++d) {
+                        u[j][d]=key[face[1]][d]-key[face[0]][d];
+                        v[j][d]=key[face[2]][d]-key[face[0]][d];
+                    }
+                }
+                const auto bound=std::max(.025*std::abs(original),roundoff);
+                bool safe=true;
+                for (unsigned i=0;i<4 && safe;++i) for (unsigned j=0;j<=i;++j)
+                    if (area({},u[i],v[j])+area({},u[j],v[i])<2.*bound) { safe=false; break; }
+                if (safe) continue;
+                constexpr unsigned steps=16;
+                for (unsigned i=0;i<=steps;++i) for (unsigned j=0;j<=steps;++j)
+                    constrain(index,double(i)/steps,double(j)/steps);
             }
         }
         if (!changed) break;

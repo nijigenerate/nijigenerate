@@ -1,5 +1,6 @@
 #include "detail/worker_snapshot.hpp"
 #include "detail/outline_curves.hpp"
+#include "fitted_shell.hpp"
 #include <chrono>
 #include "detail/native_stage.hpp"
 #include "detail/rig_bones.hpp"
@@ -100,8 +101,6 @@ public:
         return std::isfinite(depth) ? depth : missing;
     }
 
-    double projectedSpan() const { return distance(low_,high_); }
-
 private:
     static constexpr int side=48;
     struct Triangle {
@@ -117,70 +116,23 @@ private:
     }
 };
 
-struct SkirtRim {
-    const fit3d::FittedMesh& mesh;
-    std::vector<XYZ> points;
-    const Matrix rigToArtwork;
-    std::vector<XY> rowBounds;
-
-    SkirtRim(const fit3d::FittedMesh& mesh, const std::vector<XYZ>& vertices, Matrix transform)
-        : mesh(mesh), points(vertices), rigToArtwork(transform) {
-        const auto& mask = *mesh.mask;
-        rowBounds.resize(mask.image.height,{missing,missing});
-        for (std::size_t y=0; y<rowBounds.size(); ++y) {
-            const auto row = mask.box[1]+double(y)+.5;
-            for (auto x=mask.box[0]; x<mask.box[2]; ++x) {
-                const auto column = x+.5;
-                if (!mask.contains({column,row})) continue;
-                auto& bounds = rowBounds[y];
-                if (!std::isfinite(bounds[0])) bounds[0] = column;
-                bounds[1] = column;
-            }
-        }
-    }
-
-    bool containsEdge(XY position, XY normal, double pixelStep) const {
-        const auto p = toPlane(rigToArtwork,position);
-        const auto n = add(toPlane(rigToArtwork,add(position,normal)),p,-1.);
-        if (std::abs(n[0])<std::abs(n[1])) return false;
-        const auto row = std::floor(p[1]-mesh.mask->box[1]);
-        if (row<0 || row>=rowBounds.size()) return false;
-        const auto bound = rowBounds[static_cast<std::size_t>(row)][n[0]>0.];
-        const auto step = distance(toPlane(rigToArtwork,add(position,normal,pixelStep)),p);
-        return std::abs(p[0]-bound)<=std::max(1.,2.*step);
-    }
-
-    std::vector<XYZ> crossSection(double y) const {
-        std::vector<XYZ> samples;
-        for (const auto& face : mesh.faces) for (std::size_t side=0; side<face.size(); ++side) {
-            const auto a = face[side], b = face[(side+1)%face.size()];
-            const auto p = points[a], q = points[b];
-            if ((p[1]<y)==(q[1]<y)) continue;
-            const auto t = (y-p[1])/(q[1]-p[1]);
-            samples.push_back({std::lerp(p[0],q[0],t),y,std::lerp(p[2],q[2],t)});
-        }
-        return samples;
-    }
-};
-
 struct Surface {
     std::string_view name, zone;
+    std::size_t sheet;
     std::string garmentRole, side;
     bool neck;
     std::set<std::string> parts, frontParts, backParts, paintedChest;
     bool rearFacing;
     bool conformsToTrunk;
-    std::optional<SkirtRim> skirt;
     FittedDepthChart chart;
-    Surface(const fit3d::FittedMesh& mesh, const Json& metadata, std::vector<XYZ> points, Matrix rigToArtwork)
-        : name(mesh.name), zone(mesh.zone),
+    outline::SideCuts cuts;
+    Surface(const fit3d::FittedMesh& mesh, const Json& metadata, std::vector<XYZ> points, std::size_t index)
+        : name(mesh.name), zone(mesh.zone), sheet(index),
           garmentRole(stringGet(metadata,"garment_role","")), side(stringGet(metadata,"model_side","")),
           neck(metadata.sourceObjectRef().if_contains("head_section_center") != nullptr),
           rearFacing(stringGet(metadata,"outward","")=="rear"),
           conformsToTrunk(get(metadata,"conforms_to_trunk",false).as_bool()),
-          skirt(mesh.mask && get(metadata,"circumferential_skirt",false).as_bool() ?
-              std::optional<SkirtRim>(std::in_place,mesh,points,rigToArtwork) : std::nullopt),
-          chart(points,mesh.faces) {
+          chart(points,mesh.faces),cuts(std::move(points),mesh.faces) {
         for (const auto& mask : {mesh.mask,mesh.frontMask,mesh.reverseMask})
             if (mask) for (const auto& name : mask->names) parts.insert(fit3d::detail::artworkKey(name));
         for (const auto& layer : get(metadata,"painted_chest_layers",Array{}).sourceArrayValue()) {
@@ -371,10 +323,10 @@ std::shared_ptr<DrawNode> gridNode(PuppetRef puppet, std::uint32_t id) {
     return grid;
 }
 
-// Keep both 3D faces of each inward section of the painted outline. The
-// neutral anchor lies on the visible fitting surface just inside the edge.
+// Only the front artwork can borrow the newly visible part of its own side.
 Json contourSections(const Carrier& carrier, Matrix partFrame,
         const std::map<std::uint32_t,Json>& materials,Task task) {
+    if (carrier.rear) return Array{};
     const auto size = ngRigNumbers(indexNative(carrier.material,"texture_size"));
     if (size[0]<=1. || size[1]<=1.) return Array{};
     const auto outline = observation::ngRigAlphaContour(carrier.material,task);
@@ -409,59 +361,24 @@ Json contourSections(const Carrier& carrier, Matrix partFrame,
     const auto radius=std::max(rigPixel*2.,band);
     const auto stride=std::max(rigPixel,radius/8.);
     for (const auto& [edge,normal] : outline::curves(pixels,rigPixel,stride)) {
+        if (normal[0]==0.) continue;
         const Surface* surface=nullptr;
         for (const auto step : {std::min(rigPixel*2.,radius/3.),radius/3.,radius/2.}) {
             if ((surface=carrier.surface(add(edge,normal,-step)))) break;
         }
-        std::vector<XYZ> samples;
-        // The skirt's outside edge can migrate around the garment when it
-        // turns. A panel's own alpha only determines who draws that edge.
-        for (const auto* candidate : carrier.painted) {
-            if (!candidate->skirt || !candidate->skirt->containsEdge(edge,normal,pixel)) continue;
-            samples = candidate->skirt->crossSection(edge[1]);
-            if (!samples.empty()) { surface=candidate; break; }
-        }
+        if (!surface) continue;
         const auto tolerance=std::max(3.*rigPixel,radius*.16);
-        if (surface && samples.empty() && std::isfinite(surface->depth(add(edge,normal,tolerance),carrier.rear)))
-            continue;
-        Array pairs;
-        const bool transverse = !samples.empty();
-        if (transverse) {
-            const auto [leftmost,rightmost]=std::ranges::minmax_element(samples,{},[](XYZ p) { return p[0]; });
-            const auto exterior = normal[0]<0. ? (*leftmost)[0] : (*rightmost)[0];
-            // An artwork row can end at a fold before reaching the shell side.
-            if (std::abs(edge[0]-exterior)>tolerance) continue;
-        }
-        if (surface && samples.empty()) {
-            // The support point on a round sleeve can be well inside the
-            // neutral outline. Follow the continuous section beyond the
-            // deformation band, which only controls how the result fades.
-            const auto span=surface->chart.projectedSpan();
-            const auto pitch=std::max(rigPixel,span/160.);
-            bool entered=false;
-            for (auto step=-rigPixel;step<=span;step+=pitch) {
-                const auto q=add(edge,normal,-step);
-                const auto visible=carrier.depth(*surface,q,carrier.rear);
-                const auto opposite=carrier.depth(*surface,q,!carrier.rear);
-                if (!std::isfinite(visible) || !std::isfinite(opposite)) {
-                    if (entered || step>radius) break;
-                    continue;
-                }
-                entered=true;
-                pairs.append(array({q[0],q[1],opposite,visible}));
-            }
-        } else if (surface) {
-            for (const auto& q : samples) {
-                const auto visible=surface ? surface->depth(xy(q),carrier.rear) : missing;
-                if (std::isfinite(visible)) pairs.append(array({q[0],q[1],q[2],visible}));
-            }
-        }
-        if (pairs.empty()) continue;
+        const auto path=surface->cuts.trace(edge,normal[0],tolerance);
+        if (path.empty()) continue;
+        Array samples;
+        for (const auto& v : path) samples.append(array({v[0],v[1],v[2]}));
         Json section = Object{};
         assignNative(section,"radius",radius);
         assignNative(section,"spacing",stride);
+        assignNative(section,"pixel",rigPixel);
+        assignNative(section,"sheet",surface->sheet);
         assignNative(section,"plane",array({edge[0],edge[1],normal[0],normal[1]}));
-        assignNative(section,"paired_depth_samples",pairs);
+        assignNative(section,"side_path",samples);
         sections.append(section);
     }
     return sections;
@@ -2311,7 +2228,6 @@ Json applyFittedBodyDepth(Json state, Json program, Task task, RigTargets& assoc
         const auto puppet = project::incActivePuppet();
         worldToRig = inverse(puppet->findNodeById(uuid(indexNative(state,"rigRoot")))->transform().matrix());
     });
-    const auto rigToArtwork = inverse(worldToRig);
     std::optional<XYZ> neckContact;
     Array attachmentSurfaces;
     for (const auto& mesh : fitted.meshes) {
@@ -2335,7 +2251,7 @@ Json applyFittedBodyDepth(Json state, Json program, Task task, RigTargets& assoc
             const auto center=ngRigNumbers(get(metadata,"head_section_center",Array{}));
             if (center.size()==3) neckContact=XYZ{center[0],center[1],center[2]};
         }
-        surfaces.emplace_back(mesh,metadata,std::move(points),rigToArtwork);
+        surfaces.emplace_back(mesh,metadata,std::move(points),surfaces.size());
     }
 
     std::map<std::uint32_t,Json> materials;
@@ -2492,6 +2408,7 @@ Json applyFittedBodyDepth(Json state, Json program, Task task, RigTargets& assoc
     std::map<std::uint32_t,std::uint32_t> trunkByGrid;
     std::set<std::uint32_t> trunkContacts;
     std::map<std::uint32_t,Json> sectionsByPart;
+    std::map<std::uint32_t,Array> sheetsByPart;
     for (const auto& [id,field] : fields) for (const auto& carrier : field.carriers) {
         ngRigCheckpoint(task);
         const auto part=uuid(indexNative(carrier.target,"part"));
@@ -2510,6 +2427,10 @@ Json applyFittedBodyDepth(Json state, Json program, Task task, RigTargets& assoc
             carrier.material.sourceObjectRef().if_contains("alpha_runs_32") ?
             contourSections(carrier,puppetToRig,materials,task) : Json(Array{});
         sectionsByPart.emplace(part,sections);
+        if (!carrier.rear) {
+            const auto& sheets=carrier.painted.empty() ? carrier.anatomy : carrier.painted;
+            for (const auto* surface : sheets) sheetsByPart[part].append(surface->sheet);
+        }
     }
     std::set<std::uint32_t> gridsWithContours;
     for (const auto& [part,sections] : sectionsByPart)
@@ -2526,6 +2447,7 @@ Json applyFittedBodyDepth(Json state, Json program, Task task, RigTargets& assoc
         assignNative(contour,"grid",grid);
         assignNative(contour,"part",part);
         assignNative(contour,"sections",sections);
+        assignNative(contour,"sheets",sheetsByPart[part]);
         if (followsTrunk) assignNative(contour,"contact_surface",trunk->second);
         outlines.append(contour);
     }
@@ -3082,6 +3004,7 @@ Json applyFittedBodyContours(Json state, Task task) {
             bool dynamic;
             std::vector<double> shoulderDistances;
             double shoulderSpan{};
+            std::vector<std::size_t> sheets;
         };
         std::map<std::uint32_t,std::set<std::uint32_t>> shoulderPartners;
         for (const auto& pair : get(state,"shoulder_pairs",Array{}).sourceArrayValue()) {
@@ -3138,10 +3061,12 @@ Json applyFittedBodyContours(Json state, Task task) {
                         section.weights={weight[0],weight[1],weight[2]};
                     }
                 }
-                for (const auto& sample : indexNative(record,"paired_depth_samples").sourceArrayValue()) {
+                const auto path=get(record,"side_path",Array{}).sourceArrayValue();
+                if (path.empty()) continue;
+                section.sheet=ngRigUnsigned(indexNative(record,"sheet"));
+                for (const auto& sample : path) {
                     const auto v = ngRigNumbers(sample);
                     samples.push_back({v[0],v[1],v[2]});
-                    samples.push_back({v[0],v[1],v[3]});
                 }
                 section.sampleEnd=samples.size();
             }
@@ -3155,7 +3080,9 @@ Json applyFittedBodyContours(Json state, Task task) {
             auto& depthBinding=root->bindings[static_cast<std::size_t>(bindingIndex)];
             const auto source=depthBinding.sourceSetting(depthBinding.sourceBoneUuids[0]);
             auto& input=parts.emplace_back(PartContour{
-                part,grid,std::move(restMesh),std::move(faces),std::move(pinned),dynamicGrid,{}});
+                part,grid,std::move(restMesh),std::move(faces),std::move(pinned),dynamicGrid,{},0.,{}});
+            for (const auto& sheet : get(contour,"sheets",Array{}).sourceArrayValue())
+                input.sheets.push_back(ngRigUnsigned(sheet));
             if (const auto partners=shoulderPartners.find(id);partners!=shoulderPartners.end()) {
                 std::vector<XY> anchors;
                 std::vector<bool> shoulder(rest.size());
@@ -3179,6 +3106,7 @@ Json applyFittedBodyContours(Json state, Task task) {
             }
             if (samples.empty()) continue;
             const auto spacing=ngRigNumber(indexNative(sections[0],"spacing"));
+            const auto pixel=ngRigNumber(indexNative(sections[0],"pixel"));
             for (unsigned x=0;x<nx;++x) for (unsigned y=0;y<ny;++y) {
                     const compat::Vec2u key{x,y};
                     if (x==neutral.x && y==neutral.y) continue;
@@ -3193,7 +3121,7 @@ Json applyFittedBodyContours(Json state, Task task) {
                     const auto projected=projectContourSamples(packet->second,samples,
                         gridFrames.at(grid)[x*ny+y],source.depthScale,source.depthOffset*packet->second.worldScale,task);
                     const auto& pose=poses[x*ny+y];
-                    motions[{grid,Key{x,y}}].merge(outline::project(local,projected,spacing,rest,pose.points));
+                    motions[{grid,Key{x,y}}].merge(outline::project(local,projected,spacing,pixel,rest,pose.points));
             }
         }
         // The silhouette-bearing panels of one shell sample the same
@@ -3209,17 +3137,17 @@ Json applyFittedBodyContours(Json state, Task task) {
             context->parameters({parameter});
             context->hasExplicitKeyPoint(true);
             std::size_t changed=0;
+            std::vector<std::vector<XY>> projectedKeys(poses.size());
+            bool hasContour=false;
             for (unsigned x=0;x<nx;++x) for (unsigned y=0;y<ny;++y) {
-                    const compat::Vec2u key{x,y};
+                const auto& pose=poses[x*ny+y];
+                auto& targets=projectedKeys[x*ny+y];
+                targets=pose.points;
                 if (x==neutral.x && y==neutral.y) continue;
-                    const auto sample=motions.find({input.grid,Key{x,y}});
-                    const auto& pose=poses[x*ny+y];
-                    const auto rigToPart=input.dynamic ? neutralPose.rigToPart : pose.rigToPart;
-                    const auto origin=toPlane(rigToPart,{});
-                auto targets=pose.points;
+                const auto sample=motions.find({input.grid,Key{x,y}});
                 if (sample!=motions.end()) for (std::size_t i=0;i<targets.size();++i) {
                     if (input.pinned[i]) continue;
-                    const auto offset=sample->second.offset(neutralPose.points[i],pose.points[i]);
+                    const auto offset=sample->second.offset(neutralPose.points[i],input.sheets);
                     double gain=1.;
                     if (!input.shoulderDistances.empty()) {
                         // The paired vertices retain their exact weld. Taper the
@@ -3228,15 +3156,31 @@ Json applyFittedBodyContours(Json state, Task task) {
                         gain=jointFade(input.shoulderDistances[i]/width);
                     }
                     targets[i]=add(targets[i],offset,gain);
+                    hasContour|=targets[i]!=pose.points[i];
                 }
                 repairProjectedPart(neutralPose.points,input.faces,input.pinned,targets);
+            }
+            // A static grid interpolates the inherited and residual offsets
+            // together. Valid keys can still fold between neighboring poses.
+            if (hasContour && !input.dynamic) {
+                shell::protectInterpolation(neutralPose.points,input.faces,input.pinned,
+                    unsigned(nx),unsigned(ny),unsigned(neutral.x*ny+neutral.y),projectedKeys,
+                    [&](unsigned key,std::size_t vertex) { return poses[key].points[vertex]; });
+            }
+            for (unsigned x=0;x<nx;++x) for (unsigned y=0;y<ny;++y) {
+                    if (x==neutral.x && y==neutral.y) continue;
+                    const compat::Vec2u key{x,y};
+                    const auto& pose=poses[x*ny+y];
+                    const auto& targets=projectedKeys[x*ny+y];
+                    const auto rigToPart=input.dynamic ? neutralPose.rigToPart : pose.rigToPart;
+                    const auto origin=toPlane(rigToPart,{});
                     std::vector<XY> fitted(input.local.size());
                     for (std::size_t i=0;i<fitted.size();++i) {
                         if (input.pinned[i]) continue;
                         const auto point=neutralPose.points[i];
                         const auto current=pose.points[i];
-                    const auto target=targets[i];
-                    if (target==current) continue;
+                        const auto target=targets[i];
+                        if (target==current) continue;
                         const auto delta=controls_detail::projectedContourResidual(
                             {point[0],point[1]},{current[0],current[1]},{target[0],target[1]},input.dynamic,
                             [&](contracts::Point2 p) {

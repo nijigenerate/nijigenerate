@@ -3,8 +3,7 @@
 #include "../../fit3d/fit.hpp"
 #include <algorithm>
 #include <cmath>
-#include <iterator>
-#include <limits>
+#include <optional>
 #include <map>
 #include <span>
 #include <tuple>
@@ -90,128 +89,105 @@ inline std::vector<Knot> curves(std::span<const Pixel> pixels,double pixel,doubl
     return result;
 }
 
-// A paired section has one degree of freedom. Lateral exposure must not
-// change the hem height, even when the painted edge is a diagonal staircase.
-struct Motion {
-    XY edge;
-    double delta,radius;
-};
-
-struct Field {
-    std::vector<Motion> samples;
-    double low=std::numeric_limits<double>::infinity(),high=-std::numeric_limits<double>::infinity();
-
-    void include(double value) {
-        low=std::min(low,value);
-        high=std::max(high,value);
-    }
-
-    void append(XY edge,double sign,double radius,double grow) {
-        grow=std::max(0.,grow);
-        samples.push_back({edge,sign*grow,std::max(radius,2.*grow)});
-    }
-
-    void merge(const Field& other) {
-        low=std::min(low,other.low);
-        high=std::max(high,other.high);
-        samples.insert(samples.end(),other.samples.begin(),other.samples.end());
-    }
-
-    double offset(XY point,double posed) const {
-        double sum=0.,total=0.,coverage=0.,coverageWeight=0.;
-        for (const auto& sample : samples) {
-            const auto x=point[0]-sample.edge[0],y=point[1]-sample.edge[1];
-            const auto taper=1.-(x*x+y*y)/(sample.radius*sample.radius);
-            if (taper<=0.) continue;
-            const auto weight=taper*taper*taper*taper;
-            sum+=sample.delta*weight;
-            total+=weight;
-            coverageWeight+=weight*weight;
-            coverage+=weight*weight*taper*taper;
-        }
-        if (!(coverageWeight>0.)) return 0.;
-        // The falloff can carry a large offset from a neighboring section.
-        // Never extend that vertex past the projected support of the sheet.
-        const auto delta=(sum/total)*(coverage/coverageWeight);
-        return std::clamp(delta,std::min(0.,low-posed),std::max(0.,high-posed));
-    }
-};
-
-struct Rim {
-    Field x,y;
-
-    void merge(const Rim& other) {
-        x.merge(other.x);
-        y.merge(other.y);
-    }
-
-    XY offset(XY point,XY posed) const {
-        return {x.offset(point,posed[0]),y.offset(point,posed[1])};
-    }
-};
-
-// Pitch moves the upper and lower boundaries of the rear sheet. A side
-// section may only extend where the projected sheet reaches its posed row.
-class ProjectedRows {
-    struct Row {
-        double left=std::numeric_limits<double>::infinity(),right=-std::numeric_limits<double>::infinity();
-        void include(double x) { left=std::min(left,x); right=std::max(right,x); }
-        double support(double sign) const { return sign>0. ? right : -left; }
+// Trace the material at a horizontal cut, starting on the visible sheet.
+// Two crossings are adjacent only when they belong to the same mesh edge.
+// Equal screen coordinates on different sheets never establish a connection.
+class SideCuts {
+    using XYZ=fit3d::XYZ;
+    using Edge=std::array<std::uint32_t,2>;
+    struct Link {
+        Edge end;
+        XYZ witness;
+        bool lateral;
     };
-    std::map<long,Row> rows;
-    std::map<long,std::array<Row,2>> columns;
-    double origin,left,step;
-    double first=std::numeric_limits<double>::infinity(),last=-std::numeric_limits<double>::infinity();
+    struct Crossing {
+        XYZ point{};
+        std::vector<Link> links;
+    };
+    std::vector<XYZ> points;
+    std::span<const fit3d::Triangle> faces;
+    static constexpr int bins=64;
+    std::array<std::vector<std::size_t>,bins> rows;
+    double top{},height{};
+    int bin(double y) const {
+        return std::clamp(int((y-top)*bins/height),0,bins-1);
+    }
+
 public:
-    ProjectedRows(std::span<const XY> pairs,double spacing,Rim& rim) : origin(0.),left(0.),step(spacing) {
-        if (pairs.empty() || !(step>0.)) return;
-        origin=pairs.front()[1];
-        left=pairs.front()[0];
-        for (const auto p : pairs) {
-            origin=std::min(origin,p[1]);
-            left=std::min(left,p[0]);
+    SideCuts(std::vector<XYZ> vertices,std::span<const fit3d::Triangle> triangles)
+        : points(std::move(vertices)),faces(triangles) {
+        if (points.empty()) return;
+        const auto [a,b]=std::ranges::minmax_element(points,{},[](XYZ p){return p[1];});
+        top=(*a)[1];
+        height=(*b)[1]-top;
+        if (!(height>0.)) return;
+        for (std::size_t i=0;i<faces.size();++i) {
+            const auto& t=faces[i];
+            const auto lo=std::min({points[t[0]][1],points[t[1]][1],points[t[2]][1]});
+            const auto hi=std::max({points[t[0]][1],points[t[1]][1],points[t[2]][1]});
+            for (auto j=bin(lo);j<=bin(hi);++j) rows[j].push_back(i);
         }
-        for (std::size_t i=0;i<pairs.size();++i) {
-            const auto p=pairs[i];
-            rim.x.include(p[0]);
-            rim.y.include(p[1]);
-            rows[std::lround((p[1]-origin)/step)].include(p[0]);
-            columns[std::lround((p[0]-left)/step)][i%2].include(p[1]);
-            if (i%2==0) {
-                first=std::min(first,p[1]);
-                last=std::max(last,p[1]);
+    }
+
+    // The first triple is the incoming front triangle. Subsequent triples
+    // follow its far-side neighbours, truncated at a fold or an opening.
+    std::vector<XYZ> trace(XY edge,double sign,double tolerance) const {
+        if (!(height>0.) || !sign || edge[1]<top || edge[1]>=top+height) return {};
+        // Use a consistent open end at a vertex lying exactly on the cut.
+        const auto y=edge[1]+height*1.e-8;
+        std::map<Edge,Crossing> cut;
+        for (const auto index : rows[bin(y)]) {
+            const auto& t=faces[index];
+            Edge ends[2];
+            unsigned count=0;
+            for (unsigned j=0;j<3;++j) {
+                auto a=t[j],b=t[(j+1)%3];
+                if ((points[a][1]>y)==(points[b][1]>y)) continue;
+                if (a>b) std::swap(a,b);
+                const auto u=(y-points[a][1])/(points[b][1]-points[a][1]);
+                ends[count++]={a,b};
+                cut[Edge{a,b}].point={std::lerp(points[a][0],points[b][0],u),y,
+                    std::lerp(points[a][2],points[b][2],u)};
             }
+            if (count!=2) continue;
+            const auto a=points[t[0]],b=points[t[1]],c=points[t[2]];
+            const auto nx=(b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1]);
+            const auto ny=(b[2]-a[2])*(c[0]-a[0])-(b[0]-a[0])*(c[2]-a[2]);
+            const auto witness=*std::ranges::max_element(t,{},[&](auto v){return points[v][1];});
+            // A hem cap can connect the outer cloth to its lining. Do not
+            // follow such a downward/upward-facing edge into the interior.
+            const bool lateral=std::abs(nx)>std::abs(ny);
+            for (unsigned j=0;j<2;++j)
+                cut.at(ends[j]).links.push_back({ends[1-j],points[witness],lateral});
         }
-    }
-
-    double exposure(XY posed,double sign,double grow) const {
-        if (grow<=0. || rows.empty()) return 0.;
-        const auto outside=std::max({0.,first-posed[1],posed[1]-last});
-        if (outside>=2.*step) return 0.;
-        const auto t=(posed[1]-origin)/step;
-        const auto b=rows.lower_bound(long(std::ceil(t)));
-        const auto a=b==rows.begin() ? b : std::prev(b);
-        const auto right=b==rows.end() ? a : b;
-        if (right->first-a->first>2 && std::min(t-a->first,right->first-t)>1.) return 0.;
-        const auto u=a==right ? 0. : std::clamp((t-a->first)/(right->first-a->first),0.,1.);
-        const auto support=std::lerp(a->second.support(sign),right->second.support(sign),u);
-        // Allow one sampling interval at the boundary of a quantized row.
-        const auto gap=std::max(0.,support-sign*posed[0]+step);
-        return std::min(grow,gap)*(1.-outside/(2.*step));
-    }
-
-    double revealed(XY point,double sign,double applied) const {
-        const auto t=(point[0]-left)/step;
-        const auto a=columns.find(long(std::floor(t))),b=columns.find(long(std::ceil(t)));
-        if (a==columns.end() || b==columns.end()) return 0.;
-        const auto at=[&](unsigned side) {
-            const auto u=a->second[side].support(sign),v=b->second[side].support(sign);
-            if (!std::isfinite(u) || !std::isfinite(v)) return -std::numeric_limits<double>::infinity();
-            return std::lerp(u,v,t-a->first);
+        if (cut.empty()) return {};
+        const auto start=std::ranges::max_element(cut,{},[&](const auto& entry) {
+            const auto& p=entry.second.point;
+            return std::pair{sign*p[0],p[2]};
+        });
+        const auto& rim=start->second;
+        if (rim.links.size()!=2 || std::abs(edge[0]-rim.point[0])>tolerance) return {};
+        auto near=rim.links[0],far=rim.links[1];
+        const auto slope=[&](const Link& link) {
+            const auto& p=cut.at(link.end).point;
+            return (p[2]-rim.point[2])/std::max(1.e-12,std::abs(p[0]-rim.point[0]));
         };
-        const auto back=at(0),front=at(1);
-        if (!std::isfinite(back) || !std::isfinite(front)) return 0.;
-        return std::max(0.,std::min(back-front-applied,back-sign*point[1]));
+        if (slope(near)<slope(far)) std::swap(near,far);
+        if (slope(near)<=slope(far) || !near.lateral) return {};
+        std::vector<XYZ> path{cut.at(near.end).point,rim.point,near.witness};
+        auto from=start->first;
+        while (far.lateral && far.end!=start->first && path.size()/3<=cut.size()) {
+            const auto& next=cut.at(far.end);
+            const auto& current=cut.at(from).point;
+            if (sign*(next.point[0]-current[0])>1.e-8 || next.point[2]>=current[2]) break;
+            path.insert(path.end(),{current,next.point,far.witness});
+            if (next.links.size()!=2) break;
+            const auto link=next.links[next.links[0].end==from ? 1 : 0];
+            from=far.end;
+            far=link;
+        }
+        if (path.size()<6) return {};
+        return path;
     }
 };
 
@@ -221,6 +197,7 @@ struct Section {
     std::size_t firstSample{},sampleEnd{};
     std::optional<std::array<std::size_t,3>> triangle;
     std::array<double,3> weights{};
+    std::size_t sheet{};
 
     XY inherited(std::span<const XY> rest,std::span<const XY> posed) const {
         XY point=edge;
@@ -233,82 +210,72 @@ struct Section {
     }
 };
 
-// A turn can expose the back through a notch without any vertical motion
-// of its material. Fit one fraction of the notch depth to the newly visible
-// strip. Both slopes retain their proportions and the endpoints stay fixed.
-struct HemPoint {
-    std::size_t index;
-    double x,height,exposed,depth{};
-};
-
-inline void coverNotches(std::span<HemPoint> curve,double sign,double spacing,Field& field) {
-    while (!curve.empty()) {
-        std::size_t end=1;
-        while (end<curve.size() && curve[end].x-curve[end-1].x<=1.5*spacing) ++end;
-        const auto run=curve.first(end);
-        curve=curve.subspan(end);
-        double peak=run.front().height;
-        for (auto& p : run) {
-            peak=std::max(peak,p.height);
-            p.depth=peak-p.height;
-        }
-        peak=run.back().height;
-        for (auto i=end;i>0;--i) {
-            auto& p=run[i-1];
-            peak=std::max(peak,p.height);
-            p.depth=std::min(p.depth,peak-p.height);
-        }
-        for (std::size_t i=0;i<end;) {
-            if (run[i].depth<=0.) { ++i; continue; }
-            const auto start=i;
-            double sum=0.,weight=0.;
-            for (;i<end && run[i].depth>0.;++i) {
-                const auto& p=run[i];
-                sum+=p.depth*std::min(p.exposed,p.depth);
-                weight+=p.depth*p.depth;
-            }
-            if (weight>0.) for (auto j=start;j<i;++j)
-                field.samples[run[j].index].delta+=sign*run[j].depth*(sum/weight);
-        }
+// Evaluate only the connected, newly front-facing strip up to the first
+// apparent contour. Every witness is on the positive Y side of the cut.
+inline double exposure(std::span<const XY> path,double sign,XY inherited,double pixel) {
+    if (path.size()<6 || path.size()%3 || !sign || !(pixel>0.)) return 0.;
+    const auto facing=[&](std::size_t i) {
+        const auto a=path[i],b=path[i+1],w=path[i+2];
+        return sign*((b[0]-a[0])*(w[1]-a[1])-(b[1]-a[1])*(w[0]-a[0]))>0.;
+    };
+    if (!facing(0)) return 0.;
+    const double start=sign*path[1][0];
+    double end=start;
+    for (std::size_t j=3;j<path.size();j+=3) {
+        const auto x=sign*path[j+1][0];
+        if (!facing(j) || x<=end) break;
+        end=x;
     }
+    // Do not turn a subpixel change of facing into a jump across an
+    // existing mismatch between the painted outline and the fitted surface.
+    const auto visible=std::min(1.,(end-start)/pixel);
+    return visible*std::max(0.,end-sign*inherited[0]);
 }
 
-inline Rim project(std::span<const Section> sections,std::span<const XY> projected,double spacing,
+struct Motion {
+    XY edge;
+    double delta,radius,spacing;
+    std::size_t sheet;
+};
+
+struct Rim {
+    std::vector<Motion> samples;
+    void merge(const Rim& other) {
+        samples.insert(samples.end(),other.samples.begin(),other.samples.end());
+    }
+    XY offset(XY point,std::span<const std::size_t> sheets) const {
+        double sum=0.,weight=0.;
+        for (const auto& s : samples) {
+            if (std::ranges::find(sheets,s.sheet)==sheets.end()) continue;
+            const auto dx=(point[0]-s.edge[0])/s.radius;
+            const auto dy=(point[1]-s.edge[1])/(4.*s.spacing);
+            if (std::abs(dx)>=1. || std::abs(dy)>=1.) continue;
+            // Smooth along the side without extending the inward support.
+            // The inward band is independent of the magnitude of the offset.
+            const auto w=(1.-dy*dy)*(1.-dy*dy);
+            const auto fade=1.-dx*dx;
+            sum+=w*fade*fade*s.delta;
+            weight+=w;
+        }
+        return {sum/std::max(1.,weight),0.};
+    }
+};
+
+inline Rim project(std::span<const Section> sections,std::span<const XY> projected,double spacing,double pixel,
         std::span<const XY> rest,std::span<const XY> posed) {
     Rim result;
-    const ProjectedRows rows(projected,spacing,result);
-    // Resolve the hem first. Each side then follows the height of its
-    // corresponding point on the projected curve.
-    for (const auto axis : {1u,0u}) for (const auto& s : sections) {
-        const auto sign=s.normal[axis];
-        if (!s.triangle || sign==0. || s.firstSample==s.sampleEnd) continue;
-        double front=-std::numeric_limits<double>::infinity(),back=front;
-        for (auto j=s.firstSample;j<s.sampleEnd;j+=2) {
-            back=std::max(back,sign*projected[j][axis]);
-            front=std::max(front,sign*projected[j+1][axis]);
-        }
-        if (axis==1) {
-            result.y.append(s.edge,sign,s.radius,back-front);
-            continue;
-        }
-        auto point=s.inherited(rest,posed);
-        point[1]+=result.y.offset(s.edge,point[1]);
-        result.x.append(s.edge,sign,s.radius,rows.exposure(point,sign,back-front));
-    }
-    std::array<std::vector<HemPoint>,2> hems;
-    std::size_t index=0;
     for (const auto& s : sections) {
-        const auto sign=s.normal[1];
-        if (!s.triangle || sign==0. || s.firstSample==s.sampleEnd) continue;
-        auto point=s.inherited(rest,posed);
-        const auto delta=result.offset(s.edge,point);
-        point[0]+=delta[0];
-        point[1]+=delta[1];
-        const auto exposed=rows.revealed(point,sign,std::max(0.,sign*delta[1]));
-        hems[sign>0.].push_back({index++,s.edge[0],sign*s.edge[1],exposed});
+        const double sign=s.normal[0];
+        if (!s.triangle || !sign || !(spacing>0.) || !(s.radius>0.) ||
+            s.sampleEnd>projected.size() || s.firstSample>=s.sampleEnd || s.sampleEnd-s.firstSample<6) continue;
+        const auto path=projected.subspan(s.firstSample,s.sampleEnd-s.firstSample);
+        const auto point=s.inherited(rest,posed);
+        if (std::abs(point[1]-path[1][1])>=s.radius) continue;
+        const auto grow=exposure(path,sign,point,pixel);
+        // Keep the extension smaller than the band that can absorb it.
+        if (grow>0.)
+            result.samples.push_back({s.edge,sign*std::min(grow,.5*s.radius),s.radius,spacing,s.sheet});
     }
-    coverNotches(hems[0],-1.,spacing,result.y);
-    coverNotches(hems[1],1.,spacing,result.y);
     return result;
 }
 

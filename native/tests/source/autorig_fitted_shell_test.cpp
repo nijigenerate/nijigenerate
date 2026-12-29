@@ -60,35 +60,11 @@ static bool checkOutlineCurves() {
     for (auto& p : pixels) { p.position[0]+=4.5; p.position[1]-=2.25; }
     const auto second=outline::curves(pixels,1.,3.);
     if (first.empty() || first.size()!=second.size()) return false;
-    outline::Rim rim;
     for (std::size_t i=0;i<first.size();++i) {
         const auto& [p,n]=first[i];
         if (second[i].normal!=n || std::abs(second[i].point[0]-p[0]-4.5)>1.e-9 ||
             std::abs(second[i].point[1]-p[1]+2.25)>1.e-9) return false;
-        if (n[1]>0.) rim.y.append(p,1.,7.,4.);
-        if (n[0]>0.) rim.x.append(p,1.,7.,12.);
     }
-    const std::array<XY,4> pairs{{{25.,0.},{20.,0.},{25.,30.},{20.,35.}}};
-    const outline::ProjectedRows rows(pairs,2.,rim);
-    const auto l=rim.offset({-15.75,22.25},{-15.75,22.25});
-    const auto r=rim.offset({16.25,22.25},{16.25,22.25});
-    if (l[1]<=0. || std::abs(l[1]-r[1])>1.e-9 || r[0]<=0. || r[0]>8.75) return false;
-    if (rows.exposure({20.,35.},1.,10.)!=0. || rows.exposure({20.,0.},1.,10.)>7.) return false;
-    if (rows.exposure({20.,0.},1.,-1.)!=0.) return false;
-    // A back sheet exposed through just one slope must not introduce a
-    // step between the slopes. A gap separates the second, untouched notch.
-    outline::Field field;
-    std::vector<outline::HemPoint> curve;
-    for (const double x : {0.,1.,2.,3.,4.,8.,9.,10.}) {
-        const auto y=x<5. ? std::abs(x-2.) : std::abs(x-9.);
-        curve.push_back({curve.size(),x,y,x==1. ? 1. : 0.});
-        field.append({x,y},1.,2.,0.);
-    }
-    outline::coverNotches(curve,1.,1.,field);
-    const auto& samples=field.samples;
-    if (samples[0].delta!=0. || samples[4].delta!=0. || samples[6].delta!=0.) return false;
-    if (samples[1].delta<=0. || samples[1].delta!=samples[3].delta ||
-        samples[2].delta!=2.*samples[1].delta) return false;
     const std::array<outline::Pixel,3> cut{{{{0.,0.},false},{{1.,0.},false},{{2.,0.},true}}};
     for (const auto& knot : outline::curves(cut,1.,1.))
         if (knot.normal[0]>0.) return false;
@@ -109,33 +85,82 @@ static bool checkOutlineCurves() {
     return true;
 }
 
-static bool checkPairedProjection() {
+static bool checkSideProjection() {
     namespace outline = nijigenerate::autorig::deterministic::native_detail::outline;
-    std::vector<XY> rest{{-1.,0.},{0.,-1.},{1.,0.}};
-    std::vector<outline::Section> sections;
-    std::vector<XY> pairs;
-    for (const auto p : rest) {
-        const auto start=pairs.size();
-        pairs.push_back({p[0],p[1]+2.});
-        pairs.push_back(p);
-        sections.push_back({p,{0.,1.},1.,start,pairs.size(),Face{0,1,2},{0.,1.,0.}});
+    using namespace nijigenerate::autorig::fit3d;
+    // Front, side, then a return fold. The last panel must never be reached
+    // by searching for the largest projected X along the entire section.
+    std::vector<XYZ> vertices;
+    std::vector<Triangle> faces;
+    for (const XY p : std::array<XY,5>{{{0.,5.},{10.,2.},{9.,-2.},{5.,-3.},{0.,-30.}}}) {
+        const auto j=static_cast<std::uint32_t>(vertices.size());
+        vertices.push_back({p[0],-2.,p[1]});
+        vertices.push_back({p[0],2.,p[1]});
+        if (j) {
+            faces.push_back({j-2,j,j-1});
+            faces.push_back({j,j+1,j-1});
+        }
     }
-    const auto rim=outline::project(sections,pairs,1.,rest,rest);
-    const auto left=rim.offset(rest.front(),rest.front());
-    const auto right=rim.offset(rest.back(),rest.back());
-    if (left[0]!=0. || left[1]<=0. || left!=right) return false;
-    // The same translation on both faces has already been inherited.
-    auto moved=rest;
-    for (std::size_t i=0;i<moved.size();++i) moved[i]=pairs[i*2+1]=pairs[i*2];
-    const auto inherited=outline::project(sections,pairs,1.,rest,moved);
-    for (std::size_t i=0;i<moved.size();++i)
-        if (inherited.offset(rest[i],moved[i])!=XY{}) return false;
+    for (const auto sign : {1.,-1.}) {
+        auto points=vertices;
+        for (auto& p : points) p[0]*=sign;
+        const outline::SideCuts cut(points,faces);
+        const auto path=cut.trace({10.*sign,0.},sign,.1);
+        if (path.size()<9 || !cut.trace({0.,0.},sign,.1).empty()) return false;
+        const auto projected=[&](double turn) {
+            std::vector<XY> posed;
+            for (const auto& p : path) posed.push_back({p[0]-turn*sign*p[2],p[1]});
+            return posed;
+        };
+        const auto pose=projected(1.);
+        const XY anchor{8.*sign,0.};
+        if (outline::exposure(projected(0.),sign,anchor,1.)!=0. ||
+            outline::exposure(projected(-1.),sign,anchor,1.)!=0.) return false;
+        if (std::abs(outline::exposure(pose,sign,anchor,1.)-3.)>1.e-6) return false;
+        if (outline::exposure(pose,sign,{12.*sign,0.},1.)!=0.) return false;
+        auto folded=pose;
+        folded[5][1]=-1.;
+        if (outline::exposure(folded,sign,anchor,1.)!=0.) return false;
+        // A detached back sheet at the exact same XYZ is not a continuation.
+        auto detached=points;
+        auto split=faces;
+        detached.push_back(points[2]);
+        detached.push_back(points[3]);
+        for (std::size_t i=2;i<split.size();++i) for (auto& v : split[i])
+            if (v==2 || v==3) v+=8;
+        if (!outline::SideCuts(detached,split).trace({10.*sign,0.},sign,.1).empty()) return false;
+    }
+    // A nearly horizontal return from the hem to the inner lining is not a side.
+    for (std::size_t i=0;i<vertices.size();++i) vertices[i][0]+=4.*vertices[i][1];
+    if (!outline::SideCuts(vertices,faces).trace({10.,0.},1.,.1).empty()) return false;
     return true;
+}
+
+static bool checkSideSupport() {
+    namespace outline = nijigenerate::autorig::deterministic::native_detail::outline;
+    const std::array<std::size_t,1> sheet{7},other{8};
+    const std::vector<XY> rest{{10.,0.},{0.,1.},{0.,-1.}};
+    const std::vector<XY> path{{0.,0.},{10.,0.},{5.,1.},{10.,0.},{14.,0.},{12.,1.}};
+    const outline::Section s{{10.,0.},{1.,0.},8.,0,path.size(),Face{0,1,2},{1.,0.,0.},7};
+    const std::array<outline::Section,1> sections{s};
+    auto rim=outline::project(sections,path,1.,1.,rest,rest);
+    if (rim.offset({10.,0.},sheet)!=XY{4.,0.} || rim.offset({10.,0.},other)!=XY{} ||
+        rim.offset({0.,0.},sheet)!=XY{} || rim.offset({10.,5.},sheet)!=XY{}) return false;
+    auto inherited=rest;
+    inherited[0][0]+=3.;
+    const auto partial=outline::project(sections,path,1.,1.,rest,inherited);
+    if (partial.offset({10.,0.},sheet)!=XY{1.,0.}) return false;
+    inherited[0][0]+=1.;
+    if (!outline::project(sections,path,1.,1.,rest,inherited).samples.empty()) return false;
+    auto hem=sections;
+    hem[0].normal={0.,1.};
+    return outline::project(hem,path,1.,1.,rest,rest).samples.empty();
 }
 
 int main() {
     if (!checkOutlineCurves()) return 12;
-    if (!checkPairedProjection()) return 13;
+    if (!checkSideProjection()) return 13;
+    if (!checkSideSupport()) return 14;
     if (!checkExposure(false) || !checkExposure(true)) return 7;
     // An inset on a shared garment contributes its artwork to the outer
     // sheet. Keep equal, intersecting and non-costume masks independent.
@@ -197,6 +222,28 @@ int main() {
                 std::lerp(keys[2][vertex][d],keys[3][vertex][d],y*.25),x*.25);
         };
         if (at(1,0)*at(2,1)<=at(1,1)*at(2,0)) return 6;
+    }
+    // A positive double area can collapse when the editor stores float positions.
+    const std::vector<XY> thin{{100.,100.},{104.,101.},{108.,102.000004}};
+    keys.assign(4,thin);
+    for (unsigned i=1;i<4;++i) keys[i][2][1]=102.000001;
+    protectInterpolation(thin,faces,pinned,2,2,0,keys,
+        [&](unsigned,std::size_t v) { return thin[v]; });
+    if (keys[0]!=thin) return 7;
+    for (unsigned i=1;i<4;++i) {
+        if (keys[i][0]!=thin[0]) return 8;
+        const auto dx=[&](unsigned v,unsigned d) { return float(keys[i][v][d])-float(keys[i][0][d]); };
+        if (dx(1,0)*dx(2,1)<=dx(1,1)*dx(2,0)) return 9;
+    }
+    // Both quarter-step samples are positive, but the edges cross between them.
+    keys.assign(4,triangle);
+    keys[2]=keys[3]={{0.,0.},{-.7,0.},{0.,-.5}};
+    protectInterpolation(triangle,faces,pinned,2,2,0,keys,
+        [&](unsigned,std::size_t v) { return triangle[v]; });
+    if (keys[0]!=triangle) return 10;
+    for (unsigned i=0;i<=128;++i) {
+        const auto at=[&](unsigned v,unsigned d) { return std::lerp(keys[0][v][d],keys[2][v][d],i/128.); };
+        if (at(1,0)*at(2,1)<=at(1,1)*at(2,0)) return 11;
     }
     std::cout<<"Body outline checks passed\n";
 }

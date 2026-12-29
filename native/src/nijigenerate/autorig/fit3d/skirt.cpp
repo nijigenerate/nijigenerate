@@ -119,7 +119,8 @@ Surface clothShell(std::string name,MaskPtr mask,const Mask& hemMask,std::span<c
     for (const auto inside : {0.,thickness}) for (std::size_t r=0;r<count;++r)
         for (std::size_t i=0;i<corners;++i) {
             const auto c=std::cos(theta[i]),s=std::sin(theta[i]);
-            const auto ripple=1.+.038*t[r]*std::cos(12.*theta[i]);
+            constexpr bool enableRipple=false;
+            const auto ripple=enableRipple ? 1.+.038*t[r]*std::cos(12.*theta[i]) : 1.;
             result.points.push_back({centers[r][0]+(width[r]-inside)*c,
                 centers[r][1]+ease((t[r]-.66)/.34)*(hem[i]-centers.back()[1]),
                 centerDepth[r]+((s>=0.?front[r]:back[r])*ripple-inside)*s});
