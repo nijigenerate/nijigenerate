@@ -270,6 +270,18 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
         bool overridden=overrideRecord&&evidenceObject(*overrideRecord).if_contains("role");
         if(overridden){role=atEvidence(*overrideRecord,"role").as_string();bool valid=false;for(auto rule:atEvidence(specification,"rules").sourceArrayValue())if(atEvidence(rule,"id").as_string().view()==role.view())valid=true;enforceEvidenceLazy(valid,[&]{return "Unknown material role override: "+std::string(role.view());},308);}
         bool active=atEvidence(original,"active").as_bool(),stationary=overrideRecord&&getEvidence(*overrideRecord,"static",false).as_bool();
+        if (!overridden) {
+            const auto tokens=nameTokens(atEvidence(original,"name").as_string());
+            const auto neckline=[](const std::string& label) {
+                static const std::regex pattern("(^|_)(collar|lapel|neckline)(_|$)");
+                return std::regex_search(label,pattern);
+            };
+            if (role.view()=="bodice" && (neckline(tokens) ||
+                    std::ranges::any_of(ancestors,[&](auto label) { return neckline(nameTokens(label)); })))
+                setEvidence(record,"neckline",true);
+            static const std::regex prop("(^|_)(fan|wand|parasol|umbrella|扇|扇子|団扇|杖|傘)(_|$)");
+            if (role.empty() && std::regex_search(tokens,prop)) setEvidence(record,"handheld_candidate",true);
+        }
         setEvidence(record,"static",stationary||!active||role.view()=="background");setEvidence(record,"role",core::settings::SettingsString(role));setEvidence(record,"feature",core::settings::SettingsString(feature));
         setEvidence(record,"semantic_source",overridden?literalEvidence("explicit_override"):literalEvidence("model_name_and_ancestry_candidate"));
         const auto lowerName = io::imageexport::detail::lowerExtension(atEvidence(original,"name").as_string());
@@ -619,6 +631,92 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
             setEvidence(material,"support_part",support);
         }
     }
+    // A single U-shaped painting can cover the roots on both temples.
+    // Its width rules out the unilateral lock test above, but it belongs
+    // between the face and those roots, not on the posterior scalp.
+    if (!faceSupport.empty()) {
+        const auto face=supportBounds(faceSupport);
+        const double fw=face[2]-face[0],fh=face[3]-face[1],middle=std::midpoint(face[0],face[2]);
+        const auto inFront=[](const Json& a,const Json& b) {
+            const auto x=ngRigNumbers(getEvidence(a,"draw_order_zsort_path",JsonArray{}));
+            const auto y=ngRigNumbers(getEvidence(b,"draw_order_zsort_path",JsonArray{}));
+            const auto n=std::min(x.size(),y.size());
+            if (!n) return false;
+            const auto diff=std::mismatch(x.begin(),x.begin()+n,y.begin());
+            return diff.first!=x.begin()+n && *diff.first<*diff.second;
+        };
+        for (std::size_t i=0;i<materials.size();++i) {
+            auto& cap=materials[i];
+            if (explicitRole[i] || atEvidence(cap,"static").as_bool() ||
+                    atEvidence(cap,"role").as_string().view()!="hair_back" ||
+                    evidenceObject(cap).if_contains("receiver")) continue;
+            const auto cloud=ngRigPoints(getEvidence(cap,"draw_order_cloud",JsonArray{}));
+            if (cloud.empty()) continue;
+            const auto b=supportBounds(cloud);
+            if (b[0]>=middle-.3*fw || b[2]<=middle+.3*fw || b[1]>face[1]+.2*fh ||
+                    b[3]<face[1]+.6*fh || b[3]>face[3]+.25*fh) continue;
+            std::size_t lower=0,central=0;
+            for (const auto p : cloud) if (p[1]>std::midpoint(face[1],face[3])) {
+                ++lower;
+                if (std::abs(p[0]-middle)<.2*fw) ++central;
+            }
+            if (!lower || central*2>=lower) continue;
+            bool behindFace=false,overScalp=false,left=false,right=false;
+            std::vector<std::size_t> locks;
+            for (std::size_t j=0;j<materials.size();++j) {
+                const auto& layer=materials[j];
+                if (j==i || atEvidence(layer,"static").as_bool() ||
+                        layer.sourceObjectRef().if_contains("receiver")) continue;
+                const auto role=atEvidence(layer,"role").as_string().view();
+                if (role=="face" && inFront(layer,cap)) behindFace=true;
+                if ((role!="hair_back" && role!="hair_side") || !inFront(cap,layer)) continue;
+                const auto samples=ngRigPoints(getEvidence(layer,"draw_order_cloud",JsonArray{}));
+                if (samples.empty()) continue;
+                const auto box=supportBounds(samples);
+                if (role=="hair_back") {
+                    if (box[0]<middle && box[2]>middle && box[3]>b[3]) overScalp=true;
+                    continue;
+                }
+                if (box[1]<face[1] || box[1]>=b[3] || box[3]<=b[3]) continue;
+                compat::Slice<Point2> roots;
+                for (const auto p : samples)
+                    if (p[1]<=box[1]+.17*fh) roots.append(p);
+                if (observation::ngRigAlphaCoverage(cap,roots)<=.5) continue;
+                const auto x=std::midpoint(box[0],box[2]);
+                left|=x<middle;
+                right|=x>middle;
+                locks.push_back(j);
+            }
+            if (!behindFace || !overScalp || !left || !right) continue;
+            setEvidence(cap,"role",literalEvidence("hair_side"));
+            setEvidence(cap,"semantic_source",literalEvidence("bilateral_temple_cover"));
+            for (const auto j : locks)
+                setEvidence(materials[j],"hair_root_cover",atEvidence(cap,"uuid"));
+
+            // A lateral ornament can extend beyond the silhouette. Its contact
+            // with the covered roots determines its support, even if most of
+            // its pixels lie outside the painted hair. Keep crown pieces and
+            // ornaments lying over the face on their existing surfaces.
+            for (std::size_t j=0;j<materials.size();++j) {
+                auto& item=materials[j];
+                if (explicitRole[j] || atEvidence(item,"static").as_bool() ||
+                        atEvidence(item,"role").as_string().view()!="headwear" ||
+                        item.sourceObjectRef().if_contains("receiver") ||
+                        item.sourceObjectRef().if_contains("support_part") || !inFront(item,cap)) continue;
+                const auto points=ngRigPoints(getEvidence(item,"draw_order_cloud",JsonArray{}));
+                if (points.empty()) continue;
+                const auto box=supportBounds(points);
+                if (!(box[2]<face[0] || box[0]>face[2]) || box[1]<face[1] || box[3]>b[3]) continue;
+                double coverage=observation::ngRigAlphaCoverage(cap,points);
+                for (const auto lock : locks)
+                    coverage=std::max(coverage,observation::ngRigAlphaCoverage(materials[lock],points));
+                if (coverage<.05) continue;
+                setEvidence(item,"support_part",atEvidence(cap,"uuid"));
+                setEvidence(item,"anatomical_support_fraction",coverage);
+                setEvidence(item,"semantic_source",literalEvidence("temple_hair_attachment"));
+            }
+        }
+    }
     // Resolve head-rooted trailing surfaces before a generic tail is attached to the pelvis.
     // Use upper alpha support and connected continuation, including anonymously named parts.
     if(!faceSupport.empty()) {
@@ -736,6 +834,25 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
         double best=std::numeric_limits<double>::infinity();std::size_t support=0;JsonArray ranked;
         const auto box=supportBounds(cloud);
         const auto contact=std::max(2.,.05*std::min(box[2]-box[0],box[3]-box[1]));
+        // A held object's upper end can cover the face. Establish a grip on
+        // the actual hand or arm paint before testing proximal decorations.
+        if (getEvidence(materials[i],"handheld_candidate",false).as_bool()) {
+            std::size_t grip=materials.size(),hits=0;
+            for (std::size_t j=0;j<known.size();++j) {
+                const auto candidate=known[j];
+                const auto role=atEvidence(materials[candidate],"role").as_string().view();
+                if (role!="hand" && role!="arm") continue;
+                std::size_t count=0;
+                for (auto point:cloud) if (indices[j]->distance(point)<=contact) ++count;
+                if (count>hits) { hits=count; grip=candidate; }
+            }
+            if (hits>=3 && hits*100>=cloud.size()) {
+                setEvidence(materials[i],"role",literalEvidence("hand"));
+                setEvidence(materials[i],"support_part",atEvidence(materials[grip],"uuid"));
+                setEvidence(materials[i],"semantic_source",literalEvidence("handheld_contact"));
+                continue;
+            }
+        }
         std::size_t familyLength=0;
         double familyDistance=std::numeric_limits<double>::infinity();
         std::size_t panel=0;
@@ -758,8 +875,92 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
         }
         if (familyLength) support=panel;
         sort(ranked,[](Json a,Json b){return ngRigNumber(atEvidence(a,"distance"))<ngRigNumber(atEvidence(b,"distance"));});
-        setEvidence(materials[i],"role",atEvidence(materials[support],"role"));setEvidence(materials[i],"support_part",atEvidence(materials[support],"uuid"));
         setEvidence(materials[i],"support_candidates",ranked.slice(0,std::min<std::size_t>(4,ranked.size())));
+        // The closest root can be hair painted behind the entire figure.
+        // A crown attachment has no hanging lock below the temples. A strap
+        // rooted below the jaw needs independent support on the upper trunk.
+        auto& item=materials[i];
+        // A lateral appendage painted behind the trunk can have a high
+        // outer tip. Test the medial root against actual back coverage
+        // before attributing it to an overlapping arm or lock of hair.
+        if (!familyLength && !faceSupport.empty() && !torsoSupport.empty() &&
+                !explicitRole[i] && !evidenceObject(item).if_contains("receiver") &&
+                box[1]>supportBounds(faceSupport)[3]) {
+            const auto body=supportBounds(torsoSupport);
+            const double width=body[2]-body[0],height=body[3]-body[1];
+            const double mid=std::midpoint(body[0],body[2]);
+            const double side=std::midpoint(box[0],box[2])>mid ? 1. : -1.;
+            const double inner=side*((side>0. ? box[0] : box[2])-mid);
+            if (width>0. && height>0. && std::abs(inner)<.25*width && box[2]-box[0]>width &&
+                    box[3]-box[1]>.25*height && box[3]<body[3]+.25*height) {
+                compat::Slice<Point2> root;
+                for (const auto p : cloud)
+                    if (side*(p[0]-mid)<inner+.25*width) root.append(p);
+                for (const auto j : known) {
+                    const auto& trunk=materials[j];
+                    if (root.size()<3 || atEvidence(trunk,"role").as_string().view()!="torso" ||
+                            ngRigNumber(atEvidence(item,"source_order"))>=ngRigNumber(atEvidence(trunk,"source_order")))
+                        continue;
+                    const auto coverage=observation::ngRigAlphaCoverage(trunk,root,
+                        compat::RetainedString::fromStaticLiteral("alpha_runs_32"),nullptr);
+                    if (coverage<.75) continue;
+                    setEvidence(item,"role",literalEvidence("chest_accessory"));
+                    setEvidence(item,"support_part",atEvidence(trunk,"uuid"));
+                    setEvidence(item,"semantic_source",literalEvidence("rear_torso_attachment"));
+                    setEvidence(item,"anatomical_support_fraction",coverage);
+                    break;
+                }
+                if (!atEvidence(item,"role").as_string().empty()) continue;
+            }
+        }
+        if (!familyLength && !faceSupport.empty() && !cloud.empty() && !explicitRole[i] &&
+                !evidenceObject(item).if_contains("receiver") &&
+                atEvidence(materials[support],"role").as_string().view().starts_with("hair_")) {
+            const auto face=supportBounds(faceSupport);
+            const double fw=face[2]-face[0],fh=face[3]-face[1];
+            const double span=std::min(box[2],face[2])-std::max(box[0],face[0]);
+            if (fw>0. && fh>0. && span>0. && box[1]<face[1] && box[3]>=face[1]-.5*fh &&
+                    box[3]<face[1]+.6*fh && box[2]-box[0]<2.*fw) {
+                setEvidence(item,"role",literalEvidence("headwear"));
+                setEvidence(item,"semantic_source",literalEvidence("crown_accessory_support"));
+                continue;
+            }
+            if (box[1]>face[3] && !torsoSupport.empty()) {
+                const auto body=supportBounds(torsoSupport);
+                const double width=body[2]-body[0],height=body[3]-body[1];
+                const std::array<double,4> chest{body[0]-.12*width,body[1]-.08*height,
+                    body[2]+.12*width,body[1]+.65*height};
+                if (fractionInside(cloud,chest)>.94) {
+                    double coverage=.5;
+                    std::size_t host=materials.size();
+                    for (const auto candidate : known) {
+                        const auto& surface=materials[candidate];
+                        const auto role=atEvidence(surface,"role").as_string().view();
+                        if ((role!="bodice" && role!="torso") || surface.sourceObjectRef().if_contains("receiver"))
+                            continue;
+                        const auto area=observation::ngRigAlphaCoverage(surface,cloud,
+                            compat::RetainedString::fromStaticLiteral("alpha_runs_32"),nullptr);
+                        // Prefer outer fabric or a drawn chest lobe over the
+                        // underlying skin if both support most of the strap.
+                        const bool outer=role=="bodice";
+                        const bool onFabric=host<materials.size() &&
+                            atEvidence(materials[host],"role").as_string().view()=="bodice";
+                        if (area>.5 && (outer!=onFabric ? outer : area>coverage)) {
+                            host=candidate;
+                            coverage=area;
+                        }
+                    }
+                    if (host!=materials.size()) {
+                        setEvidence(item,"role",literalEvidence("chest_accessory"));
+                        setEvidence(item,"support_part",atEvidence(materials[host],"uuid"));
+                        setEvidence(item,"anatomical_support_fraction",coverage);
+                        setEvidence(item,"semantic_source",literalEvidence("chest_surface_attachment"));
+                        continue;
+                    }
+                }
+            }
+        }
+        setEvidence(materials[i],"role",atEvidence(materials[support],"role"));setEvidence(materials[i],"support_part",atEvidence(materials[support],"uuid"));
         setEvidence(materials[i],"semantic_source",familyLength ? literalEvidence("garment_family_contact") :
             literalEvidence("alpha_proximal_support_candidate"));
         const auto role=atEvidence(materials[support],"role").as_string();
@@ -796,11 +997,43 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
         // support after the anatomical scaffold and fitted joints are fixed.
         if (best) setEvidence(materials[i],"garment_support_part",atEvidence(materials[selected],"uuid"));
     }
+    // Unmasked prints are paint on a panel. Select the underlying fabric
+    // using coverage over the whole print, never just its uppermost pixels.
+    const auto print=[](const Json& m) {
+        static const std::regex pattern("(^|_)(patterns?|prints?|embroidery|motifs?)(_|$)");
+        return std::regex_search(nameTokens(atEvidence(m,"name").as_string()),pattern);
+    };
+    for (const auto i : known) {
+        auto& item=materials[i];
+        const auto role=atEvidence(item,"role").as_string().view();
+        if (explicitRole[i] || !garmentPanel(role) || evidenceObject(item).if_contains("receiver") ||
+                !print(item)) continue;
+        const auto cloud=ngRigPoints(atEvidence(item,"cloud"));
+        if (cloud.empty()) continue;
+        double best=.5;
+        std::size_t panel=materials.size();
+        for (const auto candidate : known) {
+            const auto& surface=materials[candidate];
+            if (atEvidence(surface,"role").as_string().view()!=role ||
+                    surface.sourceObjectRef().if_contains("receiver") || print(surface)) continue;
+            const auto coverage=observation::ngRigAlphaCoverage(surface,cloud,
+                compat::RetainedString::fromStaticLiteral("alpha_runs_32"),nullptr);
+            if (coverage>best) { panel=candidate; best=coverage; }
+        }
+        if (panel==materials.size()) continue;
+        setEvidence(item,"support_part",atEvidence(materials[panel],"uuid"));
+        setEvidence(item,"anatomical_support_fraction",best);
+        setEvidence(item,"semantic_source",literalEvidence("garment_print_support"));
+    }
     for(auto& m:materials)if(!atEvidence(m,"static").as_bool()) {
         phase = "material ownership: " + std::string(atEvidence(m,"path").as_string().view());
         if(atEvidence(m,"role").as_string().view()=="local"){setEvidence(m,"owner",literalEvidence("local"));setEvidence(m,"chart",literalEvidence("local"));continue;}
         for(auto rule:atEvidence(specification,"rules").sourceArrayValue())if(atEvidence(rule,"id").as_string().view()==atEvidence(m,"role").as_string().view()){setEvidence(m,"owner",atEvidence(rule,"owner"));setEvidence(m,"chart",atEvidence(rule,"chart"));break;}
         enforceEvidence(evidenceObject(m).if_contains("owner"),"Unsupported automatic material role",422);
+        if (getEvidence(m,"semantic_source",literalEvidence("")).as_string().view()=="rear_torso_attachment")
+            setEvidence(m,"chart",literalEvidence("attachment:back"));
+        if (getEvidence(m,"semantic_source",literalEvidence("")).as_string().view()=="bilateral_temple_cover")
+            setEvidence(m,"chart",literalEvidence("hair:both"));
         if (atEvidence(m,"feature").as_string().view()=="sclera" &&
                 !evidenceObject(m).if_contains("landmark_cloud")) {
             const auto* support=evidenceObject(m).if_contains("alpha_runs_32");

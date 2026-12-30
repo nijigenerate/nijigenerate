@@ -29,6 +29,27 @@ public:
         }
     }
 
+    // Extend the calibrated boundary into the two-dimensional parameter grid.
+    // Each component interpolates between its axial and outer values, using
+    // the other axis' loss of excursion along the rim. The two coordinates
+    // therefore have the same limit from either side of a diagonal.
+    std::array<double, 3> gridAngles(double u, double v) const {
+        const double a=std::min(1.,std::abs(u)), b=std::min(1.,std::abs(v));
+        if (a==0. || b==0. || a==1. || b==1.) return euler(u,v);
+        const auto corner=rimDirection(uniformBearing(quarter*.5));
+        const auto top=rimDirection(uniformBearing(std::atan2(1.,a)));
+        const auto side=rimDirection(uniformBearing(std::atan2(b,1.)));
+        const auto fraction=[](double limit,double edge,double end) {
+            return limit>end ? std::clamp((limit-edge)/(limit-end),0.,1.) : 0.;
+        };
+        const double x=std::lerp(std::sin(a*yawRadians_),top[0],
+            fraction(horizontal_,side[0],corner[0]));
+        const double y=std::lerp(std::sin(b*pitchRadians_),-side[1],
+            fraction(vertical_,-top[1],-corner[1]));
+        return swing(-std::copysign(x,u),std::copysign(y,v),
+            std::sqrt(std::max(0.,1.-x*x-y*y)));
+    }
+
     // Return editor angles {pitch, yaw, roll}, in radians. The depth runtime
     // interprets them as Rz(roll) * Ry(-yaw) * Rx(-pitch) in the bone's rest frame.
     std::array<double, 3> euler(double u, double v) const {
@@ -48,7 +69,11 @@ public:
         const double directionX = -std::copysign(sine * std::cos(phi), u);
         const double directionY = std::copysign(sine * std::sin(phi), v);
         const double directionZ = std::cos(theta);
+        return swing(directionX,directionY,directionZ);
+    }
 
+private:
+    static std::array<double,3> swing(double directionX,double directionY,double directionZ) {
         // The shortest swing from +Z has quaternion (1 + z, -y, x, 0).
         double w = 1. + directionZ;
         double x = -directionY;
@@ -68,7 +93,6 @@ public:
             std::atan2(m10, m00)};
     }
 
-private:
     static constexpr std::size_t arcSteps = 2048;
     static constexpr double quarter = std::numbers::pi / 2.;
 

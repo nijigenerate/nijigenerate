@@ -19,7 +19,7 @@ std::string detail::nameTokens(compat::RetainedStringSlice name) {
     // Vocabulary supplies candidates, never character identities or hierarchy requirements.
     for (const auto& [source, target] : std::initializer_list<std::pair<std::string_view,std::string_view>>{
         {"手のひら","hand"},{"人差し指","finger"},{"親指","thumb"},{"中指","finger"},
-        {"薬指","finger"},{"小指","finger"},{"後頭部","back_head"},{"後ろ髪","back_hair"},
+        {"薬指","finger"},{"小指","finger"},{"後頭部","back_head"},{"後ろ髪","back_hair"},{"後髪","back_hair"},
         {"前髪","front_hair"},{"横髪","side_hair"},{"髪飾り","headwear"},
         {"まぶた上","upper_eyelid"},{"まぶた下","lower_eyelid"},{"上まぶた","upper_eyelid"},
         {"下まぶた","lower_eyelid"},{"口-輪郭","mouth_outline"},{"口輪郭","mouth_outline"},
@@ -32,10 +32,10 @@ std::string detail::nameTokens(compat::RetainedStringSlice name) {
         {"パーカー本体","bodice_"},{"ネック-チョーカー","torso_neck_band"},{"ネック-アクセサリ","torso_pendant"},
         {"顔面","face"},{"胴体","torso"},{"胸","breast"},{"首","neck"},
         {"腕上","upper_arm"},{"腕下","lower_arm"},{"脚上","upper_leg"},{"脚下","lower_leg"},
-        {"腕r","arm_r"},{"腕l","arm_l"},{"脚r-輪郭","leg_r_outline"},{"脚l-輪郭","leg_l_outline"},
-        {"輪郭","_outline"},{"ニーソ","stocking"},{"脚","leg"},{"足","foot"},{"内耳","inner_ear"},{"耳","ear"},
-        {"ドレス裾","skirt"},{"ドレス","dress"},{"スカート","skirt"},{"袖","sleeve"},
-        {"襟","collar"},{"帯","belt"},{"しっぽ","tail"},{"ハイライト","_highlight"},
+        {"腕","arm_"},{"脚","leg_"},{"ブーツ","boots_"},{"靴","shoe_"},{"ソックス","socks_"},
+        {"輪郭","_outline"},{"ニーソ","stocking"},{"足","foot"},{"内耳","inner_ear"},{"耳","ear"},
+        {"ドレス裾","skirt"},{"ドレス","dress"},{"スカート","skirt"},{"袖","_sleeve_"},
+        {"襟","_collar_"},{"帯","belt"},{"しっぽ","tail"},{"ハイライト","_highlight"},
         {"リボン","_ribbon"},{"ベルト","_belt"},{"紐","_cord"},{"影","_shadow"}}) {
         for (std::size_t pos=0; (pos=normalized.find(source,pos))!=std::string::npos;) {
             normalized.replace(pos,source.size(),target); pos+=target.size();
@@ -57,7 +57,7 @@ std::string detail::nameTokens(compat::RetainedStringSlice name) {
     // PSD labels can join a Japanese lock name directly to a side or centre marker.
     static const std::regex hairSideMarker("(^|_)((?:front|side|back)_?hair)([lrc])(?=_|$)");
     result=std::regex_replace(result,hairSideMarker,"$1$2_$3");
-    static const std::regex featureSide("(^|_)(eyebrow|eyelid|eyelash)([lr])(?=_|$)");
+    static const std::regex featureSide("(^|_)(eyebrow|eyelid|eyelash|hand|finger|thumb|leg|arm|sleeve|collar)([lr])(?=_|$)");
     result=std::regex_replace(result,featureSide,"$1$2_$3");
     // These nonoverlapping aliases have no order-dependent replacements.
     for(auto [source,target]:std::array<std::pair<std::string_view,std::string_view>,13>{{
@@ -104,7 +104,8 @@ compat::RetainedStringSlice detail::semanticRole(compat::RetainedStringSlice nam
     if(test("tail"))return featureLiteral("tail");if(test("apron"))return featureLiteral("apron");
     if(test("skirt|bottomwear|train"))return test("back")?featureLiteral("skirt_back"):featureLiteral("skirt");
     if(test("corset|belt|waistwear"))return featureLiteral("waistwear");
-    if(test("clothes|topwear|bodice|collar|parker|pocket|breast|bust|dress|onepiece|one_piece"))return featureLiteral("bodice");
+    if(test("clothes|topwear|bodice|collar|parker|pocket|breast|bust|dress|onepiece|one_piece") ||
+            test("(^|_)(lapel|neckline)(_|$)"))return featureLiteral("bodice");
     if(test("(^|_)(body|torso|chest|pelvis)(_|$)"))return featureLiteral("torso");
     if(test("waist|hip"))return featureLiteral("pelvis_accessory");
     for(auto i=parents.rbegin();i!=parents.rend();++i){const auto& p=*i;

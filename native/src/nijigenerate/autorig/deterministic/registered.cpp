@@ -676,7 +676,7 @@ void coupleHeadLookDrivers(SettingsJsonArray& drivers, const Json& lookKey) {
         const double v = ngRigNumber(at(key,std::size_t{1}));
         enforce(std::isfinite(u) && std::isfinite(v) && std::abs(u) <= 1. && std::abs(v) <= 1.,
             "Head arc input must be between -1 and 1",265);
-        auto angles = arc.euler(u,v);
+        auto angles = arc.gridAngles(u,v);
         if (u == 0. || v == 0.) {
             // Keep the template's original cardinal samples, including its rounding.
             angles = {ngRigNumber(at(pitchKeys[i],"value")),ngRigNumber(at(yawKeys[i],"value")),0.};
@@ -1149,8 +1149,11 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         }
         bool bilateral=owner.view()=="arm:both" || owner.view()=="leg:both";
         const std::string_view family=owner.view().starts_with("arm:")?"arm":"leg";
+        // A bilateral temple layer needs the full head frame. The hair shell
+        // below supplies its depth, independently of the bangs and rear cap.
+        const bool temples=chart.view()=="hair:both";
         const auto role=bilateral?core::settings::SettingsString(joinEnforceMessage(family,"/r")):
-            componentRole(domain);
+            temples ? literalKey("hair_front") : componentRole(domain);
         enforceLazy(at(common,"components").sourceObjectRef().if_contains(role.view())!=nullptr,
             [&] { return joinEnforceMessage("Missing common template surface: ", role.view()); },282);
         auto component=at(at(common,"components"),role.view());
@@ -1160,6 +1163,19 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         for(auto id:at(domain,"parts").sourceArrayValue()) { auto b=ngRigNumbers(at(aa(materials,ngRigUnsigned(id),289),"bounds"));
             for(std::size_t i=0;i<2;++i) bounds[i]=dmin(bounds[i],indexed(b,i,290)-origin[i]);
             for(std::size_t i=0;i<2;++i) bounds[i+2]=dmax(bounds[i+2],indexed(b,i+2,291)-origin[i]);
+        }
+        // Keep the sampling frame of the headwear sheet stable when a
+        // temple ornament is driven by the hair. Shrinking this frame
+        // changes the crown band's depth gradients and can fold its mesh.
+        if (chart.view()=="headwear") for (const auto& item : at(program,"carriers").sourceArrayValue()) {
+            const auto& material=aa(materials,ngRigUnsigned(at(item,"part")),__LINE__);
+            const auto* reason=material.sourceObjectRef().if_contains("semantic_source");
+            if (!reason || reason->as_string().view()!="temple_hair_attachment") continue;
+            const auto box=ngRigNumbers(at(material,"bounds"));
+            for (std::size_t i=0;i<2;++i) {
+                bounds[i]=dmin(bounds[i],box[i]-origin[i]);
+                bounds[i+2]=dmax(bounds[i+2],box[i+2]-origin[i]);
+            }
         }
         const auto bodyHeight=ngRigNumber(at(at(program,"scaffold"),"body_height"));
         const auto paddingRatio=ngRigNumber(at(templates::ngRigHumanoidPrior(),"bounds_padding_body_height"));
@@ -1270,7 +1286,8 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         set(carrier,"bounds",array({bounds[0]+origin[0],bounds[1]+origin[1],bounds[2]+origin[0],bounds[3]+origin[1]}));
         set(carrier,"depth_model_units",numbersJson(depths));
         set(carrier,"reference_component",bilateral?
-            core::settings::SettingsString(joinEnforceMessage(family,"/both")):(chestLayer ? chart : role));
+            core::settings::SettingsString(joinEnforceMessage(family,"/both")):
+            temples ? literalKey("hair_side/both") : (chestLayer ? chart : role));
         if(auto binding=component.sourceObjectRef().if_contains("bone_binding");binding && !bilateral) {
             set(carrier,"bones",at(*binding,"bones")); set(carrier,"bone_influence_rule",at(*binding,"influence_rule"));
         } else if ((splitCover || integratedCover) && chestAttachment) {
@@ -1298,6 +1315,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         Json* surface;
         compat::Slice<double> drawOrder;
         std::uint64_t sourceOrder;
+        Json material;
     };
     std::map<std::string,std::vector<SideHairLayer>> sideLayers;
     Json neckMaterial, faceMaterial;
@@ -1742,16 +1760,17 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         const auto role=at(surface,"reference_component").as_string().view();
         if (!role.starts_with("hair_side/")) continue;
         auto material=aa(materials,ngRigUnsigned(at(carrier,"part")),401);
-        if (material.sourceObjectRef().if_contains("receiver")) continue;
+        if (material.sourceObjectRef().if_contains("receiver") ||
+                at(material,"role").as_string().view()!="hair_side") continue;
         sideLayers[std::string(role)].push_back({&surface,
             ngRigNumbers(ngRigGet(material,literalKey("draw_order_zsort_path"),Json(SettingsJsonArray{}))),
-            ngRigUnsigned(at(material,"source_order"))});
+            ngRigUnsigned(at(material,"source_order")),material});
     }
     if (hairShell) {
         set(program,"front_hair_shell",hair_surface::encode(*hairShell));
-        const auto paintSideHair=[&](Json& surface, double separation, int sideOfFace) {
-            hair_surface::SideLayer layer{faceWidth,separation,{}};
-            if (sideOfFace<0) {
+        const auto paintSideHair=[&](Json& surface, double separation, int sideOfFace, const Json& material) {
+            hair_surface::SideLayer layer{faceWidth,separation,{},{}};
+            if (sideOfFace<0 && at(surface,"reference_component").as_string().view()!="hair_side/both") {
                 const auto landmarks=at(program,"head_anatomical_landmarks");
                 const auto left=ngRigNumbers(at(landmarks,"left_ear"));
                 const auto right=ngRigNumbers(at(landmarks,"right_ear"));
@@ -1763,6 +1782,19 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                 const bool onLeft=center[0]<std::midpoint(leftLocal[0],rightLocal[0]);
                 layer.rear=contracts::Point3{onLeft ? leftLocal[1] : rightLocal[1],onLeft ? left[2] : right[2],
                     ngRigNumber(at(landmarks,"neck_back"))};
+                if (const auto cover=material.sourceObjectRef().if_contains("hair_root_cover")) {
+                    const auto& cap=aa(materials,ngRigUnsigned(*cover),401);
+                    const auto samples=ngRigPoints(at(material,"draw_order_cloud"));
+                    compat::Slice<bool> covered;
+                    observation::ngRigAlphaCoverage(cap,samples,text("alpha_runs_128"),&covered);
+                    double first=inf,last=-inf;
+                    for (std::size_t i=0;i<covered.size();++i) if (covered[i]) {
+                        const auto y=hairShell->frame.local(samples[i])[1];
+                        first=std::min(first,y);
+                        last=std::max(last,y);
+                    }
+                    if (last>first) layer.coveredRoot=contracts::Point2{first,last};
+                }
             }
             compat::Slice<double> depths;
             for (const auto p : ngRigPoints(at(surface,"points"))) depths.append(layer.depth(*hairShell,p));
@@ -1794,14 +1826,14 @@ Json ngRigRegisterProgram(Json program, Json observation) {
             for (std::size_t rank=0; rank<layers.size(); ++rank) {
                 const auto& layer=layers[rank];
                 const double separation=(.004+.012*(layers.size()-rank-1.)/layers.size())*faceWidth;
-                paintSideHair(*layer.surface,separation,compareDrawOrder(layer.drawOrder,faceOrder));
+                paintSideHair(*layer.surface,separation,compareDrawOrder(layer.drawOrder,faceOrder),layer.material);
             }
         }
         for (const auto& domain : at(program,"domains").sourceArrayValue()) {
             auto& surface=aa(registered,at(domain,"id").as_string().view(),401);
             const auto role=at(surface,"reference_component").as_string().view();
             if (role.starts_with("hair_side/") && !paintedSideHair.contains(&surface))
-                paintSideHair(surface,.004*faceWidth,0);
+                paintSideHair(surface,.004*faceWidth,0,Json{});
             if (role!="hair_front") continue;
             const double offset=.012*faceWidth;
             compat::Slice<double> depths;

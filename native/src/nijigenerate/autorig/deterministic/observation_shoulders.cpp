@@ -148,7 +148,6 @@ Json ngRigPrepareShoulders(Json state, Json program, Context context) {
             for (std::size_t i = 1; i < runs.size(); i += 2) count += static_cast<std::size_t>(ngRigUnsigned(runs[i]));
             if (count > greatest) { greatest = count; body = material; }
         }
-    if (!greatest) return pairs; bodyContour = ngRigAlphaContour(body, context, true);
     auto evidence = at(state, "evidence");
     auto landmark = [&](std::string_view name) {
         auto p = ngRigPoint(at(at(at(evidence, "landmarks"), name), "xy"));
@@ -158,6 +157,30 @@ Json ngRigPrepareShoulders(Json state, Json program, Context context) {
     auto neck = landmark("neck_base"), chest = landmark("chest"); Point2 up{neck[0] - chest[0], neck[1] - chest[1]};
     double norm = std::sqrt(square(up[0]) + square(up[1])); require(norm > 0, "Unresolved shoulder up axis",222);
     for (auto& v : up) v /= norm; Point2 tangent{-up[1], up[0]};
+    if (!greatest) {
+        // A painted shirt may be the only torso surface. Require support
+        // through the trunk, so a separate collar or bust cannot stand in
+        // for a shoulder joint. The usual rim and overlap tests still apply.
+        const auto waist=landmark("waist");
+        const auto alpha=compat::RetainedString::fromStaticLiteral("alpha_runs_32");
+        double best=0.;
+        for (auto material : at(state,"materials").as_array()) {
+            if (at(material,"static").as_bool() || at(material,"role").as_string().view()!="bodice" ||
+                    !object(material).if_contains("alpha_runs_32") || object(material).if_contains("receiver") ||
+                    object(material).if_contains("neckline")) continue;
+            double support=1.;
+            for (const double t : {.25,.5,.75}) {
+                compat::Slice<Point2> section;
+                for (int i=-4;i<=4;++i)
+                    section.append(Point2{std::lerp(neck[0],waist[0],t)+i*.1*norm*tangent[0],
+                        std::lerp(neck[1],waist[1],t)+i*.1*norm*tangent[1]});
+                support=std::min(support,ngRigAlphaCoverage(material,section,alpha));
+            }
+            if (support>.5 && support>best) { best=support; body=material; }
+        }
+        if (body.is_null()) return pairs;
+    }
+    bodyContour=ngRigAlphaContour(body, context, true);
     nicxlive::core::common::ResourceKeyMap<std::uint64_t, compat::RetainedStringSlice,
         SideIdHash, std::equal_to<std::uint64_t>> sides;
     for (auto carrier : at(program, "carriers").as_array())

@@ -541,6 +541,13 @@ RetainedStringSlice ngRigReviewEvidenceLabel(RetainedStringSlice value, RigRevie
         labelEntry("imported_clipping_receiver", "Inherited from clipping receiver"),
         labelEntry("local_mechanism_without_anatomy", "Local mechanism without anatomical support"),
         labelEntry("alpha_proximal_support_candidate", "Nearest anatomical alpha support"),
+        labelEntry("crown_accessory_support", "Accessory above the temple line"),
+        labelEntry("bilateral_temple_cover", "Hair covering the roots at both temples"),
+        labelEntry("temple_hair_attachment", "Ornament supported by hair at the temple"),
+        labelEntry("chest_surface_attachment", "Attachment supported by the chest surface"),
+        labelEntry("rear_torso_attachment", "Medial root attached behind the trunk"),
+        labelEntry("garment_print_support", "Print on a garment panel"),
+        labelEntry("covered_chest_surface", "Fabric following the covered chest surface"),
     };
     RetainedStringSlice result = value;
     if (!value.size()) result = framework::ngAutoRigMessage(

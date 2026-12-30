@@ -338,6 +338,7 @@ struct SideLayer {
     double separation;
     // Ear height and depth in the shell frame, followed by the rear neck depth.
     std::optional<Point3> rear;
+    std::optional<Point2> coveredRoot;
 
     double depth(const Shell& shell, Point2 root) const {
         const auto p=shell.frame.local(root);
@@ -357,7 +358,11 @@ struct SideLayer {
         const double band=.06*width;
         const double blend=std::max(0.,1.-std::abs(front-anchor)/band);
         const double back=std::min(front,anchor)-.25*band*blend*blend;
-        const double wrap=head_surface::ease((p[1]-shell.top)/std::max(.65*width,earY-shell.top));
+        // Keep the contact on the same temporal surface. Only the free
+        // length below the painted overlap can wrap behind the shoulder.
+        const double wrap=coveredRoot ?
+            head_surface::ease((p[1]-(*coveredRoot)[1])/std::max((*coveredRoot)[1]-(*coveredRoot)[0],shell.bottom-earY)) :
+            head_surface::ease((p[1]-shell.top)/std::max(.65*width,earY-shell.top));
         return std::lerp(front,back,wrap);
     }
 
@@ -365,13 +370,15 @@ struct SideLayer {
         using Array=core::settings::SettingsJsonArray;
         Array data{width,separation};
         if (rear) for (const double value : *rear) data.append(value);
+        if (coveredRoot) for (const double value : *coveredRoot) data.append(value);
         return Json(data);
     }
 
     static SideLayer decode(const Json& data) {
         const auto values=contracts::ngRigNumbers(data);
-        SideLayer layer{values[0],values[1],{}};
-        if (values.size()==5) layer.rear=Point3{values[2],values[3],values[4]};
+        SideLayer layer{values[0],values[1],{},{}};
+        if (values.size()>=5) layer.rear=Point3{values[2],values[3],values[4]};
+        if (values.size()==7) layer.coveredRoot=Point2{values[5],values[6]};
         return layer;
     }
 };

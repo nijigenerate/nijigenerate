@@ -16,6 +16,9 @@ Json ngRigDeriveEvidence(Json observation) {
         compat::Slice<Point2> points;
         for(auto m:materials) {
             if(atEvidence(m,"static").as_bool())continue;bool selected=false;
+            // A prop follows its grip, but its outline is not part of the hand.
+            if (ngRigString(m,stringLiteralEvidence("semantic_source"),
+                    compat::RetainedString::emptyLiteral()).view()=="handheld_contact") continue;
             for(auto role:roles)if(atEvidence(m,"role").as_string().view()==role)selected=true;if(!selected)continue;
             for(auto p:ngRigPoints(atEvidence(m,"cloud")))if(side.empty()||((p[0]<center)==(side=="R")))points.append(p);
         }

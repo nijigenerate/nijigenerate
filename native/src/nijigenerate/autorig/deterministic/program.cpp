@@ -106,11 +106,13 @@ double clamp(double value,double lower,double upper){
     return value<lower?lower:value>upper?upper:value;
 }
 // Use the same anatomical frame as the registered depth surfaces.
-auto chestCharts(const Json& observation, const Json& scaffold) {
+auto upperTorsoCharts(const Json& observation, const Json& scaffold) {
     native_detail::NativeIntegerMap<std::uint64_t,String> result;
     const auto landmarks = at(scaffold,lit("landmarks"));
     const auto pelvis = ngRigPoint(at(landmarks,lit("pelvis")));
     const auto neck = ngRigPoint(at(landmarks,lit("neck_base")));
+    const auto chest = ngRigPoint(at(landmarks,lit("chest")));
+    const auto waist = ngRigPoint(at(landmarks,lit("waist")));
     const auto left = ngRigPoint(at(landmarks,lit("shoulder.L")));
     const auto right = ngRigPoint(at(landmarks,lit("shoulder.R")));
     const double length = std::hypot(pelvis[0]-neck[0], pelvis[1]-neck[1]);
@@ -136,6 +138,23 @@ auto chestCharts(const Json& observation, const Json& scaffold) {
         if (role != "torso" && role != "bodice") continue;
         const auto cloud = ngRigPoints(at(material,lit("cloud")));
         if (cloud.empty()) continue;
+        if (material.sourceObjectRef().if_contains("neckline")) {
+            // A dropped collar can lie across the bust. Only a piece with
+            // paint at the neck opening belongs on the clavicle frame.
+            const auto station=[&](Point2 p) {
+                return (p[0]-neck[0])*down[0]+(p[1]-neck[1])*down[1];
+            };
+            const auto throat=.5*station(chest);
+            const auto belt=station(waist);
+            bool atNeck=false,extendsToWaist=false;
+            for (const auto p : cloud) {
+                const auto x=(p[0]-neck[0])*across[0]+(p[1]-neck[1])*across[1];
+                atNeck |= std::abs(x)<.5*width && station(p)<throat;
+                extendsToWaist |= station(p)>=belt;
+            }
+            if (atNeck && !extendsToWaist) result[ngRigUnsigned(at(material,lit("uuid")))]=lit("neckline");
+            continue;
+        }
         const double inf = std::numeric_limits<double>::infinity();
         double loX=inf, hiX=-inf, loY=inf, hiY=-inf, sumY=0.;
         std::size_t leftCount=0, bridgeCount=0;
@@ -220,7 +239,7 @@ Json ngRigCompileProgram(Json observation, Json evidenceValue,
         set(result,lit("content_sha256"),String(ngRigDigest(result)));return result;
     }
     auto prior=templates::ngRigHumanoidPrior(),scaffold=anatomy::ngRigSolveScaffold(evidenceValue,prior);
-    const auto chestDomains = chestCharts(observation, scaffold);
+    const auto upperDomains = upperTorsoCharts(observation, scaffold);
     double height=ngRigNumber(at(scaffold,lit("body_height"))),padding=height*ngRigNumber(at(prior,lit("bounds_padding_body_height"))),step=height*ngRigNumber(at(prior,lit("grid_step_body_height")));
     compat::Slice<double> faceXs;for(auto m:sourceArray(at(observation,lit("materials"))))if(!at(m,lit("static")).as_bool()&&str(at(m,lit("role")))==lit("face"))for(auto p:ngRigPoints(at(m,lit("cloud"))))faceXs.append(p[0]);
     sortNumbers(faceXs);double center=faceXs.empty()?ngRigPoint(at(at(scaffold,lit("landmarks")),lit("head_root")))[0]:median(faceXs,51);
@@ -233,6 +252,12 @@ Json ngRigCompileProgram(Json observation, Json evidenceValue,
         if(auto receiver=material.sourceObjectRef().if_contains("receiver")) {
             auto source=activeMaterials.find(ngRigUnsigned(*receiver));enforce(source!=activeMaterials.end(),lit("Clipping receiver is outside the active material set"),64);
             auto nextVisited=visited.duplicate();nextVisited.append(id);return self(self,source->second,nextVisited);
+        }
+        const auto source=stringGet(material,lit("semantic_source"));
+        if (source==lit("handheld_contact") || source==lit("chest_surface_attachment") ||
+                source==lit("garment_print_support") || source==lit("temple_hair_attachment")) {
+            const auto support=activeMaterials.find(ngRigUnsigned(at(material,lit("support_part"))));
+            if (support!=activeMaterials.end()) return support->second;
         }
         return material;
     };
@@ -288,12 +313,13 @@ Json ngRigCompileProgram(Json observation, Json evidenceValue,
         const auto ownerSide=io::imageexport::detail::lowerExtension(side);
         auto owner=replaceSide(ownerSubject,ownerSide);
         const auto chartSubject=str(at(grouping,lit("chart")));
+        if (chartSubject==lit("hair:both")) side=lit("Both");
         const auto chartSide=io::imageexport::detail::lowerExtension(side);
         auto chart=replaceSide(chartSubject,chartSide);
-        const auto chest = chestDomains.find(ngRigUnsigned(at(grouping,lit("uuid"))));
-        if (chest != chestDomains.end()) {
+        const auto upper = upperDomains.find(ngRigUnsigned(at(grouping,lit("uuid"))));
+        if (upper != upperDomains.end()) {
             owner = lit("torso");
-            chart = chest->second;
+            chart = upper->second;
         }
         if((starts(owner,lit("arm:"))||starts(owner,lit("leg:")))&&(chart==lit("hand")||chart==lit("foot")))chart=lit("skin");
         auto parent=at(observation,lit("rootId"));auto id=owner+lit("/")+chart+lit("@semantic");
@@ -366,6 +392,7 @@ Json ngRigCompileProgram(Json observation, Json evidenceValue,
             if(chart==lit("skirt")||chart==lit("skirt_back")||chart==lit("apron")){kind=chart==lit("skirt_back")?lit("skirt_back"):lit("skirt_front");bones={lit("Pelvis")};if(chart==lit("apron"))offset=height*.003;}
             else if(chart==lit("tail")){kind=lit("appendage");bones={lit("Pelvis")};offset=-height*.025;}
             else if(chart==lit("neck")){kind=lit("neck");bones={lit("Neck")};}
+            else if(chart==lit("neckline") || chart==lit("attachment:back"))bones={lit("Chest")};
             else if(chart==lit("attachment:chest"))bones={lit("Chest")};else if(chart==lit("attachment:pelvis"))bones={lit("Pelvis")};
         }else if(starts(owner,lit("arm:"))||starts(owner,lit("leg:"))) {
             compat::Slice<String> names=starts(owner,lit("arm:"))?compat::Slice<String>{lit("UpperArm"),lit("Forearm"),lit("Hand")}:compat::Slice<String>{lit("Thigh"),lit("Shin"),lit("Foot")};

@@ -5,12 +5,46 @@
 #include <cmath>
 #include <optional>
 #include <map>
+#include <vector>
 #include <span>
 #include <tuple>
 
 namespace nijigenerate::autorig::deterministic::native_detail::outline {
 
 using fit3d::XY;
+
+// Welding may have inserted vertices after the front chart was sampled.
+// Reattach by rest coordinates. Extend the nearest measured depths through
+// the transparent margin, without falling back to a rear triangle.
+inline std::vector<fit3d::XYZ> frontSamples(std::span<const XY> rest,std::span<const double> chart) {
+    if (chart.size()<3 || chart.size()%3!=0) return {};
+    std::vector<fit3d::XYZ> result;
+    result.reserve(rest.size());
+    std::vector<std::pair<double,double>> nearest;
+    nearest.reserve(chart.size()/3);
+    for (const auto& p : rest) {
+        nearest.clear();
+        for (std::size_t i=0;i<chart.size();i+=3) {
+            const auto dx=p[0]-chart[i],dy=p[1]-chart[i+1];
+            const auto d=dx*dx+dy*dy;
+            if (d<1.e-8) {
+                nearest.assign(1,{1.,chart[i+2]});
+                break;
+            }
+            nearest.emplace_back(d,chart[i+2]);
+        }
+        const auto count=std::min<std::size_t>(4,nearest.size());
+        std::partial_sort(nearest.begin(),nearest.begin()+count,nearest.end());
+        double depth=0.,weight=0.;
+        for (std::size_t i=0;i<count;++i) {
+            const auto w=1./nearest[i].first;
+            depth+=w*nearest[i].second;
+            weight+=w;
+        }
+        result.push_back({p[0],p[1],depth/weight});
+    }
+    return result;
+}
 
 struct Pixel {
     XY position;
@@ -114,6 +148,9 @@ class SideCuts {
     }
 
 public:
+    std::span<const XYZ> vertices() const { return points; }
+    std::span<const fit3d::Triangle> triangles() const { return faces; }
+
     SideCuts(std::vector<XYZ> vertices,std::span<const fit3d::Triangle> triangles)
         : points(std::move(vertices)),faces(triangles) {
         if (points.empty()) return;
@@ -276,8 +313,8 @@ struct Rim {
             const auto dx=(point[0]-s.edge[0])/s.radius;
             const auto dy=(point[1]-s.edge[1])/(4.*s.spacing);
             if (std::abs(dx)>=1. || std::abs(dy)>=1.) continue;
-            // Smooth along the side without extending the inward support.
-            // The inward band is independent of the magnitude of the offset.
+            // Smooth along the side. Larger excursions recruit more of the
+            // interior rather than shortening the exposed strip.
             const auto w=(1.-dy*dy)*(1.-dy*dy);
             const auto fade=1.-dx*dx;
             sum+=w*fade*fade*s.delta;
@@ -298,9 +335,8 @@ inline Rim project(std::span<const Section> sections,std::span<const XY> project
         const auto point=s.inherited(rest,posed);
         if (std::abs(point[1]-path[1][1])>=s.radius) continue;
         const auto grow=exposure(path,sign,point,pixel);
-        // Keep the extension smaller than the band that can absorb it.
         if (grow>0.)
-            result.samples.push_back({s.edge,sign*std::min(grow,.5*s.radius),s.radius,spacing,s.sheet});
+            result.samples.push_back({s.edge,sign*grow,std::max(s.radius,2.*grow),spacing,s.sheet});
     }
     return result;
 }

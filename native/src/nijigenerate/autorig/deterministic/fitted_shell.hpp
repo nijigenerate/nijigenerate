@@ -131,6 +131,18 @@ public:
 
 struct WeldPose {
     std::span<const XY> free,joined,contour;
+    std::span<const double> frontWeight{};
+
+    // The front target is absolute in the rig frame. Subtract the portion
+    // of the weld transition already replaced by that target. A seam pin
+    // has zero weight and zero contour displacement.
+    void applyContour(std::span<XY> points) const {
+        for (std::size_t i=0;i<contour.size();++i) {
+            const double weight=frontWeight.empty() ? 0. : frontWeight[i];
+            for (unsigned d=0;d<2;++d)
+                points[i][d]=std::lerp(points[i][d],joined[i][d],weight)+contour[i][d];
+        }
+    }
 };
 
 struct WeldRange {
@@ -252,8 +264,7 @@ private:
         for (const auto& pose : poses) {
             auto& q=keys.emplace_back(pose.joined.begin(),pose.joined.end());
             if (!pose.free.empty()) patch.apply(pose.free,q);
-            for (std::size_t i=0;i<pose.contour.size();++i)
-                for (unsigned d=0;d<2;++d) q[i][d]+=pose.contour[i][d];
+            pose.applyContour(q);
         }
         unsigned count=0;
         double inverted=0.;
@@ -512,6 +523,297 @@ inline void constrain(std::span<const XY> inherited,std::span<const Face> faces,
         }
         if (!changed) break;
     }
+}
+
+// Build support only from the painted front and its continuous exposed
+// sides. A back-facing triangle, fold, open boundary or cap ends the strip.
+// Never include unreferenced back vertices in the profile's bounds.
+class FrontSections {
+    using Triangle=fit3d::Triangle;
+    std::vector<Triangle> faces;
+    std::vector<bool> front,lateral;
+    std::vector<std::vector<std::size_t>> adjacent;
+    std::vector<XY> origin;
+public:
+    FrontSections(std::span<const fit3d::XYZ> rest,std::vector<Triangle> triangles)
+        : faces(std::move(triangles)),adjacent(faces.size()) {
+        for (const auto p : rest) origin.push_back({p[0],p[1]});
+        std::map<std::pair<unsigned,unsigned>,std::size_t> edges;
+        for (std::size_t i=0;i<faces.size();++i) {
+            const auto& f=faces[i];
+            const auto a=rest[f[0]],b=rest[f[1]],c=rest[f[2]];
+            const auto nx=(b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1]);
+            const auto ny=(b[2]-a[2])*(c[0]-a[0])-(b[0]-a[0])*(c[2]-a[2]);
+            lateral.push_back(std::abs(nx)>std::abs(ny));
+            front.push_back((b[0]-a[0])*(c[1]-a[1])<(b[1]-a[1])*(c[0]-a[0]));
+            for (unsigned k=0;k<3;++k) {
+                const auto [it,inserted]=edges.try_emplace(std::minmax(f[k],f[(k+1)%3]),i);
+                if (!inserted) {
+                    adjacent[i].push_back(it->second);
+                    adjacent[it->second].push_back(i);
+                }
+            }
+        }
+    }
+
+    Profile profile(std::span<const XY> posed={}) const {
+        if (posed.empty()) posed=origin;
+        std::vector<std::size_t> queue;
+        std::vector<bool> pending(faces.size());
+        for (std::size_t i=0;i<faces.size();++i) {
+            const auto& f=faces[i];
+            const auto a=posed[f[0]],b=posed[f[1]],c=posed[f[2]];
+            if ((b[0]-a[0])*(c[1]-a[1])>=(b[1]-a[1])*(c[0]-a[0])) continue;
+            if (front[i]) queue.push_back(i);
+            else pending[i]=lateral[i];
+        }
+        std::vector<Triangle> selected;
+        std::vector<XY> points,rest;
+        std::vector<unsigned> remap(origin.size(),~0u);
+        for (std::size_t j=0;j<queue.size();++j) {
+            const auto i=queue[j];
+            for (auto k : adjacent[i]) if (pending[k]) {
+                pending[k]=false;
+                queue.push_back(k);
+            }
+            auto f=faces[i];
+            for (auto& v : f) {
+                if (remap[v]==~0u) {
+                    remap[v]=unsigned(points.size());
+                    points.push_back(posed[v]);
+                    rest.push_back(origin[v]);
+                }
+                v=remap[v];
+            }
+            selected.push_back(f);
+        }
+        return Profile(points,selected,rest);
+    }
+};
+
+// Sample both profiles at the drawing's stations. The trunk can extend
+// below the painted Part, so normalizing by the whole template would pair
+// the bottom of the artwork with the hip instead of the waist.
+inline Profile atDrawingRows(const Profile& volume,const Profile& art) {
+    Profile result;
+    result.bounds[1]=art.bounds[1];
+    result.motion[0]=volume.motion[0];
+    for (int i=0;i<Profile::count;++i) {
+        const auto y=art.bounds[1].low+art.bounds[1].width()*i/(Profile::count-1);
+        if (y<volume.bounds[1].low || y>volume.bounds[1].high) continue;
+        const auto j=int(volume.station(0,y)+.5);
+        const auto row=volume.rows[0][j];
+        if (!row.valid()) continue;
+        result.rows[0][i]=row;
+        result.front[0][i]=volume.front[0][j];
+        result.bounds[0].include(row.low);
+        result.bounds[0].include(row.high);
+    }
+    return result;
+}
+
+inline void fitOutlineRows(const Profile& rest,const Profile& posed,std::span<const XY> drawing,
+        std::span<const XY> inherited,std::span<const Face> faces,const std::vector<bool>& pinned,
+        std::vector<XY>& mesh,std::span<const XY> front={}) {
+    if (drawing.empty() || drawing.size()!=inherited.size()) return;
+    const Profile paint(drawing),current(inherited,{},drawing);
+    const auto base=atDrawingRows(rest,paint),target=atDrawingRows(posed,current);
+    if (!base.bounds[0].valid() || !target.bounds[0].valid()) return;
+    const Correction correction(base,target,paint,current);
+    const auto before=mesh;
+    for (std::size_t i=0;i<mesh.size();++i) if (!pinned[i]) {
+        const auto p=mesh[i];
+        if (p[1]<current.bounds[1].low || p[1]>current.bounds[1].high) continue;
+        const auto row=int(current.station(0,p[1])+.5);
+        const auto& span=current.rows[0][row];
+        if (!span.valid() || !target.rows[0][row].valid()) continue;
+        auto dx=correction.delta(p)[0];
+        if (!front.empty()) {
+            // A second measurement can only continue a side that already
+            // extends beyond the projected front. Never pull it back through
+            // the front or accumulate a correction on the receding edge.
+            const auto outward=p[0]-.5*(span.low+span.high);
+            if (dx*outward<=0. || (p[0]-front[i][0])*outward<=0.) continue;
+            const unsigned side=outward>0.;
+            const auto gap=target.rows[0][row].edge(side)-span.edge(side);
+            if (gap*outward<=0.) continue;
+            dx=std::copysign(std::min(std::abs(gap),std::abs(dx)),dx);
+        }
+        mesh[i][0]+=dx;
+    }
+    constrain(before,faces,pinned,mesh);
+}
+
+// Keep the neck-facing part of the welded sheet on its solved shoulder.
+// The weld solver's search radius can reach well into the chest. Use the
+// actual overlap in the rest skeleton's frame, not that search radius.
+inline std::vector<bool> shoulderSupport(std::span<const XY> rest,std::span<const Face> faces,
+        const std::map<std::uint32_t,std::vector<bool>>& contacts,XY origin,XY down,double length) {
+    std::vector<bool> selected(rest.size());
+    if (contacts.empty() || length<=1.e-6) return selected;
+    const auto station=[&](std::size_t i) {
+        return (rest[i][0]-origin[0])*down[0]+(rest[i][1]-origin[1])*down[1];
+    };
+    std::vector<std::size_t> queue;
+    double end=-std::numeric_limits<double>::infinity();
+    for (const auto& [driver,seam] : contacts) {
+        for (std::size_t i=0;i<seam.size();++i) if (seam[i] && !selected[i]) {
+            end=std::max(end,station(i));
+            selected[i]=true;
+            queue.push_back(i);
+        }
+    }
+    end=std::min(end,length);
+    std::vector<std::vector<std::size_t>> adjacent(rest.size());
+    for (const auto& face : faces) for (unsigned k=0;k<3;++k) {
+        const auto a=face[k],b=face[(k+1)%3];
+        adjacent[a].push_back(b);
+        adjacent[b].push_back(a);
+    }
+    for (std::size_t j=0;j<queue.size();++j) {
+        for (auto i : adjacent[queue[j]]) if (!selected[i] && station(i)<=end) {
+            selected[i]=true;
+            queue.push_back(i);
+        }
+    }
+    return selected;
+}
+
+// Start on the solved weld and advance free vertices towards the fitted
+// front. Moving one corner A changes cross(B-A,C-B) linearly. On a bilinear
+// key cell the area is biquadratic. Products of corner weights with the same
+// summed indices share a Bernstein basis function, up to a positive factor.
+// Budget only decreases of each coefficient, so clipping another key later
+// cannot invalidate the move. Revisit neighbours as space becomes available.
+inline void fitFreeFront(std::span<const XY> rest,std::span<const Face> faces,
+        const std::vector<bool>& pinned,unsigned nx,unsigned ny,unsigned neutral,
+        std::vector<std::vector<XY>>& keys,const std::vector<std::vector<XY>>& goal) {
+    if (nx<2 || ny<2) return;
+    const auto cross=[](XY a,XY b,XY edge) {
+        return (b[0]-a[0])*edge[1]-(b[1]-a[1])*edge[0];
+    };
+    struct Opposite { std::size_t b,c; double inverse; };
+    std::vector<std::vector<Opposite>> incident(rest.size());
+    for (const auto& f : faces) for (unsigned d=0;d<3;++d) {
+        const auto a=f[d],b=f[(d+1)%3],c=f[(d+2)%3];
+        if (pinned[a]) continue;
+        const auto r=cross(rest[a],rest[b],{rest[c][0]-rest[b][0],rest[c][1]-rest[b][1]});
+        if (std::abs(r)>1.e-6) incident[a].push_back({b,c,1./r});
+    }
+    std::vector<double> gain(keys.size());
+    auto done=pinned;
+    for (unsigned pass=0;pass<12;++pass) {
+        bool moved=false;
+        for (std::size_t i=0;i<rest.size();++i) if (!done[i]) {
+            std::fill(gain.begin(),gain.end(),1.);
+            for (const auto& [b,c,inv] : incident[i])
+                for (unsigned x=0;x+1<nx;++x) for (unsigned y=0;y+1<ny;++y) {
+                    const auto base=x*ny+y;
+                    const unsigned index[]{base,base+1,base+ny,base+ny+1};
+                    const auto term=[](unsigned j,unsigned h) { return 3*(j/2+h/2)+j%2+h%2; };
+                    double margin[9]{},loss[9]{},cost[4][4]{};
+                    for (unsigned j=0;j<4;++j) for (unsigned h=0;h<4;++h) {
+                        const auto k=index[j],l=index[h],t=term(j,h);
+                        const XY edge{keys[l][c][0]-keys[l][b][0],keys[l][c][1]-keys[l][b][1]};
+                        margin[t]+=cross(keys[k][i],keys[k][b],edge)*inv-.025;
+                        cost[j][h]=std::max(0.,gain[k]*cross(keys[k][i],goal[k][i],edge)*inv);
+                        loss[t]+=cost[j][h];
+                    }
+                    for (unsigned j=0;j<4;++j) {
+                        double scale=1.;
+                        for (unsigned h=0;h<4;++h) if (cost[j][h]>0.) {
+                            const auto t=term(j,h);
+                            scale=std::min(scale,std::max(0.,margin[t]/loss[t]));
+                        }
+                        gain[index[j]]*=scale;
+                    }
+                }
+            done[i]=true;
+            for (unsigned k=0;k<keys.size();++k) if (k!=neutral) {
+                if (gain[k]<1.) done[i]=false;
+                for (unsigned d=0;d<2;++d) {
+                    auto& p=keys[k][i][d];
+                    const auto next=std::lerp(p,goal[k][i][d],gain[k]);
+                    moved|=std::abs(next-p)>1.e-7;
+                    p=next;
+                }
+            }
+        }
+        if (!moved) break;
+    }
+}
+
+// A one-corner step can stall along a row of nearly flat faces at a weld.
+// Relax the remaining projection error inside the fitted outline.
+// Per unit rest area the elastic energy is
+// |F|^2/2 - log(det F) for the triangle's 2D deformation gradient F.
+// It is invariant under rigid motion and resists loss of area. The
+// RMS front displacement sets the length scale of the position term.
+inline void relaxWeldFront(std::span<const XY> rest,std::span<const Face> faces,
+        const std::vector<bool>& fixed,std::span<const XY> goal,std::vector<XY>& mesh) {
+    double lengthSquared=0.;
+    std::size_t count=0;
+    for (std::size_t i=0;i<rest.size();++i) if (!fixed[i]) {
+        const auto dx=goal[i][0]-mesh[i][0],dy=goal[i][1]-mesh[i][1];
+        lengthSquared+=dx*dx+dy*dy;
+        ++count;
+    }
+    if (!count || lengthSquared<1.e-10) return;
+    lengthSquared/=count;
+    struct Corner { std::size_t b,c; double det,position,stiffness; };
+    std::vector<std::vector<Corner>> around(rest.size());
+    for (const auto& f : faces) for (unsigned j=0;j<3;++j) {
+        const auto i=f[j],b=f[(j+1)%3],c=f[(j+2)%3];
+        if (fixed[i]) continue;
+        const auto x=rest[c][0]-rest[b][0],y=rest[c][1]-rest[b][1];
+        const auto det=(rest[b][0]-rest[i][0])*y-(rest[b][1]-rest[i][1])*x;
+        if (std::abs(det)<=1.e-6) continue;
+        const auto along=(rest[i][0]-rest[b][0])*x+(rest[i][1]-rest[b][1])*y;
+        around[i].push_back({b,c,det,along/(x*x+y*y),(x*x+y*y)/std::abs(det)});
+    }
+    // Solve the 2x2 Newton system for one vertex with its neighbours
+    // fixed. Its incident areas are affine in that vertex's position.
+    for (unsigned pass=0;pass<256;++pass) {
+        double change=0.;
+        for (std::size_t j=0;j<rest.size();++j) {
+            const auto i=pass%2 ? j : rest.size()-1-j;
+            if (around[i].empty()) continue;
+            const auto p=mesh[i];
+            double gx=0.,gy=0.,xx=0.,yy=0.,xy=0.;
+            for (const auto& [b,c,det,w,stiff] : around[i]) {
+                const auto q=mesh[b],r=mesh[c];
+                const auto area=(q[0]-p[0])*(r[1]-q[1])-(q[1]-p[1])*(r[0]-q[0]);
+                if (area/det<=0.) { xx=-1.; break; }
+                const auto x=(q[1]-r[1])/area,y=(r[0]-q[0])/area;
+                const auto mag=std::abs(det),spring=mag/lengthSquared;
+                gx+=spring*(p[0]-goal[i][0])+stiff*(p[0]-q[0]-w*(r[0]-q[0]))-mag*x;
+                gy+=spring*(p[1]-goal[i][1])+stiff*(p[1]-q[1]-w*(r[1]-q[1]))-mag*y;
+                xx+=spring+stiff+mag*x*x;
+                yy+=spring+stiff+mag*y*y;
+                xy+=mag*x*y;
+            }
+            const auto den=xx*yy-xy*xy;
+            if (xx<=0. || den<=0.) continue;
+            const auto dx=(xy*gy-yy*gx)/den,dy=(xy*gx-xx*gy)/den;
+            double scale=1.;
+            for (const auto& corner : around[i]) {
+                const auto q=mesh[corner.b],r=mesh[corner.c];
+                const auto area=(q[0]-p[0])*(r[1]-q[1])-(q[1]-p[1])*(r[0]-q[0]);
+                const auto loss=(dx*(r[1]-q[1])-dy*(r[0]-q[0]))/area;
+                if (loss>0.) scale=std::min(scale,.5/loss);
+            }
+            mesh[i]={p[0]+dx*scale,p[1]+dy*scale};
+            change=std::max(change,scale*(std::abs(dx)+std::abs(dy)));
+        }
+        if (change<1.e-6) break;
+    }
+}
+
+// A fitted panel has its own projection. Transfer an additional shoulder
+// displacement only inside the welded patch. A triangle straddling its
+// boundary also covers free chest material.
+inline bool weldedFace(const Face& face,const std::vector<bool>& seam) {
+    return std::ranges::all_of(face,[&](auto i) { return seam[i]; });
 }
 
 // Positive areas at the four corners do not imply positive area during

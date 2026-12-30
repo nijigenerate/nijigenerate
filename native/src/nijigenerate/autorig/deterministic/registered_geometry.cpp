@@ -178,9 +178,11 @@ core::settings::SettingsString componentRole(Json domain) {
         const RegisteredStringAA<core::settings::SettingsString> roles{
             {literalKey("body"),literalKey("torso")},{literalKey("neck"),literalKey("torso")},
             {literalKey("topwear_front"),literalKey("topwear/front")},
+            {literalKey("neckline"),literalKey("topwear/front")},
             {literalKey("topwear_waist"),literalKey("topwear/waist")},
             {literalKey("skirt"),literalKey("skirt/front")},{literalKey("apron"),literalKey("apron")},
             {literalKey("tail"),literalKey("tail")},{literalKey("attachment:chest"),literalKey("torso")},
+            {literalKey("attachment:back"),literalKey("torso")},
             {literalKey("attachment:pelvis"),literalKey("skirt/front")},
             {literalKey("skirt_back"),literalKey("skirt/back")}};
         if(auto i=roles.find(label.view());i!=roles.end())return i->second;
