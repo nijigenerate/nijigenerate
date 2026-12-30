@@ -260,8 +260,17 @@ Json ngTestModelObservation() {
         const auto path = nijigenerate::autorig::deterministic::contracts::detail::allocateContractStorage([&] {
             return Text(std::string("/") + name);
         });
+        // The fitted head reads the painted contour, even for synthetic rectangles.
+        const int w = static_cast<int>(bounds[2]-bounds[0])+1, h = static_cast<int>(bounds[3]-bounds[1])+1;
+        const double x = bounds[0]-.5, y = bounds[1]-.5;
+        const auto mapping = object({
+            {"vertices", ngRigPointsJson({{x,y},{x+w,y},{x,y+h},{x+w,y+h}})},
+            {"uv", ngRigPointsJson({{0.,0.},{1.,0.},{0.,1.},{1.,1.}})},
+            {"triangles", array({array({0,1,2}),array({1,3,2})})}});
         materials.append(object({{"name", Json(Text(text(name)))}, {"path", Json(path)},
             {"uuid", Json(static_cast<std::uint64_t>(materials.size() + 1))}, {"active", Json(true)},
+            {"texture_size", array({w,h})}, {"source_root_mapping", mapping},
+            {"alpha_runs_32", array({0,w*h})}, {"alpha_runs_128", array({0,w*h})},
             {"bounds", array({Json(bounds[0]), Json(bounds[1]), Json(bounds[2]), Json(bounds[3])})},
             {"cloud", ngRigPointsJson(points)}}));
     };
@@ -385,7 +394,9 @@ void ngTestRigPipeline() {
     NG_ORIGINAL_ASSERT(ngRigUnsigned(read(program, "hierarchy", "body_origin")) == 3, 249);
     NG_ORIGINAL_ASSERT(ngRigUnsigned(read(program, "hierarchy", "face_origin")) == 1, 250);
     NG_ORIGINAL_ASSERT(read(program, "hierarchy", "groups", std::size_t(1), "id").as_string() == text("Head::Root"), 251);
-    NG_ORIGINAL_ASSERT(ngRigUnsigned(read(program, "hierarchy", "groups", std::size_t(1), "parent", "node")) == 3, 252);
+    const auto headParent = read(program, "hierarchy", "groups", std::size_t(1), "parent");
+    NG_ORIGINAL_ASSERT(ngRigUnsigned(get(headParent, "node")) ==
+        ngRigUnsigned(read(program, "hierarchy", "render_scope")) && !contains(headParent, "grid_domain"), 252);
     auto anonymous = roundTrip(original);
     put(anonymous, "rootId", Json(std::uint32_t(700100)));
     put(anonymous, "source_sha256", "different-source-identity");

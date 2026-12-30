@@ -33,19 +33,12 @@ public:
     nicxlive::core::math::Vec3 restHead = nanVector();
     nicxlive::core::math::Vec3 restTail = nanVector();
     float restLength = std::numeric_limits<float>::quiet_NaN();
-    BoneQuaternion restQuaternion;
-    BoneQuaternion localRestQuaternion;
-    nicxlive::core::math::Vec3 localRestOffset = nanVector();
-    nicxlive::core::math::Vec3 poseTranslation = nanVector();
-    BoneQuaternion poseQuaternion;
-    BoneQuaternion poseWithoutYawQuaternion;
-    float poseYaw = std::numeric_limits<float>::quiet_NaN();
+    float poseYaw = 0.0f;
     nicxlive::core::math::Vec3 worldHead = nanVector();
     nicxlive::core::math::Vec3 worldTail = nanVector();
-    BoneQuaternion worldQuaternion;
-    BoneQuaternion worldPosePrefix;
-    nicxlive::core::math::Mat4 bindMatrix = nanMatrix();
-    nicxlive::core::math::Mat4 inverseBindMatrix = nanMatrix();
+    nicxlive::core::math::Mat4 nodeWorld = nanMatrix();
+    nicxlive::core::math::Mat4 targetWorld = nanMatrix();
+    nicxlive::core::math::Mat4 noYawSkinMatrix = nanMatrix();
     nicxlive::core::math::Mat4 skinMatrix = nanMatrix();
 };
 

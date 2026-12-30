@@ -1,5 +1,7 @@
 #include "detail/native_stage.hpp"
 #include "detail/rig_bones.hpp"
+#include "detail/head_attachment.hpp"
+#include <nijigenerate/ext/joint_attachment.hpp>
 #include "native_stage.hpp"
 #include "detail/evidence.hpp"
 #include "detail/head_draw_order.hpp"
@@ -8,7 +10,6 @@
 #include "detail/face_silhouette.hpp"
 #include "detail/head_surface_ridge.hpp"
 #include "detail/hair_surface.hpp"
-#include "registered.hpp"
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/ext/nodes/exdepthbone_node.hpp>
 #include <nijigenerate/ext/nodes/exdepthmapped.hpp>
@@ -30,56 +31,6 @@ template<class T> Json numericArray(const compat::Slice<T>& values) {
     for (auto value : values) result.append(value);
     return result;
 }
-
-// Head::Root and the neck skin follow the same torso grid. Restore the
-// projected neck span lost to forward pitch using that shared deformation.
-bool compensateNeckPitch(const compat::Slice<Point2>& rest,
-    const compat::Slice<double>& xs, const compat::Slice<double>& ys,
-    compat::Slice<compat::Slice<Point2>>& keys, const nicxlive::core::param::Parameter& parameter,
-    Point2 top, Point2 base, double radius) {
-    const auto length = std::hypot(base[0]-top[0], base[1]-top[1]);
-    if (length <= .1*radius || radius <= 0.) return false;
-    const Point2 axis{(base[0]-top[0])/length, (base[1]-top[1])/length};
-    compat::Slice<double> weights;
-    for (const auto point : rest) {
-        const Point2 delta{point[0]-top[0],point[1]-top[1]};
-        const auto along = delta[0]*axis[0]+delta[1]*axis[1];
-        const auto across = std::abs(delta[0]*axis[1]-delta[1]*axis[0]);
-        const auto t = std::clamp(along/length,0.,1.);
-        const auto u = std::clamp((across-radius)/radius,0.,1.);
-        weights.append((1.-t*t*(3.-2.*t))*(1.-u*u*(3.-2.*u)));
-    }
-    const compat::Slice<Point2> anchors{top,base};
-    const auto falloff = registered::ngRigSampleRegisteredDepth(xs,ys,weights,anchors);
-    const auto spanWeight = falloff[0]-falloff[1];
-    if (spanWeight < .5) return false;
-    const auto ny = parameter.axisPoints[1].size();
-    const auto neutralPitch = parameter.findClosestKeypoint(parameter.defaults).y;
-    const auto axialSpan = [&](const compat::Slice<Point2>& key) {
-        compat::Slice<double> axial;
-        for (const auto point : key) axial.append(point[0]*axis[0]+point[1]*axis[1]);
-        const auto samples = registered::ngRigSampleRegisteredDepth(xs,ys,axial,anchors);
-        return samples[1]-samples[0];
-    };
-    bool changed = false;
-    for (std::size_t x=0; x<parameter.axisPoints[0].size(); ++x) {
-        const auto neutralSpan = axialSpan(keys[x*ny+neutralPitch]);
-        for (std::size_t y=neutralPitch+1; y<ny; ++y) {
-            auto& key = keys[x*ny+y];
-            const auto compression = neutralSpan-axialSpan(key);
-            if (compression <= 0.) continue;
-            for (std::size_t i=0; i<key.size(); ++i) {
-                const auto correction = compression*weights[i]/spanWeight;
-                key[i][0] -= axis[0]*correction;
-                key[i][1] -= axis[1]*correction;
-            }
-            changed = true;
-        }
-    }
-    return changed;
-}
-
-
 }
 Json validateDepthInputs(Json state, Json program, Task task) {
     core::settings::SettingsJsonArray surfaces;
@@ -133,7 +84,7 @@ Json validateDepthInputs(Json state, Json program, Task task) {
         }
     });
     const double observedScale = dmax(1., dmax(bounds[2] - bounds[0], bounds[3] - bounds[1]) * .42 / 2.9);
-    const double expectedScale = ngRigNumber(program.sourceIndexValue("native_depth_scale"));
+    const double expectedScale=ngRigNumber(get(state,"fitted_depth_scale",program.sourceIndexValue("native_depth_scale")));
     enforceNative(std::abs(observedScale - expectedScale) <= dmax(.001, observedScale * 1e-5),"Observed native depth unit differs from the compiled scale",1507);
     for (auto& surface : surfaces) {
         auto raw = ngRigNumbers(surface.sourceIndexValue("raw_depth")), zs = ngRigNumbers(surface.sourceIndexValue("vertex_z"));
@@ -400,8 +351,7 @@ struct FaceChart {
 
 } // namespace
 
-// Translation comes from sampling the parent grid at the neck tip. Only
-// the independent angular component belongs on the editable head origin.
+// The editable origin rotates at the joint. Neck skin is fitted separately.
 void fitNeckRoll(const Json& state, const RigTargets& boneTargets, PuppetRef puppet, const NodeRef& origin,
                  const std::shared_ptr<ext::nodes::ExDepthRigRoot>& rig,
                  contracts::Point2 skinTop) {
@@ -412,8 +362,6 @@ void fitNeckRoll(const Json& state, const RigTargets& boneTargets, PuppetRef pup
     using Key = rt::param::Vec2u;
     using core::math::ngTransformHomogeneousPoint;
     using core::math::source_matrix::inverse;
-    auto carrier=std::dynamic_pointer_cast<Grid>(origin->parentPtr());
-    enforceNative(carrier && carrier->translateChildren,"Head root must follow its parent grid",__LINE__);
     const auto head = rigBone(rig,boneTargets,"rig/bone/head_top");
     const auto neck = rigBone(rig,boneTargets,"rig/bone/head_root");
     const auto roll = rigParameter(state,puppet,"Face::Roll");
@@ -431,7 +379,6 @@ void fitNeckRoll(const Json& state, const RigTargets& boneTargets, PuppetRef pup
         const bool skin = stringGet(target,"owner","") == "torso" && (chart == "body" || chart == "neck");
         if (skin || !skinGrids.contains(id)) skinGrids[id] = skin;
     }
-    skinGrids[carrier->getUUID()] = true;
     const auto targets = roll->bindings;
     auto angle=std::dynamic_pointer_cast<Scalar>(roll->getOrAddBinding(origin,"transform.r.z"));
     for (unsigned x=0;x<roll->axisPoints[0].size();++x)
@@ -589,8 +536,8 @@ Json bakeAngles(Json state, Json program, Task task) {
                 const auto head = rigBone(root,*boneTargets,"rig/bone/head_top")->getUUID();
                 compat::Vec2u index{static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y)};
                 auto projection = commands::depth::bone::ngDepthBoneKeyProjection(root, head, parameter, index);
-                // Registered facial surfaces and their direct Part keys use
-                // the same chart before the head is seated on the fitted neck.
+                // The facial chart and direct Parts are still in the original
+                // model frame. Apply the same socket translation as the grids.
                 auto headProjection=projection.duplicate();
                 const auto headOffset=ngRigNumber(get(state,"head_fitted_depth_offset",0.));
                 headProjection[6]+=headProjection[4]*headOffset;
@@ -653,91 +600,37 @@ Json bakeAngles(Json state, Json program, Task task) {
             if (name.view()=="Face::Yaw-Pitch") {
                 assignNative(state,"head_draw_order",head_draw_order::apply(state,program,headKeys,puppet,parameter));
             }
-            if (name.view()=="Body::Yaw-Pitch") {
-                const auto neck = get(state,"neck_pitch_attachment",Json{});
-                NodeRef head;
-                NativeIntegerMap<std::uint32_t,bool> neckGrids;
-                if (!neck.is_null()) {
-                    const auto origins = get(state,"material_origins",Json{});
-                    const auto id = get(origins,"Head::Root",Json{});
-                    if (!id.is_null()) head=puppet->findNodeById(uuid(id));
-                    for (auto target : state.sourceIndexValue("targets").sourceArrayValue())
-                        if (nativeString(target.sourceIndexValue("role")).view()=="neck")
-                            neckGrids[uuid(target.sourceIndexValue("grid"))]=true;
-                    parameter->value=parameter->defaults;
-                    puppet->update();
-                }
-                NativeIntegerMap<std::uint32_t,bool> seen;
-                for(auto target:state.sourceIndexValue("targets").sourceArrayValue()) {
-                    const auto gridId=uuid(target.sourceIndexValue("grid"));
-                    const auto owner=nativeString(target.sourceIndexValue("owner")).view();
-                    if(!head || owner!="torso" || !neckGrids.contains(gridId) || seen.contains(gridId))continue;
-                    seen[gridId]=true;
-                    auto node=puppet->findNodeById(gridId);
-                    auto binding=std::dynamic_pointer_cast<nicxlive::core::param::DeformationParameterBinding>(
-                        parameter->getBinding(node,"deform"));
-                    const auto xs=ngRigNumbers(target.sourceIndexValue("xs"));
-                    const auto ys=ngRigNumbers(target.sourceIndexValue("ys"));
-                    compat::Slice<Point2> rest;
-                    for(auto gy:ys)for(auto gx:xs)rest.append(Point2{gx,gy});
-                    compat::Slice<compat::Slice<Point2>> keys;
-                    for(std::size_t x=0;x<nx;++x)for(std::size_t y=0;y<ny;++y) {
-                        auto offsets=binding->getValue({static_cast<unsigned>(x),static_cast<unsigned>(y)}).vertexOffsets;
-                        compat::Slice<Point2> posed;
-                        for(std::size_t i=0;i<rest.size();++i)posed.append(Point2{rest[i][0]+offsets[i].x,rest[i][1]+offsets[i].y});
-                        keys.append(posed);
-                    }
-                    bool neckCorrected = false;
-                    if (head && neckGrids.contains(gridId)) {
-                        bool carriesHead = false;
-                        for (auto parent=head->parent.lock();parent;parent=parent->parent.lock())
-                            if (parent==node) { carriesHead=true; break; }
-                        if (carriesHead) {
-                            const auto rootToGrid = core::math::source_matrix::inverse(node->transform().matrix())*
-                                puppet->root->transform().matrix();
-                            const auto worldToGrid = core::math::source_matrix::inverse(node->transform().matrix());
-                            const auto dimensions = ngRigNumbers(neck);
-                            const auto top = core::math::ngTransformHomogeneousPoint(
-                                worldToGrid*head->transform().matrix(),{0,0,0});
-                            const auto base = core::math::ngTransformHomogeneousPoint(rootToGrid,
-                                {static_cast<float>(dimensions[0]),static_cast<float>(dimensions[1]),0});
-                            const auto edge = core::math::ngTransformHomogeneousPoint(rootToGrid,
-                                {static_cast<float>(dimensions[0]+dimensions[2]),static_cast<float>(dimensions[1]),0});
-                            neckCorrected=compensateNeckPitch(rest,xs,ys,keys,*parameter,
-                                {top.x,top.y},{base.x,base.y},std::hypot(edge.x-base.x,edge.y-base.y));
-                        }
-                    }
-                    if(!neckCorrected)continue;
-                    for(std::size_t x=0;x<nx;++x)for(std::size_t y=0;y<ny;++y) {
-                        if(y<=parameter->findClosestKeypoint(parameter->defaults).y)continue;
-                        compat::Slice<float> offsets;
-                        for(std::size_t i=0;i<rest.size();++i) {
-                            offsets.append(static_cast<float>(keys[x*ny+y][i][0]-rest[i][0]));
-                            offsets.append(static_cast<float>(keys[x*ny+y][i][1]-rest[i][1]));
-                        }
-                        auto context=editorContext({node});context->parameters({parameter});
-                        context->keyPoint({static_cast<unsigned>(x),static_cast<unsigned>(y)});context->hasExplicitKeyPoint(true);
-                        commandSource([&] {return createNativeObject<commands::model::set_deform_binding::SetDeformBindingCommand>(
-                            compat::RetainedString::fromStaticLiteral("deform"),offsets,true,false);},[&] {return context;});
-                        // The editor normalizes float offsets through its mesh. Record the
-                        // actual binding, as the ordinary bake does, for exact later checks.
-                        const auto actual=binding->getValue({static_cast<unsigned>(x),static_cast<unsigned>(y)}).vertexOffsets;
-                        for(std::size_t i=0;i<actual.size();++i) {
-                            enforceNative(std::abs(actual[i].x-offsets[i*2])<.0003&&
-                                std::abs(actual[i].y-offsets[i*2+1])<.0003,"Neck pitch correction readback differs",1575);
-                        }
-                    }
-                }
-            }
             parameter->value = {0, 0}; puppet->update();
         });
     }
-    if (const auto top=program.sourceObjectRef().if_contains("neck_roll_top")) {
+    if (!task->targetScope()) {
         task->runOnMainThread([&] {
             auto puppet=project::incActivePuppet();
             auto origin=puppet->findNodeById(uuid(indexNative(indexNative(state,"material_origins"),"Head::Root")));
             auto rig=std::dynamic_pointer_cast<ext::nodes::ExDepthRigRoot>(puppet->findNodeById(uuid(indexNative(state,"rigRoot"))));
-            fitNeckRoll(state,*boneTargets,puppet,origin,rig,ngRigPoint(*top));
+            const auto head=rigBone(rig,*boneTargets,"rig/bone/head_top");
+            const auto body = rigParameter(state,puppet,"Body::Yaw-Pitch");
+            const auto look = rigParameter(state,puppet,"Face::Yaw-Pitch");
+            bindHeadOrigin(rig,head,origin,body);
+            bindHeadOrigin(rig,head,origin,rigParameter(state,puppet,"Body::Roll"));
+            bindHeadOrigin(rig,head,origin,rigParameter(state,puppet,"Face::Roll"));
+            if (const auto top=program.sourceObjectRef().if_contains("neck_roll_top"))
+                fitNeckRoll(state,*boneTargets,puppet,origin,rig,ngRigPoint(*top));
+            const auto samples = headPitchSamples(rig,head,body,look);
+            NativeIntegerMap<std::uint32_t,bool> posed;
+            for (const auto& target : indexNative(state,"targets").sourceArrayValue()) {
+                if (stringGet(target,"owner","") != "head") continue;
+                const auto id = uuid(indexNative(target,"grid"));
+                if (posed.contains(id)) continue;
+                bindHeadPitchSurface(puppet->findNodeById(id),body,look,samples);
+                posed[id] = true;
+            }
+            core::settings::SettingsJsonArray rows;
+            for (const auto& sample : samples)
+                rows.append(array({sample.bodyKey.x,sample.bodyKey.y,sample.faceY}));
+            assignNative(state,"head_body_pitch_samples",rows);
+            ext::ngBindJointAttachment(puppet,{rig->getUUID(),head->getUUID(),origin->getUUID()});
+            puppet->update();
         });
     }
     assignNative(state,"fitted_face_grid",usedFaceEnvelope);

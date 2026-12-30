@@ -23,6 +23,11 @@ if(TARGET nijigenerate_autorig_registered AND TARGET nijigenerate_quadratic AND 
     add_executable(nijigenerate_autorig_controls_replay EXCLUDE_FROM_ALL tools/autorig_controls_replay.cpp)
     target_link_libraries(nijigenerate_autorig_controls_replay PRIVATE nijigenerate_autorig_controls
         nijigenerate_autorig_evidence nijigenerate_autorig_program)
+    add_executable(nijigenerate_autorig_fixed_foot_test EXCLUDE_FROM_ALL tests/source/autorig_fixed_foot_test.cpp)
+    target_link_libraries(nijigenerate_autorig_fixed_foot_test PRIVATE nijigenerate_autorig_controls)
+    if(BUILD_TESTING)
+        add_test(NAME nijigenerate_autorig_fixed_foot COMMAND nijigenerate_autorig_fixed_foot_test)
+    endif()
     if(MSVC)
         if(NOT TARGET Boost::multiprecision)
             find_package(Boost CONFIG REQUIRED COMPONENTS multiprecision)

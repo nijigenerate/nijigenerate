@@ -8,7 +8,6 @@ namespace nijigenerate::commands::depth::bone {
 
 namespace detail {
 
-BoneQuaternion depthEditRotation(float pitch, float yaw, float roll);
 nicxlive::core::math::Vec3 depthBoneNodeRestPosition(std::shared_ptr<ext::nodes::ExDepthRigRoot> root,
     std::shared_ptr<nicxlive::core::nodes::Node> node);
 std::shared_ptr<ext::nodes::ExDepthBone> firstDepthBoneChild(std::shared_ptr<ext::nodes::ExDepthBone> bone);

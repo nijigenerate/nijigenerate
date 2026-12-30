@@ -536,6 +536,7 @@ RetainedStringSlice ngRigReviewEvidenceLabel(RetainedStringSlice value, RigRevie
     static const std::pair<std::string_view, String> labels[] = {
         labelEntry("explicit_override", "Explicit review setting"),
         labelEntry("model_name_and_ancestry_candidate", "Material name and parent hierarchy"),
+        labelEntry("garment_family_contact", "Material name and parent hierarchy"),
         labelEntry("full_body_backdrop_alpha_perimeter", "Background detected from alpha extent"),
         labelEntry("imported_clipping_receiver", "Inherited from clipping receiver"),
         labelEntry("local_mechanism_without_anatomy", "Local mechanism without anatomical support"),

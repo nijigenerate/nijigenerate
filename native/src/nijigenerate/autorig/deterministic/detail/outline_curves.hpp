@@ -136,6 +136,17 @@ public:
         // Use a consistent open end at a vertex lying exactly on the cut.
         const auto y=edge[1]+height*1.e-8;
         std::map<Edge,Crossing> cut;
+        // A sheet may occupy several disjoint intervals at the same height.
+        // Keep projected coverage separate from the mesh links used to trace the side.
+        struct Interval {
+            double inner;
+            Edge outer;
+        };
+        std::vector<Interval> spans;
+        const auto outward=[&](const Edge& e) {
+            const auto& p=cut.at(e).point;
+            return std::pair{sign*p[0],p[2]};
+        };
         for (const auto index : rows[bin(y)]) {
             const auto& t=faces[index];
             Edge ends[2];
@@ -150,6 +161,8 @@ public:
                     std::lerp(points[a][2],points[b][2],u)};
             }
             if (count!=2) continue;
+            if (outward(ends[1])<outward(ends[0])) std::swap(ends[0],ends[1]);
+            spans.push_back({outward(ends[0]).first,ends[1]});
             const auto a=points[t[0]],b=points[t[1]],c=points[t[2]];
             const auto nx=(b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1]);
             const auto ny=(b[2]-a[2])*(c[0]-a[0])-(b[0]-a[0])*(c[2]-a[2]);
@@ -160,13 +173,26 @@ public:
             for (unsigned j=0;j<2;++j)
                 cut.at(ends[j]).links.push_back({ends[1-j],points[witness],lateral});
         }
-        if (cut.empty()) return {};
-        const auto start=std::ranges::max_element(cut,{},[&](const auto& entry) {
-            const auto& p=entry.second.point;
-            return std::pair{sign*p[0],p[2]};
-        });
-        const auto& rim=start->second;
-        if (rim.links.size()!=2 || std::abs(edge[0]-rim.point[0])>tolerance) return {};
+        // Merge overlapping intervals before matching the painted edge. An interior
+        // seam is not a silhouette, and a separate panel must not hide a local rim.
+        std::ranges::sort(spans,{},&Interval::inner);
+        std::optional<Edge> start;
+        double best=tolerance;
+        for (std::size_t i=0;i<spans.size();) {
+            auto outer=spans[i++].outer;
+            while (i<spans.size() && spans[i].inner<=outward(outer).first) {
+                if (outward(spans[i].outer)>outward(outer)) outer=spans[i].outer;
+                ++i;
+            }
+            const auto gap=std::abs(edge[0]-cut.at(outer).point[0]);
+            if (gap<=best) {
+                start=outer;
+                best=gap;
+            }
+        }
+        if (!start) return {};
+        const auto& rim=cut.at(*start);
+        if (rim.links.size()!=2) return {};
         auto near=rim.links[0],far=rim.links[1];
         const auto slope=[&](const Link& link) {
             const auto& p=cut.at(link.end).point;
@@ -175,8 +201,8 @@ public:
         if (slope(near)<slope(far)) std::swap(near,far);
         if (slope(near)<=slope(far) || !near.lateral) return {};
         std::vector<XYZ> path{cut.at(near.end).point,rim.point,near.witness};
-        auto from=start->first;
-        while (far.lateral && far.end!=start->first && path.size()/3<=cut.size()) {
+        auto from=*start;
+        while (far.lateral && far.end!=*start && path.size()/3<=cut.size()) {
             const auto& next=cut.at(far.end);
             const auto& current=cut.at(from).point;
             if (sign*(next.point[0]-current[0])>1.e-8 || next.point[2]>=current[2]) break;
@@ -226,10 +252,10 @@ inline double exposure(std::span<const XY> path,double sign,XY inherited,double 
         if (!facing(j) || x<=end) break;
         end=x;
     }
-    // Do not turn a subpixel change of facing into a jump across an
-    // existing mismatch between the painted outline and the fitted surface.
+    // Only the part of the newly visible strip not already covered by the grid
+    // can extend the artwork. A gap behind its front edge belongs to the grid.
     const auto visible=std::min(1.,(end-start)/pixel);
-    return visible*std::max(0.,end-sign*inherited[0]);
+    return visible*std::max(0.,end-std::max(start,sign*inherited[0]));
 }
 
 struct Motion {

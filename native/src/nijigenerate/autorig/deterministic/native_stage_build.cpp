@@ -115,10 +115,21 @@ void movePreservingFrame(NodeRef unit,NodeRef parent,std::optional<std::size_t> 
     const auto parentSort=parent->zSortNoOffset();
     property<ZSortCommand>(unit,[&] { return absoluteSort-parentSort; });
 }
-Json scopeOf(NodeRef node) {
-    NativeVector<std::uint32_t> ids;
-    for(auto p=node->parentPtr();p;p=p->parentPtr())if(p->typeId().find("Composite")!=std::string::npos)ids.insert(ids.begin(),p->getUUID());
-    JsonArray out;for(auto id:ids)out.append(id);return out;
+void captureDrawOrder(Json& target, const NodeRef& part) {
+    NativeVector<NodeRef> composites;
+    for (auto p=part->parentPtr(); p; p=p->parentPtr()) {
+        if (p->typeId().find("Composite")!=std::string::npos)
+            composites.insert(composites.begin(),p);
+    }
+    JsonArray ids, sorts;
+    for (const auto& node : composites) {
+        ids.append(node->getUUID());
+        sorts.append(static_cast<double>(node->zSortNoOffset()));
+    }
+    assignNative(target,"absolute_zsort",static_cast<double>(part->zSortNoOffset()));
+    assignNative(target,"relative_zsort",part->relZSort());
+    assignNative(target,"composite_scope",ids);
+    assignNative(target,"composite_zsort",sorts);
 }
 
 void orderPinnaFronts(const PuppetRef& puppet,const Json& state,const Json& program) {
@@ -439,8 +450,8 @@ Json buildRig(Json state,Json program,Task task,framework::AutoRigTargetAssociat
             const auto direction=partInverse*rootMatrix;
             auto dx=mul(direction,{1,0,0,0}),dy=mul(direction,{0,1,0,0});
             assignNative(target,"root_to_local_direction",array({dx[0],dy[0],dx[1],dy[1]}));
-            assignNative(target,"absolute_zsort",static_cast<double>(part->zSortNoOffset()));
-            assignNative(target,"relative_zsort",part->relZSort());assignNative(target,"composite_scope",scopeOf(part));targets.append(target);
+            captureDrawOrder(target,part);
+            targets.append(target);
         }
         if (humanoid) for (auto definition : indexNative(indexNative(program,"hierarchy"),"groups").sourceArrayValue()) {
             auto domain=definition.sourceIndexValue("parent").sourceObjectRef().if_contains("grid_domain");
@@ -501,9 +512,8 @@ Json buildRig(Json state,Json program,Task task,framework::AutoRigTargetAssociat
             for(auto unit:units)movePreservingFrame(unit,origin);
         }
         orderPinnaFronts(puppet,state,program);
-        for(auto& target:targets) {auto part=puppet->findNodeById(uuid(indexNative(target,"part")));
-            assignNative(target,"absolute_zsort",static_cast<double>(part->zSortNoOffset()));
-            assignNative(target,"relative_zsort",part->relZSort());assignNative(target,"composite_scope",scopeOf(part));}
+        for (auto& target:targets)
+            captureDrawOrder(target,puppet->findNodeById(uuid(indexNative(target,"part"))));
         // Reparented parts must not keep the old composite's offscreen matrices.
         // Invalidate emptied composites too, otherwise their cached eyes remain visible.
         const auto refreshRendering = [&](auto&& self, NodeRef node) -> void {
@@ -522,8 +532,6 @@ Json buildRig(Json state,Json program,Task task,framework::AutoRigTargetAssociat
             ngRigString(program,stringLiteralEvidence("kind"),stringLiteralEvidence("humanoid"))));
         Json originIds=core::settings::SettingsJsonObject{};for(auto [name,node]:origins)assignNative(originIds,name,node->getUUID());
         assignNative(result,"material_origins",originIds);assignNative(result,"rigRoot",root->getUUID());assignNative(result,"targets",targets);
-        if (const auto attachment=program.sourceObjectRef().if_contains("neck_pitch_attachment"))
-            assignNative(result,"neck_pitch_attachment",*attachment);
         assignNative(result,"program_sha256",indexNative(program,"content_sha256"));
     });
     // The registered layout already defines the local axes for every surface.

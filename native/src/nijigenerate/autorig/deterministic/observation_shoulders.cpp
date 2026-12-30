@@ -162,6 +162,13 @@ Json ngRigPrepareShoulders(Json state, Json program, Context context) {
         SideIdHash, std::equal_to<std::uint64_t>> sides;
     for (auto carrier : at(program, "carriers").as_array())
         sides[ngRigUnsigned(at(carrier, "part"))] = at(carrier, "side").as_string();
+    struct Cap {
+        bool hasContour = false;
+        double score = 0.;
+        std::size_t pair = 0;
+        compat::Slice<Point2> contact;
+    };
+    std::array<Cap,2> caps;
     for (auto material : at(state, "materials").as_array()) {
         if (at(material, "static").as_bool() || at(material, "role").as_string().view() != "arm"
             || !object(material).if_contains("alpha_runs_32")) continue;
@@ -203,6 +210,62 @@ Json ngRigPrepareShoulders(Json state, Json program, Context context) {
         pair["matching"] = fraction >= .6 && span >= .18 * length; pair["matched_fraction"] = fraction; pair["matched_span"] = span;
         pair["upper_arm_length"] = length; pair["origin"] = pointJson(origin); pair["up"] = pointJson(up);
         pair["tangent"] = pointJson(tangent); pair["arm_axis"] = pointJson(axis); pairs.append(Json(pair));
+
+        // A sleeve cap can end inside the painted torso. Test the joint itself
+        // in arm coordinates, independently of the sampling density of either rim.
+        auto& cap = caps[side.view()=="L" ? 0 : 1];
+        cap.hasContour |= pair["matching"].as_bool();
+        if (cap.hasContour || object(material).if_contains("receiver")) continue;
+        const Point2 across{axis[1],-axis[0]};
+        const auto sample = [&](double x,double y) {
+            return Point2{origin[0]+length*(x*across[0]+y*axis[0]),
+                          origin[1]+length*(x*across[1]+y*axis[1])};
+        };
+        compat::Slice<Point2> probes;
+        constexpr double step=.03;
+        for (int y=-10;y<=4;++y) for (int x=-10;x<=10;++x)
+            if (x*x+y*y<=100) probes.append(sample(x*step,y*step));
+        const auto support=compat::RetainedString::fromStaticLiteral("alpha_runs_32");
+        compat::Slice<bool> painted;
+        if (ngRigAlphaCoverage(material,probes,support,&painted)<.18) continue;
+        compat::Slice<Point2> sleeve;
+        for (std::size_t i=0;i<probes.size();++i) if (painted[i]) sleeve.append(probes[i]);
+        compat::Slice<bool> overlap;
+        const auto coverage=ngRigAlphaCoverage(body,sleeve,support,&overlap);
+        if (coverage<.6) continue;
+        compat::Slice<Point2> contact;
+        double left=INFINITY,right=-INFINITY,top=INFINITY,bottom=-INFINITY;
+        for (std::size_t i=0;i<sleeve.size();++i) if (overlap[i]) {
+            const auto p=sleeve[i];
+            const double dx=p[0]-origin[0],dy=p[1]-origin[1];
+            const double x=dx*across[0]+dy*across[1],y=dx*axis[0]+dy*axis[1];
+            left=std::min(left,x); right=std::max(right,x);
+            top=std::min(top,y); bottom=std::max(bottom,y);
+            contact.append(p);
+        }
+        if (right-left<.18*length || top>=0. || bottom<=0. || bottom-top<.12*length) continue;
+        // Require an actual upper arm leaving the torso, not a trim at the shoulder.
+        compat::Slice<Point2> distal;
+        for (auto p : ngRigPoints(at(material,"cloud"))) {
+            const double t=((p[0]-origin[0])*axis[0]+(p[1]-origin[1])*axis[1])/length;
+            if (t>=.55 && t<=.85) distal.append(p);
+        }
+        if (distal.empty() || ngRigAlphaCoverage(body,distal,support)>.5) continue;
+        pair["cap_coverage"]=coverage;
+        pair["cap_span"]=right-left;
+        const double score=coverage*contact.size();
+        if (score>cap.score) {
+            cap.score=score;
+            cap.pair=pairs.size()-1;
+            cap.contact=contact;
+        }
+    }
+    for (const auto& cap : caps) {
+        if (cap.hasContour || cap.contact.empty()) continue;
+        auto pair=pairs[cap.pair];
+        object(pair)["matching"]=true;
+        object(pair)["rim_points"]=ngRigPointsJson(cap.contact);
+        object(pair)["rim_radius"]=.03*ngRigNumber(at(pair,"upper_arm_length"));
     }
     return pairs;
 }
@@ -291,8 +354,8 @@ Json ngRigPrepareHipAttachments(Json state, Json program, Context context) {
             for (const auto value : region) seamRegion.append(value);
             core::settings::SettingsJsonObject pair;
             pair["kind"]="hip_attachment";
-            // The thigh's proximal segment owns the shared pose. The pelvis
-            // connects to that segment through the common Welding path.
+            // Preserve the weld direction. The thigh grid follows the fitted
+            // pelvis at this contact before the paired vertices are welded.
             pair["source"]=torsoId;
             pair["target"]=at(thigh,"uuid");
             pair["side"]=core::settings::SettingsString(compat::RetainedString(side));

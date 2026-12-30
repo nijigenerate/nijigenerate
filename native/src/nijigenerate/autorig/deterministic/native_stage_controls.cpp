@@ -147,23 +147,41 @@ Json applyControls(Json state, Task task) {
             if (task->targetScope())
                 task->recordUnit({{target->getUUID()}, framework::AutoRigTaskState::Succeeded, {}});
         }
-        for (auto operation : indexNative(compiled, "draw_order").sourceArrayValue()) {
-            auto node = puppet->findNodeById(uuid(indexNative(operation, "part")));
-            enforceNative(bool(node),"Facial draw-order target disappeared",1256);
+        const auto setSort=[&](const NodeRef& node,float relative) {
             auto context = editorContext({node});
             context->inspectors({panels::inspector::ngCreateInspector<commands::inspector::apply_node::NodeApplyInspector>(
                 panels::inspector::Selection<nicxlive::core::nodes::Node>{node},
                 panels::inspector::ModelEditSubMode::Layout)});
             auto apply = createNativeObject<commands::inspector::apply_node::ZSortCommand>();
-            apply->value = static_cast<float>(ngRigNumber(indexNative(operation, "relative_zsort")));
-            commandSource(
-                [&] {
-                    return apply;
-                },
-                [&] {
-                    return context;
-                });
-            enforceNative(std::abs(node->relZSort() - apply->value) < 1e-6,"Facial draw-order readback failed",1260);
+            apply->value=relative;
+            commandSource([&] { return apply; },[&] { return context; });
+            enforceNative(std::abs(node->relZSort()-relative)<1e-6,"Facial draw-order readback failed",1260);
+        };
+        for (const auto& operation:indexNative(compiled,"draw_order").sourceArrayValue()) {
+            auto node=puppet->findNodeById(uuid(indexNative(operation,"part")));
+            enforceNative(bool(node),"Facial draw-order target disappeared",1256);
+            // The face is also the transform parent of the facial mechanisms.
+            // Moving its paint behind them must not move their paint with it.
+            // Scope membership is recorded on parts. A composite carrying
+            // an accepted mechanism is its draw unit at the parent's level.
+            const auto carriesTarget=[&](auto&& self,const NodeRef& unit) -> bool {
+                if (task->acceptsTarget(unit->getUUID())) return true;
+                if (unit->typeId().find("Composite")==std::string::npos) return false;
+                for (const auto& child:unit->childrenList())
+                    if (self(self,child)) return true;
+                return false;
+            };
+            std::vector<std::pair<NodeRef,float>> children;
+            for (const auto& child:node->childrenList()) {
+                if (carriesTarget(carriesTarget,child))
+                    children.emplace_back(child,child->zSortNoOffset());
+            }
+            const auto wanted=static_cast<float>(ngRigNumber(indexNative(operation,"absolute_zsort")));
+            setSort(node,node->relZSort()+(wanted-node->zSortNoOffset()));
+            for (const auto& [child,original]:children) {
+                const auto delta=original-child->zSortNoOffset();
+                if (delta!=0.f) setSort(child,child->relZSort()+delta);
+            }
             if (task->targetScope())
                 task->recordUnit({{node->getUUID()}, framework::AutoRigTaskState::Succeeded, {}});
         }

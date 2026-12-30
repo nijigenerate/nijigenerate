@@ -10,24 +10,6 @@ using ext::nodes::ExDepthBone;
 using nicxlive::core::nodes::Node;
 using nicxlive::core::math::Vec3;
 
-BoneQuaternion depthEditRotation(float pitch, float yaw, float roll) {
-    // inmath's positional signature is (real roll, real pitch, real yaw).
-    // Preserve float negation before widening the original application inputs.
-    const long double sourceRoll = static_cast<long double>(-pitch);
-    const long double sourcePitch = static_cast<long double>(-yaw);
-    const long double sourceYaw = static_cast<long double>(roll);
-    const auto cr = std::cos(sourceRoll / 2.0L);
-    const auto cp = std::cos(sourcePitch / 2.0L);
-    const auto cy = std::cos(sourceYaw / 2.0L);
-    const auto sr = std::sin(sourceRoll / 2.0L);
-    const auto sp = std::sin(sourcePitch / 2.0L);
-    const auto sy = std::sin(sourceYaw / 2.0L);
-    return {static_cast<float>(cr * cp * cy + sr * sp * sy),
-        static_cast<float>(sr * cp * cy - cr * sp * sy),
-        static_cast<float>(cr * sp * cy + sr * cp * sy),
-        static_cast<float>(cr * cp * sy - sr * sp * cy)};
-}
-
 Vec3 depthBoneNodeRestPosition(std::shared_ptr<ExDepthRigRoot> root, std::shared_ptr<Node> node) {
     Vec3 result{0.0f, 0.0f, 0.0f};
     auto cursor = node;

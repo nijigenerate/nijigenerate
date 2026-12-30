@@ -21,6 +21,8 @@ std::string detail::nameTokens(compat::RetainedStringSlice name) {
         {"手のひら","hand"},{"人差し指","finger"},{"親指","thumb"},{"中指","finger"},
         {"薬指","finger"},{"小指","finger"},{"後頭部","back_head"},{"後ろ髪","back_hair"},
         {"前髪","front_hair"},{"横髪","side_hair"},{"髪飾り","headwear"},
+        {"まぶた上","upper_eyelid"},{"まぶた下","lower_eyelid"},{"上まぶた","upper_eyelid"},
+        {"下まぶた","lower_eyelid"},{"口-輪郭","mouth_outline"},{"口輪郭","mouth_outline"},
         {"下まつ毛","lower_eyelash"},{"まつ毛","eyelash"},{"まぶた","eyelid"},
         {"眉毛","eyebrow"},{"目尻","eye_corner"},{"二重","lid_fold"},{"白目","sclera"},
         {"瞳","iris"},{"上唇肌","upper_lip_skin"},{"下唇肌","lower_lip_skin"},
@@ -31,7 +33,7 @@ std::string detail::nameTokens(compat::RetainedStringSlice name) {
         {"顔面","face"},{"胴体","torso"},{"胸","breast"},{"首","neck"},
         {"腕上","upper_arm"},{"腕下","lower_arm"},{"脚上","upper_leg"},{"脚下","lower_leg"},
         {"腕r","arm_r"},{"腕l","arm_l"},{"脚r-輪郭","leg_r_outline"},{"脚l-輪郭","leg_l_outline"},
-        {"ニーソ","stocking"},{"脚","leg"},{"足","foot"},{"内耳","inner_ear"},{"耳","ear"},
+        {"輪郭","_outline"},{"ニーソ","stocking"},{"脚","leg"},{"足","foot"},{"内耳","inner_ear"},{"耳","ear"},
         {"ドレス裾","skirt"},{"ドレス","dress"},{"スカート","skirt"},{"袖","sleeve"},
         {"襟","collar"},{"帯","belt"},{"しっぽ","tail"},{"ハイライト","_highlight"},
         {"リボン","_ribbon"},{"ベルト","_belt"},{"紐","_cord"},{"影","_shadow"}}) {
@@ -55,6 +57,8 @@ std::string detail::nameTokens(compat::RetainedStringSlice name) {
     // PSD labels can join a Japanese lock name directly to a side or centre marker.
     static const std::regex hairSideMarker("(^|_)((?:front|side|back)_?hair)([lrc])(?=_|$)");
     result=std::regex_replace(result,hairSideMarker,"$1$2_$3");
+    static const std::regex featureSide("(^|_)(eyebrow|eyelid|eyelash)([lr])(?=_|$)");
+    result=std::regex_replace(result,featureSide,"$1$2_$3");
     // These nonoverlapping aliases have no order-dependent replacements.
     for(auto [source,target]:std::array<std::pair<std::string_view,std::string_view>,13>{{
         {"irides","iris"},{"eyewhite","sclera"},{"eye_white","sclera"},{"eyeslash","eyelash"},{"eylid","eyelid"},
@@ -75,8 +79,9 @@ compat::RetainedStringSlice detail::semanticRole(compat::RetainedStringSlice nam
     if(test("fox_decor|plush|baggage|objects",joined+"_"+n))return featureLiteral("pelvis_accessory");
     if(test("(^|_)(mouth|lip|tongue|teeth)(_|$)"))return featureLiteral("face_feature");
     for(const auto& parent:parents)if(test("^mouth(?:_composite)?$",parent))return featureLiteral("face_feature");
-    if(test("(^|_)(eyebrow|brow|sclera|eyeball|iris|pupil|canthus|eye_corner|side_eyelash|eyelid|eyeline|lid|lash|eyelash|double_eyelid)(_|$)|(^|_)eye_(white|highlight|light)(_|$)|^nose(?:_[0-9]+)?$"))return featureLiteral("face_feature");
+    if(test("(^|_)(eyebrows?|brows?|sclera|eyeball|iris|pupil|canthus|eye_corner|side_eyelash|eyelid|eyeline|lid|lash|eyelash|double_eyelid)(_|$)|(^|_)eye_(white|highlight|light)(_|$)|^nose(?:_[0-9]+)?$"))return featureLiteral("face_feature");
     if(test("^(face(?:_(?:base|skin|line))?|head_skin|head)(?:_[0-9]+)?$"))return featureLiteral("face");
+    if(test("^face_outline(?:_[0-9]+)?$"))return featureLiteral("face_feature");
     if(test("^(?:(?:nose|face)_(?:shade|shadow|highlight)|(?:shade|shadow|highlight)_(?:nose|face))(?:_[0-9]+)?$"))return featureLiteral("face_feature");
     if(test("^neck(?:_(?:shade|shadow|highlight))?(?:_[0-9]+)?$"))return featureLiteral("neck");
     if(test("(^|_)(back_head|backhead|head_back|occiput)(_|$)"))return featureLiteral("hair_back");
@@ -124,7 +129,7 @@ compat::RetainedStringSlice ngRigMaterialFeature(compat::RetainedStringSlice nam
             featureLiteral("mouth_lower_lip");
         return featureLiteral("mouth");
     }
-    if (test("(^|_)(eyebrow|brow)(_|$)")) return featureLiteral("brow");
+    if (test("(^|_)(eyebrows?|brows?)(_|$)")) return featureLiteral("brow");
     bool eye = test("(^|_)eye(_|$)");
     for (auto parent : ancestors)
         if (matches(nameTokens(parent), "(^|_)eye(_|$)")) eye = true;

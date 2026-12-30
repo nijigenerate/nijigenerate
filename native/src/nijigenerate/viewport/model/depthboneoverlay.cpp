@@ -66,6 +66,8 @@ DepthBoneOverlayGeometry buildDepthBoneOverlayGeometry(Root root, Bone selectedB
 void drawDepthBones(Root root, Bone selectedBone) {
     auto geometry = buildDepthBoneOverlayGeometry(root, selectedBone);
     if (!root) return;
+    // Debug line width persists across frames, including physics overlays.
+    inDbgLineWidth(1.0f);
     if (!geometry.lines.empty()) {
         inDbgSetBuffer(geometry.lines);
         inDbgDrawLines({0.55f, 0.75f, 1, 1}, root->transform().matrix());

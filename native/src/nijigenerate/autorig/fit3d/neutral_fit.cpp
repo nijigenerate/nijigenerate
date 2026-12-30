@@ -8,6 +8,7 @@
 #include "torso_embedded.hpp"
 
 #include <nijigenerate/core/processing_checkpoint.hpp>
+#include <nijigenerate/ext/nodes/standard_depth_slot.hpp>
 #include <boost/json.hpp>
 #include <numbers>
 #include <set>
@@ -181,7 +182,7 @@ Image faceArtwork(const NeutralModel& model,const Mask& face,RGB color) {
 
 std::pair<Surface,Surface> fitHead(const Template& stock,const M40TemplateFit& fitter,
     const NeutralModel& model,const TrunkRegistration& trunk,const FittingRoles& art,
-    const FaceMesh* adjustedHead,RGB color) {
+    const FaceMesh* adjustedHead,RGB color,const XYZ* headAxis) {
     Surface guide;
     guide.mask=art.face;
     guide.zone="head";
@@ -278,6 +279,13 @@ std::pair<Surface,Surface> fitHead(const Template& stock,const M40TemplateFit& f
     auto surface=fitter.makeSurface("Neck","Neck",std::move(fitted),guide,{{"head_section_y",fit.contactY()}});
     const auto section=M40Slices(std::array{MeshView{surface.points,surface.faces}}).at(fit.contactY());
     surface.details["head_section_center"]=boost::json::array{section[0],fit.contactY(),section[2]};
+    if (headAxis) {
+        // Translate the whole head before deriving the scalp, ears and hair.
+        // Keep the fitted neck surface independent of the head placement.
+        const auto shift=(*headAxis)[2]-section[2];
+        for (auto& p : chart.points) p[2]+=shift;
+        chart.details["head_depth_offset_px"]=offset+shift;
+    }
     return {std::move(chart),std::move(surface)};
 }
 
@@ -916,8 +924,27 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
         const auto at=torsoSections.at(joint[1]);
         return XYZ{joint[0],joint[1],at[2]};
     };
-    for (const auto* name : {"Spine","Chest","Clavicle.L","Clavicle.R"})
-        if (const auto origin=j.find(name);origin!=j.end()) result.bodyJoints[name]=center(origin->second);
+    // The lower cervical pivot belongs to the trunk. The head contact used
+    // below is at the opposite end of the neck and has its own depth frame.
+    using Slot=ext::nodes::StandardDepthSlot;
+    double cervicalDepth=inf;
+    XYZ* neckBase=nullptr;
+    for (const auto& spec : ext::nodes::standardDepthSlots) {
+        const bool collar=spec.slot==Slot::ClavicleL || spec.slot==Slot::ClavicleR;
+        if (!collar && spec.slot!=Slot::Spine && spec.slot!=Slot::Chest && spec.slot!=Slot::Neck) continue;
+        const auto origin=j.find(spec.templateKey);
+        if (origin==j.end()) continue;
+        auto& pivot=result.bodyJoints[std::string(spec.templateKey)];
+        pivot=center(origin->second);
+        if (collar) {
+            // Place the cervical axis halfway from the clavicle roots to the
+            // posterior surface at their own height, independent of model scale.
+            const auto back=torsoSections.depthBounds(pivot[1])[0];
+            cervicalDepth=std::min(cervicalDepth,mix(pivot[2],back,.5));
+        }
+        if (spec.slot==Slot::Neck) neckBase=&pivot;
+    }
+    if (neckBase) (*neckBase)[2]=std::min((*neckBase)[2],cervicalDepth);
     auto chestGuide=guide;
     chestGuide.zone="chest";
     chestGuide.mask=art.chest;
@@ -928,7 +955,7 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
         bust[i].details["model_side"]=i ? "R" : "L";
         parts.emplace(bust[i].name,std::move(bust[i]));
     }
-    auto [head,neck]=fitHead(stock,fitter,model,trunk,art,adjustedHead,color);
+    auto [head,neck]=fitHead(stock,fitter,model,trunk,art,adjustedHead,color,neckBase);
     parts.emplace("Neck",std::move(neck));
     std::vector<Triangle> posterior;
     for (std::size_t i=0;i<head.faces.size();++i) if (!head.textured[i]) posterior.push_back(head.faces[i]);

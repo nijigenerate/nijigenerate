@@ -544,11 +544,19 @@ void fitCrownEars(Json& program,detail::RegisteredStringAA<Json>& fields,
             // not another side of the pinna. Match the receiver's sampled
             // field, including its lattice, so welding cannot shear the fur.
             const auto bounds=ngRigNumbers(at(layer.material,"bounds"));
-            if (i>0 && i+1<layers.size() && tip[1]<bounds[1]) {
+            if (i>0 && tip[1]<bounds[1]) {
                 const auto tuft=ngRigPoints(at(layer.material,"cloud"));
                 double best=.5;const Json* receiver=nullptr;
                 for (std::size_t j=0;j<i;++j) {
-                    const double cover=observation::ngRigAlphaCoverage(layers[j].material,tuft,text("alpha_runs_32"),nullptr);
+                    const auto& base=layers[j].material;
+                    const auto cover=observation::ngRigAlphaCoverage(base,tuft,text("alpha_runs_32"),nullptr);
+                    // A front sheet can also be paint. Require an inset on both
+                    // ends and nearly complete support to preserve real rims.
+                    if (i+1==layers.size()) {
+                        const auto outer=ngRigNumbers(at(base,"bounds"));
+                        const double inset=.025*std::min(bounds[2]-bounds[0],bounds[3]-bounds[1]);
+                        if (cover<.98 || bounds[1]<=outer[1]+inset || bounds[3]>=outer[3]-inset) continue;
+                    }
                     if (cover>best) {best=cover;receiver=layers[j].grid;}
                 }
                 if (receiver) {
@@ -563,6 +571,73 @@ void fitCrownEars(Json& program,detail::RegisteredStringAA<Json>& fields,
     }
     set(program,"pinna_front_parts",Json(frontParts));
     attachEarPendants(program,fields,materials,frame,center[0],eye,attachments);
+}
+
+void coupleBodyPitchDrivers(SettingsJsonArray& drivers, const Json& spine, const Json& chest,
+        const Json& neck, const Json& head, const std::array<Json,2>& thighs, const std::array<Json,2>& shins) {
+    const auto driverIndex=[&](const Json& bone,std::string_view property) {
+        for (std::size_t i=0;i<drivers.size();++i) {
+            const auto& d=drivers[i];
+            if (at(d,"bone")==bone && at(d,"parameter").as_string().view()=="Body::Yaw-Pitch" &&
+                at(d,"binding").as_string().view()==property) return i;
+        }
+        enforce(false,"Missing body rotation driver",265);
+        return drivers.size();
+    };
+    const auto keys=[&](std::size_t i) { return at(drivers[i],"values").sourceArrayValue(); };
+    const auto spinePitch=keys(driverIndex(spine,"transform.r.x"));
+    const auto chestPitch=keys(driverIndex(chest,"transform.r.x"));
+    enforce(spinePitch.size()==chestPitch.size(),"Torso pitch driver keys differ",265);
+    const auto bodyPitch = ngRigNumber(templates::ngRigHumanoidPrior().sourceIndexValue("drivers")
+        .sourceIndexValue("body_pitch_degrees")) * std::numbers::pi / 180.;
+    SettingsJsonArray neckPitch, headPitch;
+    for (std::size_t i=0;i<spinePitch.size();++i) {
+        const auto key=at(spinePitch[i],"key");
+        enforce(key==at(chestPitch[i],"key"),"Torso pitch driver keys differ",265);
+        // On extension the neck inherits both rotations. Keep its own axis
+        // upright while the head remains free to follow the face controls.
+        const auto inherited=ngRigNumber(at(spinePitch[i],"value"))+ngRigNumber(at(chestPitch[i],"value"));
+        const auto pitch=ngRigPoint(key)[1];
+        const auto value=pitch>0. ? -inherited : 0.;
+        neckPitch.append(object({objectField("key",key),objectField("value",value)}));
+        // The template gives the desired facing pitch. The joint already
+        // inherits the trunk and neck. Face keys add their own local look.
+        const auto local=pitch*bodyPitch-(inherited+value);
+        headPitch.append(object({objectField("key",key),objectField("value",local)}));
+    }
+    drivers.append(object({objectField("parameter",literalKey("Body::Yaw-Pitch")),objectField("bone",neck),
+        objectField("binding",literalKey("transform.r.x")),objectField("values",neckPitch)}));
+    drivers.append(object({objectField("parameter",literalKey("Body::Yaw-Pitch")),objectField("bone",head),
+        objectField("binding",literalKey("transform.r.x")),objectField("values",headPitch)}));
+
+    const auto orientFlexion=[&](const Json& bone,double sign) {
+        const std::array indices{driverIndex(bone,"transform.r.x"),driverIndex(bone,"transform.r.y"),
+            driverIndex(bone,"transform.r.z")};
+        const auto x=keys(indices[0]),y=keys(indices[1]),z=keys(indices[2]);
+        enforce(x.size()==y.size() && x.size()==z.size(),"Leg rotation driver keys differ",265);
+        std::array<SettingsJsonArray,3> values;
+        for (std::size_t i=0;i<x.size();++i) {
+            const auto key=at(x[i],"key");
+            enforce(key==at(y[i],"key") && key==at(z[i],"key"),"Leg rotation driver keys differ",265);
+            std::array angles{ngRigNumber(at(x[i],"value")),ngRigNumber(at(y[i],"value")),
+                ngRigNumber(at(z[i],"value"))};
+            if (ngRigPoint(key)[1]<0. && sign*angles[0]<0.) {
+                // Reflect the local rotation through the XY plane. For Rz Ry Rx
+                // this reverses flexion while retaining the inward knee swing.
+                angles[0]=-angles[0];
+                angles[1]=-angles[1];
+            }
+            for (std::size_t j=0;j<angles.size();++j)
+                values[j].append(object({objectField("key",key),objectField("value",angles[j])}));
+        }
+        for (std::size_t j=0;j<indices.size();++j) set(drivers[indices[j]],"values",values[j]);
+    };
+    for (std::size_t side=0;side<thighs.size();++side) {
+        // Node coordinates have +Y down and +Z forward. Flexion moves the
+        // knee forward from the hip and the ankle back from the knee.
+        orientFlexion(thighs[side],1.);
+        orientFlexion(shins[side],-1.);
+    }
 }
 
 void coupleHeadLookDrivers(SettingsJsonArray& drivers, const Json& lookKey) {
@@ -818,9 +893,25 @@ Json ngRigRegisterProgram(Json program, Json observation) {
         }
     }
     for(auto& [name,bone]:bones) set(bone,"pose_origin_z",ngRigNumber(at(at(common,"bone_z"),name.view()))*torso);
-    const auto clavicleLeft = ngRigNumber(at(aa(bones,"Clavicle.L",243),"pose_origin_z"));
-    const auto clavicleRight = ngRigNumber(at(aa(bones,"Clavicle.R",244),"pose_origin_z"));
-    set(aa(bones,"Chest",243),"pose_origin_z",dmin(clavicleLeft,clavicleRight));
+    const auto shoulderDepth = [&](std::string_view endpoint) {
+        const auto key = aa(byEndpoint,endpoint,243);
+        return ngRigNumber(at(aa(bones,key.as_string().view(),243),"pose_origin_z"));
+    };
+    const auto collarDepth = dmin(shoulderDepth("shoulder.L"),shoulderDepth("shoulder.R"));
+    set(aa(bones,chestKey.as_string().view(),243),"pose_origin_z",collarDepth);
+    // Without a fitted trunk, estimate the posterior quarter from the template
+    // neck section in the same face-width units used to fit the head.
+    const auto& baseSection=head_template::neck.back();
+    const auto faceSpan=faceBounds[2]-faceBounds[0];
+    const auto neckDepth=collarDepth-.25*(baseSection[2]-baseSection[3])*(faceSpan>0. ? faceSpan : width);
+    for (const auto& key : {neckKey,lookKey}) {
+        auto& bone = aa(bones,key.as_string().view(),244);
+        set(bone,"pose_origin_z",neckDepth);
+        for (const auto& end : {literalKey("head"),literalKey("tail")}) {
+            const auto point = ngRigNumbers(at(bone,end.view()));
+            set(bone,end,array({point[0],point[1],neckDepth}));
+        }
+    }
     for(auto spec:at(common,"support_bones").sourceArrayValue()) {
         auto f=aa(frames,at(spec,"frame").as_string().view(),246); auto head=f.fromFrame(ngRigPoint(at(spec,"head"))),tail=f.fromFrame(ngRigPoint(at(spec,"tail")));
         auto z=ngRigNumbers(at(spec,"rest_z")); double pose=ngRigNumber(at(spec,"pose_origin_z"))*torso;
@@ -865,7 +956,6 @@ Json ngRigRegisterProgram(Json program, Json observation) {
             property.as_string().view()=="transform.r.z") continue;
         const bool bodyAngles = parameter.as_string().view() == "Body::Yaw-Pitch";
         const bool sharedBodyYaw = bodyAngles && bone == spineKey && property.as_string().view() == "transform.r.y";
-        const bool counterChestPitch = bodyAngles && bone == chestKey && property.as_string().view() == "transform.r.x";
         double scale = sharedBodyYaw ? .5 : (unit.view()=="torso_length" ? torso : 1.);
         if (parameter.as_string().view() == "Face::Yaw-Pitch" &&
             bone == lookKey && property.as_string().view() == "transform.r.y") {
@@ -873,27 +963,23 @@ Json ngRigRegisterProgram(Json program, Json observation) {
             const auto templateMagnitude = std::abs(ngRigNumber(at(end,std::size_t{0})));
             scale = headYawDegrees * std::numbers::pi / (180. * templateMagnitude);
         }
-        SettingsJsonArray neckPitch;
         for(std::size_t i=0;i<xs.size();++i) for(std::size_t j=0;j<ys.size();++j) {
             const auto pitch = indexed(ys,j,269);
             const auto key = array({indexed(xs,i,269),pitch});
             const auto value = ngRigNumber(at(at(at(curve,"values"),i),j))*scale;
             values.append(object({objectField("key",key),objectField("value",value)}));
-            // On backward lean, keep the spine tilt without adding the chest's extension to the neck.
-            if (counterChestPitch)
-                neckPitch.append(object({objectField("key",key),objectField("value",pitch > 0. ? -value : 0.)}));
         }
         drivers.append(object({objectField("parameter",parameter),objectField("bone",bone),
             objectField("binding",property),objectField("values",values)}));
-        if (counterChestPitch)
-            drivers.append(object({objectField("parameter",parameter),objectField("bone",neckKey),
-                objectField("binding",property),objectField("values",neckPitch)}));
         // Pelvis-owned surfaces need yaw too. Spine inherits half of the turn
         // through its parent and contributes the remaining half locally.
         if (sharedBodyYaw)
             drivers.append(object({objectField("parameter",parameter),objectField("bone",pelvisKey),
                 objectField("binding",property),objectField("values",values)}));
     }
+    coupleBodyPitchDrivers(drivers,spineKey,chestKey,neckKey,lookKey,
+        {aa(byEndpoint,"knee.L",265),aa(byEndpoint,"knee.R",265)},
+        {aa(byEndpoint,"ankle.L",265),aa(byEndpoint,"ankle.R",265)});
     coupleHeadLookDrivers(drivers,lookKey);
     set(program,"native_drivers",drivers);
     const auto domains = at(program,"domains").sourceArrayValue();
@@ -1301,7 +1387,6 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                 }
                 const Point2 attachment{upperRight>upperLeft ? std::midpoint(upperLeft,upperRight) : neckCenter,
                     neckJunctionY};
-                set(program,"neck_pitch_attachment",array({neck[0],neck[1],radius}));
                 neckReference=contracts::Point3{attachment[0],attachment[1],templateNeckCenterZ};
                 set(program,"head_neck_contact",array({(*neckReference)[0],(*neckReference)[1],(*neckReference)[2]}));
             }
@@ -1396,6 +1481,7 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                 const contracts::Point3 fallbackPivot{fitted->nape[0],fitted->nape[1],
                     std::midpoint(neckFront,fitted->nape[2])};
                 const auto pivot=neckReference.value_or(fallbackPivot);
+                if (!neckReference) set(program,"head_neck_contact",savePoint(fallbackPivot));
                 if (neckReference) {
                     headOffset[2]=pivot[2]-templateNeckCenterZ;
                     fitted->translate(headOffset);
@@ -1631,10 +1717,9 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                         const auto tail=ngRigNumbers(at(bone,"tail"));
                         set(bone,"head",array({pivot[0],pivot[1],head[2]}));
                         set(bone,"tail",array({pivot[0]+tail[0]-head[0],pivot[1]+tail[1]-head[1],tail[2]}));
-                        set(bone,"pose_origin_z",pivot[2]);
                     }
                     set(scaffold,"bones",updated);
-                    set(program,"head_neck_pivot",savePoint(pivot));
+                    set(program,"head_neck_pivot",array({pivot[0],pivot[1],neckDepth}));
                 }
             }
         }

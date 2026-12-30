@@ -468,13 +468,27 @@ Json ngRigCompileControls(Json state, std::shared_ptr<framework::AutoRigTaskCont
         double highest = -std::numeric_limits<double>::infinity();
         for (const auto candidate : targets) {
             auto material = readControlMap(materialById, contracts::ngRigUnsigned(read(candidate, "part")), 453);
-            if (feature(material).empty() ||
-                    contracts::ngRigGet(candidate, literal("composite_scope"), Json(Array{})) != compositeScope) continue;
+            if (feature(material).empty()) continue;
+            const auto partId=contracts::ngRigUnsigned(read(candidate,"part"));
+            double sort=readControlMap(desiredZ,partId,458);
+            const auto scope=contracts::ngRigGet(candidate,literal("composite_scope"),Json(Array{}));
+            if (scope!=compositeScope) {
+                // A nested mechanism is drawn as one unit in the skin's scope.
+                // Its internal mask/paint order is private to that composite.
+                const auto outer=compositeScope.sourceArrayValue();
+                const auto inner=scope.sourceArrayValue();
+                const auto* sorts=candidate.sourceObjectRef().if_contains("composite_zsort");
+                if (!sorts || inner.size()<=outer.size() ||
+                    !std::equal(outer.begin(),outer.end(),inner.begin())) continue;
+                const auto order=sorts->sourceArrayValue();
+                if (order.size()!=inner.size()) continue;
+                sort=contracts::ngRigNumber(order[outer.size()]);
+            }
             const auto* strong = material.sourceObjectRef().if_contains("draw_order_cloud");
             if (strong == nullptr) continue;
             if (observation::ngRigAlphaCoverage(face, contracts::ngRigPoints(*strong), literal("alpha_runs_128"), nullptr) > .5) {
-                supported.append(contracts::ngRigUnsigned(read(candidate, "part")));
-                highest = std::max(highest, readControlMap(desiredZ, contracts::ngRigUnsigned(read(candidate, "part")), 458));
+                supported.append(partId);
+                highest=std::max(highest,sort);
             }
         }
         if (supported.empty()) continue;

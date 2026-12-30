@@ -6518,6 +6518,7 @@ void testDepthBoneSourceSettingsActionMerge();
 void testDepthBoneSourceRefreshIgnoresPhysicsParameter();
 void testDepthRigRootFitZToDepth();
 void testDepthBonePlanarRestAxisIgnoresChildZ();
+void testDepthBoneNodePose();
 void testDepthBoneHeadRestAxis();
 void testDepthBoneInspectorCommandsUndoRedo();
 void testMeshDeformerInspectorCommandsUndoRedo();
@@ -7032,6 +7033,7 @@ bool runAutomatedScenario(nijigenerate::compat::RetainedString id) {
         return true;
     }
     if (id.view() == "depthbone.fit-z") {
+        runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("depthbone-node-pose"), &testDepthBoneNodePose);
         runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("depthbone-head-rest-axis"), &testDepthBoneHeadRestAxis);
         runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("depthrigroot-fit-z-to-depth"), &testDepthRigRootFitZToDepth);
         runCase(nijigenerate::compat::RetainedString::fromStaticLiteral("depthbone-planar-rest-axis-ignores-child-z"), &testDepthBonePlanarRestAxisIgnoresChildZ);

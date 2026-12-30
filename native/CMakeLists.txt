@@ -371,6 +371,7 @@ add_library(nijigenerate_runtime_core STATIC
     src/nijigenerate/project.cpp
     src/nijigenerate/ext/param.cpp
     src/nijigenerate/ext/package.cpp
+    src/nijigenerate/ext/joint_attachment.cpp
     src/nijigenerate/core/actionstack.cpp
     src/nijigenerate/core/settings.cpp
     src/nijigenerate/actions/package.cpp

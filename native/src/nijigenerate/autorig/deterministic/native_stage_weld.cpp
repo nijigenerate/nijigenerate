@@ -39,10 +39,10 @@ Json weldShoulders(Json state, Task task) {
             ngRigNumbers(indexNative(t,"parent_to_root"))});
     }
     core::settings::SettingsJsonArray outsideScope;
+    NativeIntegerMap<std::uint32_t, bool> crossing;
     if (task->targetScope() || task->eligibleTargets()) {
         // The existing algorithm refines both ends before creating links. A
         // crossing edge would also change vertex correspondence for other edges.
-        NativeIntegerMap<std::uint32_t, bool> crossing;
         for (const auto& pair : pairs) {
             if (!indexNative(pair, "matching").as_bool()) continue;
             const auto src = uuid(indexNative(pair, "source")), dst = uuid(indexNative(pair, "target"));
@@ -130,9 +130,25 @@ Json weldShoulders(Json state, Task task) {
                     });
                 };
             }
+            // Apply the anatomical boundary before copying any vertices.
+            // The medial surface belongs to the chest, even when covered
+            // by an arm. Preserve the contour test on the lateral side.
+            std::optional<std::array<double,4>> shoulder;
+            if (const auto plane=pair.sourceObjectRef().if_contains("shoulder_plane")) {
+                const auto cut=ngRigNumbers(*plane);
+                shoulder=std::array<double,4>{cut[0],cut[1],cut[2],cut[3]};
+                region=[cut,prior=std::move(region)](seam_detail::Vec2 v) {
+                    return (v.x-cut[0])*cut[2]+(v.y-cut[1])*cut[3]>0. && (!prior || prior(v));
+                };
+            }
             auto prepared = seam_detail::prepareOverlap(
                 source, target, puppet->root->transform().matrix(), overlapBounds(pair),
-                rootVerticesByPart[source->getUUID()], rootVerticesByPart[target->getUUID()],region);
+                rootVerticesByPart[source->getUUID()], rootVerticesByPart[target->getUUID()],region,shoulder);
+            if (shoulder) {
+                core::settings::SettingsJsonArray rim;
+                for (const auto index : prepared.outerRim) rim.append(static_cast<std::uint32_t>(index));
+                assignNative(pair,"outer_rim",rim);
+            }
             seams[i] = prepared;
             changed = prepared.addedVertices || prepared.topologyChanged;
             if (!changed) return;
@@ -173,10 +189,110 @@ Json weldShoulders(Json state, Task task) {
             refined |= preparePair(i);
         enforceNative(!refined || --passes>0,"Shared Welding coordinates did not stabilize",1315);
     } while (refined);
+    // The neck can extend across the shoulder seam. Insert the same samples
+    // in its skin, without changing either the torso or the driving arm.
+    // Contact keys later follow the final torso surface, including Welding.
+    std::map<std::uint32_t,std::set<std::size_t>> shoulderEdges;
+    for (std::size_t i=0;i<pairs.size();++i) if (seams[i] && !seams[i]->outerRim.empty()) {
+        auto& edge=shoulderEdges[uuid(indexNative(pairs[i],"source"))];
+        edge.insert(seams[i]->outerRim.begin(),seams[i]->outerRim.end());
+    }
+    if (!shoulderEdges.empty()) task->runOnMainThread([&] {
+        const auto puppet=project::incActivePuppet();
+        auto targets=indexNative(state,"targets").sourceArrayValue().duplicate();
+        auto outlines=get(state,"fitted_body_outlines",core::settings::SettingsJsonArray{}).sourceArrayValue().duplicate();
+        for (auto& entry : targets) {
+            const auto id=uuid(indexNative(entry,"part"));
+            if (!task->acceptsTarget(id) || crossing.contains(id)) continue;
+            for (auto& outline : outlines) {
+                if (uuid(indexNative(outline,"part"))!=id || !get(outline,"neck_skin",false).as_bool()) continue;
+                const auto bodyId=uuid(indexNative(outline,"contact_surface"));
+                if (!shoulderEdges.contains(bodyId)) continue;
+                const auto neck=std::dynamic_pointer_cast<nicxlive::core::nodes::Part>(puppet->findNodeById(id));
+                const auto body=std::dynamic_pointer_cast<nicxlive::core::nodes::Part>(puppet->findNodeById(bodyId));
+                if (!neck || !body) continue;
+                const auto before=textureMapping(neck);
+                const auto originalBody=textureMapping(body);
+                const auto& roots=rootVerticesByPart.at(bodyId);
+                std::set<std::pair<float,float>> rim;
+                for (auto j : shoulderEdges.at(bodyId)) rim.emplace(roots.at(j).x,roots.at(j).y);
+                const auto surface=seam_detail::prepareOverlap(neck,body,puppet->root->transform().matrix(),
+                    std::nullopt,rootVerticesByPart[id],rootVerticesByPart[bodyId],
+                    [&](seam_detail::Vec2 p) { return rim.contains({p.x,p.y}); });
+                enforceNative(sameTextureMapping(originalBody,textureMapping(body)),
+                    "Neck contact changed the driving torso",__LINE__);
+                if (surface.addedVertices || surface.topologyChanged) {
+                    const auto after=textureMapping(neck);
+                    geometry::ngRigVerifySourceUV(before,after);
+                    assignNative(entry,"mapping",after);
+                    compat::Slice<Point2> world;
+                    for (auto p : ngRigPoints(indexNative(after,"vertices"))) world.append(toRoot(neck,p[0],p[1]));
+                    assignNative(entry,"world",ngRigPointsJson(world));
+                }
+                core::settings::SettingsJsonArray joins;
+                for (std::size_t i=0;i<surface.indices.size();++i) if (surface.indices[i]>=0) {
+                    joins.append(static_cast<std::uint32_t>(i));
+                    joins.append(static_cast<std::uint32_t>(surface.indices[i]));
+                }
+                if (!joins.empty()) assignNative(outline,"neck_contact_pairs",joins);
+            }
+        }
+        assignNative(state,"targets",targets);
+        assignNative(state,"fitted_body_outlines",outlines);
+    });
+    // Welding reads a peer's vertices during its own update. On a three-way
+    // seam the panel can otherwise see its jacket before the jacket follows
+    // the sleeve. Use the same driver at exactly the shared vertices, without
+    // creating any additional overlap in the artwork.
+    std::multimap<std::uint32_t,std::size_t> sleeves;
+    for (std::size_t i=0;i<pairs.size();++i)
+        if (seams[i] && get(pairs[i],"sleeve_join",false).as_bool())
+            sleeves.emplace(uuid(indexNative(pairs[i],"source")),i);
+    std::map<std::pair<std::uint32_t,std::uint32_t>,WeldingOverlap> shared;
+    std::vector<std::size_t> order,layers;
+    for (std::size_t i=0;i<pairs.size();++i) {
+        const auto& pair=pairs[i];
+        if (get(pair,"layer_join",false).as_bool()) {
+            layers.push_back(i);
+            continue;
+        }
+        order.push_back(i);
+        if (!seams[i] || stringGet(pair,"kind","")!="garment_attachment" ||
+                get(pair,"sleeve_join",false).as_bool()) continue;
+        const auto panel=uuid(indexNative(pair,"source"));
+        const auto [first,last]=sleeves.equal_range(uuid(indexNative(pair,"target")));
+        for (auto it=first;it!=last;++it) {
+            const auto sleeve=uuid(indexNative(pairs[it->second],"target"));
+            const auto& via=seams[it->second]->indices;
+            auto& indices=seams[i]->indices;
+            for (std::size_t n=0;n<indices.size();++n) {
+                const auto j=indices[n];
+                if (j<0 || static_cast<std::size_t>(j)>=via.size() || via[j]<0) continue;
+                auto& direct=shared[{panel,sleeve}].indices;
+                if (direct.size()<indices.size()) direct.resize(indices.size(),-1);
+                enforceNative(direct[n]<0 || direct[n]==via[j],"Conflicting garment seam drivers",__LINE__);
+                direct[n]=via[j];
+                indices[n]=-1;
+            }
+        }
+    }
+    for (auto& [parts,seam] : shared) {
+        Json pair=core::settings::SettingsJsonObject{};
+        assignNative(pair,"kind","garment_attachment");
+        assignNative(pair,"source",parts.first);
+        assignNative(pair,"target",parts.second);
+        assignNative(pair,"matching",true);
+        assignNative(pair,"shared_join",true);
+        order.push_back(pairs.size());
+        pairs.append(pair);
+        seams.emplace_back(std::move(seam));
+    }
+    // Layer joins may only consume vertices left free by the primary seams.
+    order.insert(order.end(),layers.begin(),layers.end());
     // Finish every shared mesh edit before predicting or creating any link.
-    for (std::size_t i=0; i<pairs.size(); ++i) {
+    for (const auto i : order) {
         auto& pair=pairs[i];
-        if (!ngRigReviewEnabled(settings, ngRigReviewOperationId(weldKind, pair)) || !indexNative(pair, "matching").as_bool()) continue;
+        if (!seams[i]) continue;
         ngRigCheckpoint(task);
         compat::Slice<std::ptrdiff_t> indices;
         std::size_t count = 0;

@@ -5,6 +5,7 @@
 #include <nijigenerate/compat/slice.hpp>
 #include <nijigenerate/compat/native_access_fault.hpp>
 #include <nijigenerate/ext/package.hpp>
+#include <nijigenerate/ext/joint_attachment.hpp>
 #include <nijigenerate/platform/autosave_path_policy.hpp>
 #include <load_diagnostics.hpp>
 #include <serde_reader.hpp>
@@ -44,9 +45,11 @@ template<class T> std::shared_ptr<T> ngLoadProjectInp(compat::Slice<std::uint8_t
     using namespace nicxlive::core;
     using Buffer = common::SharedArray<std::uint8_t>;
     const auto owner = buffer.retentionOwner();
-    return fmt::inLoadPuppetFromMemory<T>(owner
+    auto puppet=fmt::inLoadPuppetFromMemory<T>(owner
         ? Buffer::retainedView(owner, buffer.data(), buffer.size())
         : Buffer::staticView(buffer.data(), buffer.size()));
+    if constexpr (std::is_same_v<T,ext::ExPuppet>) ext::ngRestoreJointAttachment(puppet);
+    return puppet;
 }
 template<class T> std::shared_ptr<T> ngLoadProjectPuppet(compat::RetainedStringSlice file) {
     try {

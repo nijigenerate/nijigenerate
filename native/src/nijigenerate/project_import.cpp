@@ -312,6 +312,7 @@ std::shared_ptr<Puppet> ngLoadRigJson(std::string_view json) {
     if (!restored) throw std::runtime_error("Invalid AutoRig checkpoint");
     restored->textureSlots = current->textureSlots;
     restored->extData = current->extData;
+    ext::ngRestoreJointAttachment(restored);
     restored->enableDrivers = current->enableDrivers;
     return restored;
 }

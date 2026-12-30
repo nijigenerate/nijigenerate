@@ -5,6 +5,7 @@
 #include "observation.hpp"
 #include "controls.hpp"
 #include "review.hpp"
+#include "detail/rule_trace.hpp"
 #include <nijigenerate/actions/package.hpp>
 #include <nijigenerate/core/actionstack.hpp>
 #include <nijigenerate/commands/depth/detail/bone_action_scope.hpp>
@@ -189,6 +190,8 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
         task->runOnMainThread([&] {
             auto puppet=project::incActivePuppet();puppet->root->notifyChange(puppet->root,nicxlive::core::nodes::NotifyReason::StructureChanged);
         });
+        const auto changes=review::ngRigReviewChanges(before,reviewModel(task));
+        recordRuleStage(state,stageValue,changes,task);
         snapshot = rigSnapshot(task, &signatureInput);
         const auto signature = editorSignature(std::move(signatureInput));
         assignNative(state, "editor_signature", core::settings::SettingsString(signature));
@@ -202,7 +205,7 @@ Json ngRigNativeStage(compat::RetainedStringSlice stageValue,Json state,Json pro
             if(auto value=state.sourceObjectRef().if_contains(key))assignNative(details,
                 compat::RetainedString::fromStaticView(key),review::ngRigReviewCompact(*value));
         auto resultReview=objectEvidence({{stringLiteralEvidence("stage"),core::settings::SettingsString(stageValue)},
-            {stringLiteralEvidence("changes"),review::ngRigReviewChanges(before,reviewModel(task))},{stringLiteralEvidence("details"),details}});
+            {stringLiteralEvidence("changes"),changes},{stringLiteralEvidence("details"),details}});
         ngRigCheckpoint(task);
         if(stage!="observe-model")task->publishJson("review",resultReview);task->publishBlob("model",snapshot);
         if (workerModelActive) commitRigStage();

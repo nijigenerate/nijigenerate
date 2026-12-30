@@ -2,6 +2,7 @@
 #include "native_stage.hpp"
 #include "controls.hpp"
 #include "detail/evidence.hpp"
+#include "detail/head_attachment.hpp"
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/autorig/detail/json_first_pass_reader.hpp>
 #include <nijigenerate/commands/binding/binding_commands.hpp>
@@ -252,6 +253,26 @@ Json applyCheekCorrections(Json state, Json report, Task task) {
         auto puppet = project::incActivePuppet(); auto parameter = rigParameter(state,puppet, "Face::Yaw-Pitch");
         parameter->value = parameter->defaults; puppet->update();
         enforceNative(skeletonDigest(puppet->findNodeById(uuid(indexNative(state, "rigRoot")))) == rootSignature,"Cheek correction changed the native skeleton or depth authority",1439);
+        // Direct face residuals are authored after the grids. Use the same
+        // projected pitch samples so the outline stays with the face.
+        if (const auto rows = state.sourceObjectRef().if_contains("head_body_pitch_samples");
+                rows && !task->targetScope()) {
+            const auto body = rigParameter(state,puppet,"Body::Yaw-Pitch");
+            std::vector<HeadPitchSample> samples;
+            for (const auto& row : rows->sourceArrayValue()) {
+                const auto v = ngRigNumbers(row);
+                samples.push_back({{static_cast<unsigned>(v[0]),static_cast<unsigned>(v[1])},
+                    static_cast<float>(v[2])});
+            }
+            std::vector<NodeRef> surfaces;
+            for (auto id : bound.keys()) {
+                const auto part = puppet->findNodeById(static_cast<std::uint32_t>(id));
+                if (!parameter->getBinding(part,"deform")) continue;
+                bindHeadPitchSurface(part,body,parameter,samples);
+                surfaces.push_back(part);
+            }
+            stabilizeHeadPitchProjection(body,surfaces);
+        }
         for (auto key : indexNative(state, "native_head_keys").sourceArrayValue()) {
             auto grid = puppet->findNodeById(uuid(indexNative(key, "grid")));
             auto binding = std::dynamic_pointer_cast<nicxlive::core::param::DeformationParameterBinding>(parameter->getBinding(grid, "deform"));

@@ -1,4 +1,5 @@
 #include "layers.hpp"
+#include "layer_clearance.hpp"
 
 #include <boost/json/array.hpp>
 
@@ -25,45 +26,6 @@ double alphaAt(const Mask& mask,XY xy) {
     const auto x=std::floor(xy[0]-mask.box[0]),y=std::floor(xy[1]-mask.box[1]);
     if (!(x>=0. && y>=0. && x<mask.image.width && y<mask.image.height)) return 0.;
     return mask.image.rgba[4*(std::size_t(y)*mask.image.width+std::size_t(x))+3]/255.;
-}
-
-std::vector<double> soften(std::span<const double> field,GridSize shape) {
-    const auto [width,height]=shape;
-    std::vector<double> vertical(field.size()),result(field.size());
-    constexpr std::array kernel{1./64.,6./64.,15./64.,20./64.,15./64.,6./64.,1./64.};
-    for (std::size_t y=0;y<height;++y) for (std::size_t x=0;x<width;++x) {
-        const auto k=y*width+x;
-        for (int offset=-3;offset<=3;++offset) {
-            const auto row=std::ptrdiff_t(y)+offset;
-            if (row>=0 && row<std::ptrdiff_t(height)) vertical[k]+=field[row*width+x]*kernel[offset+3];
-        }
-    }
-    for (std::size_t y=0;y<height;++y) for (std::size_t x=0;x<width;++x) {
-        const auto k=y*width+x;
-        for (int offset=-3;offset<=3;++offset) {
-            const auto column=std::ptrdiff_t(x)+offset;
-            if (column>=0 && column<std::ptrdiff_t(width)) result[k]+=vertical[y*width+column]*kernel[offset+3];
-        }
-    }
-    return result;
-}
-
-std::vector<double> fitDepthLayer(std::span<const double> depth,std::span<const double> low,
-    std::span<const double> high,GridSize shape) {
-    std::vector<double> observed(depth.size()),correction(depth.size()),residual(depth.size());
-    for (std::size_t i=0;i<depth.size();++i) {
-        observed[i]=std::isfinite(depth[i]) && (std::isfinite(low[i]) || std::isfinite(high[i]));
-    }
-    const auto weight=soften(observed,shape);
-    for (int pass=0;pass<7;++pass) {
-        for (std::size_t i=0;i<depth.size();++i) {
-            const auto proposed=depth[i]+correction[i];
-            residual[i]=observed[i] ? std::clamp(proposed,low[i],high[i])-proposed : 0.;
-        }
-        const auto update=soften(residual,shape);
-        for (std::size_t i=0;i<depth.size();++i) correction[i]+=update[i]/std::max(weight[i],.35);
-    }
-    return correction;
 }
 
 void keepEllipticalSections(std::vector<double>& correction,std::span<const double> depth,GridSize shape) {
@@ -165,7 +127,9 @@ void layerGarments(std::span<Surface> panels,std::span<const Surface> supports,A
         }
         const auto rank=order.ranks(panel.mask->names,xy,seam);
         const AnteriorChart neutral(panel.points,panel.faces);
-        std::vector<double> neutralZ,lower(count,-inf),upper(count,inf),preferred(count,inf);
+        // Raster spacing is an XY sampling distance, not fabric thickness.
+        constexpr double clearance=.5;
+        std::vector<double> neutralZ,lower(count,-inf),upper(count,inf);
         for (const auto p : xy) neutralZ.push_back(neutral.sample(p,-inf));
         struct Overlap {
             std::vector<std::int8_t> order;
@@ -185,12 +149,11 @@ void layerGarments(std::span<Surface> panels,std::span<const Surface> supports,A
                 const auto axis=!(std::isfinite(rank[i][0]) && std::isfinite(ordered[i][0]) &&
                     rank[i][0]!=ordered[i][0]);
                 if (rank[i][axis]<ordered[i][axis]) {
-                    lower[i]=std::max(lower[i],z+spacing*2.);
-                    preferred[i]=std::min(preferred[i],z+spacing*4.);
+                    lower[i]=std::max(lower[i],z+clearance);
                     comparison.order[i]=1;
                     overlaps=true;
                 } else if (rank[i][axis]>ordered[i][axis]) {
-                    upper[i]=std::min(upper[i],z-spacing*2.);
+                    upper[i]=std::min(upper[i],z-clearance);
                     comparison.order[i]=-1;
                     overlaps=true;
                 }
@@ -198,15 +161,44 @@ void layerGarments(std::span<Surface> panels,std::span<const Surface> supports,A
             if (overlaps) comparisons.emplace(support->name,std::move(comparison));
         }
         if (comparisons.empty()) continue;
-        for (std::size_t i=0;i<count;++i) {
-            lower[i]=std::min(lower[i],upper[i]);
-            upper[i]=std::min(upper[i],std::max(lower[i],preferred[i]));
-        }
-        auto correction=fitDepthLayer(neutralZ,lower,upper,shape);
+        for (std::size_t i=0;i<count;++i) lower[i]=std::min(lower[i],upper[i]);
         const auto* profile=panel.details.if_contains("depth_profile");
-        if (profile && profile->as_string()=="periodic elliptical sections")
-            keepEllipticalSections(correction,neutralZ,shape);
-        for (auto& p : panel.points) p[2]+=bilinear(correction,shape,{p[0],p[1]},origin,spacing);
+        const bool elliptical=profile && profile->as_string()=="periodic elliptical sections";
+        auto required=lower,limit=upper;
+        const auto original=panel.points;
+        // Interpolation onto the real triangles can lose clearance. Feed only
+        // the remaining penetration back to the solve, never a global margin.
+        double previousError=inf;
+        auto accepted=original;
+        for (unsigned pass=0;pass<32;++pass) {
+            auto correction=fitDepthLayer(neutralZ,required,limit,shape);
+            if (elliptical) keepEllipticalSections(correction,neutralZ,shape);
+            for (std::size_t i=0;i<panel.points.size();++i) {
+                const auto& p=original[i];
+                panel.points[i][2]=p[2]+bilinear(correction,shape,{p[0],p[1]},origin,spacing);
+            }
+            // A closed section can translate and tilt as a unit. Reapplying
+            // incompatible point constraints would stretch the entire section.
+            if (elliptical) break;
+            const AnteriorChart projected(panel.points,panel.faces);
+            double remaining=0.;
+            for (std::size_t i=0;i<count;++i) {
+                if (!std::isfinite(lower[i]) && !std::isfinite(upper[i])) continue;
+                const auto result=projected.sample(xy[i],neutralZ[i]);
+                const auto error=std::clamp(result,lower[i],upper[i])-result;
+                if (std::abs(error)<clearance*.5) continue;
+                if (error>0.) required[i]=std::min(limit[i],required[i]+error);
+                else limit[i]=std::max(required[i],limit[i]+error);
+                remaining+=error*error;
+            }
+            if (remaining>=previousError) {
+                panel.points=std::move(accepted);
+                break;
+            }
+            if (remaining==0.) break;
+            previousError=remaining;
+            accepted=panel.points;
+        }
         const AnteriorChart fitted(panel.points,panel.faces);
         boost::json::object records;
         for (const auto& [name,comparison] : comparisons) {

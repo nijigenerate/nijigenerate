@@ -1,5 +1,7 @@
 #pragma once
 
+#include "welding_outer_rim.hpp"
+
 #include <nijigenerate/core/math/homogeneous.hpp>
 #include <nijigenerate/core/math/mesh_apply.hpp>
 #include <nijigenerate/core/math/source_matrix_inverse.hpp>
@@ -28,6 +30,7 @@ struct WeldingOverlap {
     Slice<std::ptrdiff_t> indices;
     std::size_t addedVertices{};
     bool topologyChanged{};
+    std::vector<std::size_t> outerRim;
 };
 
 inline Vec2 subtract(Vec2 a,Vec2 b) { return {a.x-b.x,a.y-b.y}; }
@@ -211,12 +214,17 @@ inline void improveWeldingTriangles(WeldingMeshRefinement& mesh,std::size_t orig
 inline WeldingSurfaceRefinement refineOverlap(
     std::span<const Vec2> firstPoints, std::span<const std::uint16_t> firstIndices,
     std::span<const Vec2> secondPoints, std::span<const std::uint16_t> secondIndices,
-    std::optional<WeldingBounds> bounds, const std::function<bool(Vec2)>& region = {}) {
+    std::optional<WeldingBounds> bounds, const std::function<bool(Vec2)>& region = {},
+    std::optional<std::array<double,4>> shoulder = {},std::vector<bool>* selectedArmRim=nullptr) {
     const WeldingTriangleIndex first(firstPoints,firstIndices), second(secondPoints,secondIndices);
-    const auto withinBounds=[&](Vec2 p) {
-        return (!bounds || (p.x>=(*bounds)[0] && p.y>=(*bounds)[1] &&
-            p.x<=(*bounds)[2] && p.y<=(*bounds)[3])) && (!region || region(p));
+    const auto inBox=[&](Vec2 p) {
+        return !bounds || (p.x>=(*bounds)[0] && p.y>=(*bounds)[1] && p.x<=(*bounds)[2] && p.y<=(*bounds)[3]);
     };
+    const auto withinBounds=[&](Vec2 p) { return inBox(p) && (!region || region(p)); };
+    std::vector<bool> armRim;
+    if (shoulder) armRim=outerShoulderRim(secondPoints,secondIndices,*shoulder,withinBounds,
+        [&](Vec2 p) { return inBox(p) && !first.at(p).empty(); });
+    if (selectedArmRim) *selectedArmRim=armRim;
     WeldingMeshRefinement samples;
     OverlapVertices representatives(samples);
     const auto gather=[&](auto points, auto indices, const WeldingTriangleIndex& other, bool receiving) {
@@ -225,7 +233,8 @@ inline WeldingSurfaceRefinement refineOverlap(
         for (auto i : indices) used[i]=true;
         for (std::size_t i=0;i<points.size();++i) {
             const auto p=points[i];
-            if (used[i] && withinBounds(p) && !other.at(p).empty()) {
+            const bool onArm=!receiving && !armRim.empty() && armRim[i];
+            if (used[i] && (withinBounds(p) || onArm) && !other.at(p).empty()) {
                 group[i]=representatives.get(p,[&](std::size_t candidate) {
                     const auto q=samples.vertices[candidate];
                     return !receiving || (p.x==q.x && p.y==q.y);
@@ -360,7 +369,8 @@ inline WeldingOverlap prepareOverlap(
     std::optional<std::array<float, 4>> bounds,
     std::vector<nicxlive::core::math::Vec2>& firstRootVertices,
     std::vector<nicxlive::core::math::Vec2>& secondRootVertices,
-    const std::function<bool(Vec2)>& region = {}) {
+    const std::function<bool(Vec2)>& region = {},
+    std::optional<std::array<double,4>> shoulder = {}) {
     using nicxlive::core::math::Vec2;
     const auto worldToRoot = core::math::source_matrix::inverse(rootToWorld);
     const auto firstToRoot = worldToRoot * first->transform().matrix();
@@ -380,8 +390,16 @@ inline WeldingOverlap prepareOverlap(
     if (secondRootVertices.empty()) secondRootVertices = inRoot(second, secondToRoot);
     const auto& ai = first->nicxlive::core::nodes::Drawable::getMesh().indices;
     const auto& bi = second->nicxlive::core::nodes::Drawable::getMesh().indices;
+    std::vector<bool> armRim;
     auto shared = refineOverlap(firstRootVertices, {ai.data(), ai.size()},
-        secondRootVertices, {bi.data(), bi.size()}, bounds, region);
+        secondRootVertices, {bi.data(), bi.size()}, bounds, region, shoulder, &armRim);
+    // The trace uses receiving indices. Their peers must be existing arm
+    // boundary vertices used by the rendered triangles.
+    std::vector<std::size_t> outerRim;
+    for (std::size_t i=0;i<shared.correspondence.size();++i) {
+        const auto j=shared.correspondence[i];
+        if (j>=0 && std::size_t(j)<armRim.size() && armRim[j]) outerRim.push_back(i);
+    }
     const auto refine = [](const auto& drawable, const auto& toRoot, auto& rootVertices, auto& refinement) {
         const auto toLocal = core::math::source_matrix::inverse(toRoot);
         const auto& original = drawable->getVertices();
@@ -404,7 +422,7 @@ inline WeldingOverlap prepareOverlap(
     refine(first, firstToRoot, firstRootVertices, shared.first);
     refine(second, secondToRoot, secondRootVertices, shared.second);
     return {std::move(shared.correspondence), shared.first.addedVertices + shared.second.addedVertices,
-        shared.first.topologyChanged || shared.second.topologyChanged};
+        shared.first.topologyChanged || shared.second.topologyChanged,std::move(outerRim)};
 }
 
 }

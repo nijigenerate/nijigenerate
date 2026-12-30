@@ -684,6 +684,45 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
         visiting[i]=false;resolved[i]=true;
     };
     for(std::size_t i=0;i<materials.size();++i)inherit(inherit,i);
+    // Use the same token boundaries for PSD folders and qualified layer labels.
+    // Only classified panels can supply a clothing family. A root still has to
+    // touch the panel, even if both labels have the same prefix.
+    const auto familyPath=[](Json item) {
+        const auto path=atEvidence(item,"path").as_string();
+        const auto slash=path.view().find_last_of('/');
+        std::string result;
+        if (slash!=std::string_view::npos && slash>0)
+            result=nameTokens(path.slice(path.view().front()=='/' ? 1 : 0,slash));
+        if (!result.empty()) result+='/';
+        result+=nameTokens(atEvidence(item,"name").as_string());
+        return result;
+    };
+    std::vector<std::string> families;
+    for (const auto& item:materials) families.push_back(familyPath(item));
+    const auto panelPrefix=[](std::string_view path) {
+        const auto last=path.find_last_of('_');
+        if (last!=std::string_view::npos) {
+            const auto token=path.substr(last+1);
+            if (token=="l" || token=="r" || token=="left" || token=="right") return path.substr(0,last);
+        }
+        return path;
+    };
+    const auto garmentPanel=[](std::string_view role) {
+        return role=="bodice" || role=="sleeve" || role=="waistwear" ||
+            role=="skirt" || role=="skirt_back" || role=="apron";
+    };
+    struct Attachment {
+        std::size_t index;
+        std::string_view prefix;
+        std::shared_ptr<AlphaSupportIndex> support;
+    };
+    struct PendingDetail {
+        std::size_t index;
+        compat::Slice<Point2> roots;
+        double contact;
+    };
+    std::vector<Attachment> attachments;
+    std::vector<PendingDetail> unresolved;
     compat::Slice<std::size_t> known;
     phase = "known material support";
     compat::Slice<std::shared_ptr<AlphaSupportIndex>> indices;
@@ -695,14 +734,67 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
         auto cloud=ngRigPoints(atEvidence(materials[i],"cloud"));compat::Slice<double> ys;for(auto p:cloud)ys.append(p[1]);auto threshold=quantile(ys,.05);
         compat::Slice<Point2> roots;for(auto p:cloud)if(p[1]<=threshold)roots.append(p);
         double best=std::numeric_limits<double>::infinity();std::size_t support=0;JsonArray ranked;
+        const auto box=supportBounds(cloud);
+        const auto contact=std::max(2.,.05*std::min(box[2]-box[0],box[3]-box[1]));
+        std::size_t familyLength=0;
+        double familyDistance=std::numeric_limits<double>::infinity();
+        std::size_t panel=0;
         for(std::size_t j=0;j<known.size();++j) {auto candidate=known[j];ngRigCheckpoint(context);compat::Slice<double> distances;
             for(auto point:roots)distances.append(indices[j]->distance(point));auto distance=quantile(distances,.5);
             ranked.append(objectEvidence({{stringLiteralEvidence("part"),atEvidence(materials[candidate],"uuid")},{stringLiteralEvidence("distance"),distance}}));
             if(distance<best||(distance==best&&atEvidence(materials[candidate],"path").as_string().view()<atEvidence(materials[support],"path").as_string().view())){best=distance;support=candidate;}
+            const auto role=atEvidence(materials[candidate],"role").as_string();
+            if (!garmentPanel(role.view())) continue;
+            const auto prefix=panelPrefix(families[candidate]);
+            const auto& path=families[i];
+            if (prefix.empty() || distance>contact || path.size()<=prefix.size() || !path.starts_with(prefix))
+                continue;
+            if (path[prefix.size()]!='_' && path[prefix.size()]!='/') continue;
+            if (prefix.size()>familyLength || (prefix.size()==familyLength && distance<familyDistance)) {
+                familyLength=prefix.size();
+                familyDistance=distance;
+                panel=candidate;
+            }
         }
+        if (familyLength) support=panel;
         sort(ranked,[](Json a,Json b){return ngRigNumber(atEvidence(a,"distance"))<ngRigNumber(atEvidence(b,"distance"));});
         setEvidence(materials[i],"role",atEvidence(materials[support],"role"));setEvidence(materials[i],"support_part",atEvidence(materials[support],"uuid"));
-        setEvidence(materials[i],"support_candidates",ranked.slice(0,std::min(std::size_t{4},ranked.size())));setEvidence(materials[i],"semantic_source",literalEvidence("alpha_proximal_support_candidate"));
+        setEvidence(materials[i],"support_candidates",ranked.slice(0,std::min<std::size_t>(4,ranked.size())));
+        setEvidence(materials[i],"semantic_source",familyLength ? literalEvidence("garment_family_contact") :
+            literalEvidence("alpha_proximal_support_candidate"));
+        const auto role=atEvidence(materials[support],"role").as_string();
+        if (garmentPanel(role.view()) || role.view()=="chest_accessory" || role.view()=="pelvis_accessory") {
+            std::string_view prefix=families[i];
+            const auto last=prefix.find_last_of('_');
+            if (last==std::string_view::npos) continue;
+            // Retain side markers, but allow adjacent numbered sections.
+            if (prefix.find_first_not_of("0123456789",last+1)==std::string_view::npos)
+                prefix=prefix.substr(0,last);
+            if (!prefix.empty() && !cloud.empty()) attachments.push_back({i,prefix,{}});
+        } else if (!roots.empty()) unresolved.push_back({i,roots,contact});
+    }
+    // A hanging detail can start on another detail, beyond the original
+    // garment. Freeze the first pass so children cannot support each other.
+    for (const auto& [i,roots,contact] : unresolved) {
+        ngRigCheckpoint(context);
+        const auto& path=families[i];
+        std::size_t best=0,selected=0;
+        double nearest=INFINITY;
+        for (auto& [candidate,prefix,index] : attachments) {
+            if (prefix.size()<best || path.size()<=prefix.size() ||
+                !path.starts_with(prefix) || path[prefix.size()]!='_') continue;
+            if (!index) index=allocateAlphaSupportIndex(ngRigPoints(atEvidence(materials[candidate],"cloud")));
+            compat::Slice<double> distances;
+            for (const auto p : roots) distances.append(index->distance(p));
+            const auto distance=quantile(distances,.5);
+            if (distance>contact || (prefix.size()==best && distance>=nearest)) continue;
+            best=prefix.size();
+            selected=candidate;
+            nearest=distance;
+        }
+        // Keep the original measurement inputs. Bind the artwork to its
+        // support after the anatomical scaffold and fitted joints are fixed.
+        if (best) setEvidence(materials[i],"garment_support_part",atEvidence(materials[selected],"uuid"));
     }
     for(auto& m:materials)if(!atEvidence(m,"static").as_bool()) {
         phase = "material ownership: " + std::string(atEvidence(m,"path").as_string().view());

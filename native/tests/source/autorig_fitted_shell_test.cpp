@@ -1,6 +1,9 @@
 #include <nijigenerate/autorig/deterministic/fitted_shell.hpp>
+#include <nijigenerate/autorig/deterministic/detail/welding_outer_rim.hpp>
 #include <nijigenerate/autorig/deterministic/detail/outline_curves.hpp>
+#include <nijigenerate/autorig/fit3d/layer_clearance.hpp>
 #include <iostream>
+#include <limits>
 
 using namespace nijigenerate::autorig::deterministic::native_detail::shell;
 
@@ -117,6 +120,8 @@ static bool checkSideProjection() {
         if (outline::exposure(projected(0.),sign,anchor,1.)!=0. ||
             outline::exposure(projected(-1.),sign,anchor,1.)!=0.) return false;
         if (std::abs(outline::exposure(pose,sign,anchor,1.)-3.)>1.e-6) return false;
+        // A lagging grid must not add the front sheet's displacement to the visible strip.
+        if (std::abs(outline::exposure(pose,sign,{-80.*sign,0.},1.)-3.)>1.e-6) return false;
         if (outline::exposure(pose,sign,{12.*sign,0.},1.)!=0.) return false;
         auto folded=pose;
         folded[5][1]=-1.;
@@ -129,6 +134,32 @@ static bool checkSideProjection() {
         for (std::size_t i=2;i<split.size();++i) for (auto& v : split[i])
             if (v==2 || v==3) v+=8;
         if (!outline::SideCuts(detached,split).trace({10.*sign,0.},sign,.1).empty()) return false;
+        // A second panel ends partway down the first. Both exposed rims
+        // must be selectable above that end, with no change to the first below it.
+        auto panels=points;
+        auto combined=faces;
+        for (auto p : points) {
+            p[0]+=30.*sign;
+            p[1]-=1.;
+            panels.push_back(p);
+        }
+        for (auto triangle : faces) {
+            for (auto& v : triangle) v+=static_cast<std::uint32_t>(points.size());
+            combined.push_back(triangle);
+        }
+        const outline::SideCuts separate(panels,combined);
+        for (const auto y : {0.,1.5}) {
+            const auto local=separate.trace({10.*sign,y},sign,.1);
+            if (local.empty() || local[1][0]!=10.*sign) return false;
+        }
+        const auto outer=separate.trace({40.*sign,0.},sign,.1);
+        if (outer.empty() || outer[1][0]!=40.*sign || !separate.trace({20.*sign,0.},sign,.1).empty())
+            return false;
+        // An overlap has only one visible outer boundary, not a rim at every local maximum.
+        for (std::size_t i=points.size();i<panels.size();++i) panels[i][0]-=25.*sign;
+        const outline::SideCuts overlap(panels,combined);
+        if (!overlap.trace({10.*sign,0.},sign,.1).empty() || overlap.trace({15.*sign,0.},sign,.1).empty())
+            return false;
     }
     // A nearly horizontal return from the hem to the inner lining is not a side.
     for (std::size_t i=0;i<vertices.size();++i) vertices[i][0]+=4.*vertices[i][1];
@@ -157,7 +188,224 @@ static bool checkSideSupport() {
     return outline::project(hem,path,1.,1.,rest,rest).samples.empty();
 }
 
+static bool checkLayerClearance() {
+    using nijigenerate::autorig::fit3d::detail::fitDepthLayer;
+    constexpr double inf=std::numeric_limits<double>::infinity();
+    const std::array<std::size_t,2> shape{7,3};
+    std::vector<double> depth(21),low(21,-inf),high(21,inf);
+    for (std::size_t i=0;i<depth.size();++i) depth[i]=(i%7==4) ? -inf : double(i*i);
+    // An already separated surface must keep its original slope and depth.
+    low[8]=depth[8]-60.;
+    if (fitDepthLayer(depth,low,high,shape)!=std::vector<double>(21)) return false;
+
+    // Smooth a contact on the first panel without crossing an empty column.
+    low[8]=depth[8]+8.;
+    const auto front=fitDepthLayer(depth,low,high,shape);
+    if (front[8]!=8. || !(front[8]>front[9] && front[9]>front[10] && front[10]>0.)) return false;
+    for (std::size_t i=0;i<front.size();++i) if (i%7>4 && front[i]!=0.) return false;
+
+    // The same constraint on the other side gives the opposite displacement.
+    low[8]=-inf;
+    high[8]=depth[8]-8.;
+    const auto back=fitDepthLayer(depth,low,high,shape);
+    for (std::size_t i=0;i<front.size();++i) if (std::abs(front[i]+back[i])>1.e-6) return false;
+    low[9]=depth[9]-1.;
+    const auto bounded=fitDepthLayer(depth,low,high,shape);
+    return bounded[8]==-8. && bounded[9]==-1.;
+}
+
+// A narrow strip joins the driver on its first row. A disjoint strip has
+// the same coordinates, but must not receive any motion through proximity.
+static bool checkWeldTransition() {
+    std::vector<XY> rest;
+    std::vector<Face> faces;
+    for (int layer=0;layer<2;++layer) for (int y=0;y<=6;++y) {
+        const auto i=rest.size();
+        rest.push_back({0.,double(y)});
+        rest.push_back({1.,double(y)});
+        if (!y) continue;
+        faces.push_back({i-2,i-1,i});
+        faces.push_back({i-1,i+1,i});
+    }
+    std::vector<bool> fixed(rest.size());
+    fixed[0]=fixed[1]=true;
+    WeldTransition surface(rest,faces,fixed,fixed,4.);
+    auto pose=rest;
+    if (surface.apply(rest,pose) || pose!=rest) return false;
+    for (double dx : {-.75,.75,1.5}) {
+        pose=rest;
+        pose[0][0]+=dx;
+        pose[1][0]+=dx;
+        if (!surface.apply(rest,pose)) return false;
+        if (pose[0][0]!=dx || pose[1][0]!=dx+1.) return false;
+        for (std::size_t i=2;i<8;++i) {
+            const auto now=(pose[i][0]-rest[i][0])/dx;
+            const auto last=(pose[i-2][0]-rest[i-2][0])/dx;
+            if (now<=0. || now>=last || pose[i][1]!=rest[i][1]) return false;
+        }
+        for (std::size_t i=8;i<rest.size();++i) if (pose[i]!=rest[i]) return false;
+    }
+    // A garment keeps its own curvature while following the added motion.
+    auto curved=rest;
+    curved[4][1]+=.25;
+    pose=curved;
+    for (std::size_t i=0;i<2;++i) pose[i][0]+=.5;
+    if (!surface.apply(curved,pose,true) || pose[4][0]<=curved[4][0]) return false;
+    for (std::size_t i=0;i<pose.size();++i) if (pose[i][1]!=curved[i][1]) return false;
+    // Complete overlap has anchors but no free rim to solve.
+    const std::vector<bool> all(rest.size(),true);
+    WeldTransition covered(rest,faces,all,all,4.);
+    const auto joined=pose;
+    if (!covered.apply(curved,pose,true) || pose!=joined) return false;
+    // A thin fold with an inset vertex gives asymmetric mean value weights.
+    // A single moving anchor bounds the displacement of the entire patch.
+    const std::vector<XY> fold{{0.,-20.},{0.,20.},{-.25,0.},{-2.,0.},
+        {-2.5,-40.},{-2.5,40.},{20.,0.}};
+    const std::vector<Face> strip{{0,2,3},{0,3,4},{0,1,2},{0,6,1},{3,2,1},{3,1,5}};
+    std::vector<bool> seam(fold.size());
+    seam[4]=true;
+    WeldTransition narrow(fold,strip,seam,seam,130.);
+    auto bent=fold;
+    bent[4][0]+=1.;
+    if (!narrow.apply(fold,bent,true) || bent[4][0]!=fold[4][0]+1.) return false;
+    for (std::size_t i=0;i<fold.size();++i) {
+        const auto dx=bent[i][0]-fold[i][0];
+        if (!(dx>0. && dx<=1.) || bent[i][1]!=fold[i][1]) return false;
+    }
+    return true;
+}
+
+// The driver moves the first edge of a strip. Returning one free vertex to
+// the inherited grid can fold its neighbours even if that face looks valid.
+static bool checkWeldedInterpolation() {
+    std::vector<XY> rest;
+    std::vector<Face> faces;
+    for (unsigned x=0;x<=14;++x) {
+        const auto i=rest.size();
+        rest.push_back({double(x),0.});
+        rest.push_back({double(x),.25});
+        if (!i) continue;
+        faces.push_back({i-2,i,i-1});
+        faces.push_back({i-1,i,i+1});
+    }
+    std::vector<bool> pinned(rest.size());
+    pinned[0]=pinned[1]=true;
+    std::vector<std::vector<XY>> inherited(4,rest);
+    for (unsigned k : {2u,3u}) inherited[k][0][0]=inherited[k][1][0]=7.;
+    auto keys=inherited;
+    for (unsigned k : {2u,3u}) for (std::size_t i=2;i<6;++i)
+        keys[k][i][0]+=7.*(1.-double(i/2)/3.);
+    protectInterpolation(rest,faces,pinned,2,2,0,keys,
+        [&](unsigned k,std::size_t v) { return inherited[k][v]; },true);
+    if (keys[0]!=rest) return false;
+    for (unsigned k=0;k<4;++k) for (unsigned v=0;v<2;++v)
+        if (keys[k][v]!=inherited[k][v]) return false;
+    for (unsigned i=0;i<=32;++i) for (unsigned j=0;j<=32;++j) {
+        const auto at=[&](std::size_t v) {
+            XY point{};
+            for (unsigned d=0;d<2;++d)
+                point[d]=std::lerp(std::lerp(keys[0][v][d],keys[1][v][d],j/32.),
+                    std::lerp(keys[2][v][d],keys[3][v][d],j/32.),i/32.);
+            return point;
+        };
+        for (const auto& face : faces) {
+            const auto a=at(face[0]),b=at(face[1]),c=at(face[2]);
+            if (!((b[0]-a[0])*(c[1]-a[1])>(b[1]-a[1])*(c[0]-a[0]))) return false;
+        }
+    }
+    return true;
+}
+
+// Only one driver compresses the strip. Expanding both joins would let a
+// local fold change a perfectly valid shoulder on the opposite side.
+static bool checkIndependentWeldRanges() {
+    std::vector<XY> rest;
+    std::vector<Face> faces;
+    for (unsigned x=0;x<=16;++x) {
+        const auto i=rest.size();
+        rest.push_back({double(x),0.});
+        rest.push_back({double(x),2.});
+        if (!i) continue;
+        faces.push_back({i-2,i,i-1});
+        faces.push_back({i-1,i,i+1});
+    }
+    std::vector<bool> pinned(rest.size());
+    std::map<std::uint32_t,std::vector<bool>> joins{{71,pinned},{91,pinned}};
+    for (unsigned i : {0u,1u}) {
+        pinned[i]=joins[71][i]=true;
+        pinned[32+i]=joins[91][32+i]=true;
+    }
+    for (const auto moving : {71u,91u}) {
+        auto pose=rest;
+        for (std::size_t i=0;i<rest.size();++i) if (joins.at(moving)[i])
+            pose[i][0]+=moving==71u ? 2. : -2.;
+        const WeldPose key{rest,pose,{}};
+        const std::vector<WeldPose> trials{{{},rest,{}},key,key,key};
+        WeldTransitions fit;
+        fit.fit(rest,faces,pinned,joins,trials,2,2);
+        if (fit.ranges.size()!=2) return false;
+        for (const auto& r : fit.ranges) {
+            if (r.after || r.selected>8.) return false;
+            if (r.driver==moving) {
+                if (!r.before || r.selected<=r.initial || r.attempts<2) return false;
+            } else if (r.before || r.selected!=r.initial || r.attempts!=1) return false;
+        }
+        const auto expected=pose;
+        if (!fit.apply(rest,pose)) return false;
+        for (std::size_t i=0;i<rest.size();++i)
+            if ((pinned[i] || rest[i][0]==8.) && pose[i]!=expected[i]) return false;
+
+        // Extending the upper edge cannot reduce the space available for
+        // the opposite end of this same join. Both sets of pins stay exact.
+        auto outline=std::vector<bool>(rest.size());
+        auto fixed=pinned;
+        auto extended=expected;
+        for (unsigned x=1;x<=3;++x) {
+            const auto i=moving==71u ? 2*x : 32-2*x;
+            outline[i]=fixed[i]=true;
+            extended[i][1]-=.25*x;
+        }
+        const WeldPose extra{rest,extended,{}};
+        const std::vector<WeldPose> poses{{{},rest,{}},extra,extra,extra};
+        WeldTransitions continued;
+        continued.fit(rest,faces,fixed,joins,poses,2,2,outline);
+        if (continued.rim.size()!=3 || continued.rimReach!=3. || continued.ranges.size()!=2) return false;
+        for (const auto& r : continued.ranges) if (r.limit!=8.) return false;
+        const auto anchors=extended;
+        if (!continued.apply(rest,extended)) return false;
+        for (std::size_t i=0;i<rest.size();++i)
+            if ((fixed[i] || rest[i][0]==8.) && extended[i]!=anchors[i]) return false;
+    }
+    return true;
+}
+
+static bool checkOuterWeldRim() {
+    using nijigenerate::autorig::deterministic::native_detail::seam_detail::outerShoulderRim;
+    struct Point { float x,y; };
+    const std::vector<std::uint16_t> faces{0,1,5,1,2,5,2,3,5,3,4,5};
+    for (const float sign : {-1.f,1.f}) {
+        // The upper arm edge crosses the joint, turns down the medial
+        // wall, then returns below the shoulder. The last point is unused.
+        const std::vector<Point> arm{{3*sign,0},{1*sign,0},{0,.25f},
+            {-.25f,1.5f},{0,3},{3*sign,3},{1.5f*sign,0}};
+        const auto select=[&](float stop,bool linked) {
+            return outerShoulderRim<Point>(arm,faces,{2.*sign,2.,sign,0.},
+                [&](Point p) { return linked && sign*p.x>2.f; },
+                [&](Point p) { return sign*p.x>=stop; });
+        };
+        if (select(-1.f,true)!=std::vector<bool>{false,true,true,false,false,false,false}) return false;
+        if (select(.5f,true)!=std::vector<bool>{false,true,false,false,false,false,false}) return false;
+        if (select(-1.f,false)!=std::vector<bool>(arm.size())) return false;
+    }
+    return true;
+}
+
 int main() {
+    if (!checkOuterWeldRim()) return 19;
+    if (!checkIndependentWeldRanges()) return 18;
+    if (!checkWeldedInterpolation()) return 17;
+    if (!checkWeldTransition()) return 16;
+    if (!checkLayerClearance()) return 15;
     if (!checkOutlineCurves()) return 12;
     if (!checkSideProjection()) return 13;
     if (!checkSideSupport()) return 14;

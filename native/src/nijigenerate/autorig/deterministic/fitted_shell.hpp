@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <queue>
 #include <set>
 #include <span>
 
@@ -11,6 +13,269 @@ namespace nijigenerate::autorig::deterministic::native_detail::shell {
 
 using fit3d::XY;
 using Face = std::array<std::size_t,3>;
+
+// Continue a weld on the receiving mesh only. Measure reach along connected
+// edges in the neutral pose so it cannot grow when a limb rotates farther.
+class WeldTransition {
+    struct Node {
+        std::size_t index;
+        double gain;
+        bool boundary;
+        std::vector<std::pair<std::size_t,double>> neighbors;
+    };
+    std::vector<Node> nodes;
+    std::vector<std::size_t> anchors;
+    double tolerance{};
+
+public:
+    WeldTransition()=default;
+
+    WeldTransition(std::span<const XY> rest,std::span<const Face> faces,const std::vector<bool>& pinned,
+            const std::vector<bool>& seam,double reach) {
+        if (reach<=0.) return;
+        tolerance=reach*1.e-8;
+        const auto count=rest.size();
+        std::vector<std::map<std::size_t,double>> weights(count);
+        std::map<std::pair<std::size_t,std::size_t>,unsigned> incidence;
+        for (const auto& face : faces) for (unsigned t=0;t<3;++t) {
+            const auto i=face[t],j=face[(t+1)%3],k=face[(t+2)%3];
+            ++incidence[std::minmax(i,j)];
+            const XY a{rest[j][0]-rest[i][0],rest[j][1]-rest[i][1]};
+            const XY b{rest[k][0]-rest[i][0],rest[k][1]-rest[i][1]};
+            const auto x=std::hypot(a[0],a[1]),y=std::hypot(b[0],b[1]);
+            const auto denom=x*y+a[0]*b[0]+a[1]*b[1];
+            if (denom<=1.e-12) continue;
+            // Mean value coordinates stay positive on obtuse triangles.
+            const auto half=std::abs(a[0]*b[1]-a[1]*b[0])/denom;
+            weights[i][j]+=half/x;
+            weights[i][k]+=half/y;
+        }
+        std::vector<bool> boundary(count);
+        for (const auto& [edge,n] : incidence) if (n==1)
+            boundary[edge.first]=boundary[edge.second]=true;
+        std::vector<double> distance(count,std::numeric_limits<double>::infinity());
+        std::priority_queue<std::pair<double,std::size_t>> queue;
+        for (std::size_t i=0;i<count;++i) if (seam[i] && pinned[i]) {
+            distance[i]=0.;
+            queue.emplace(0.,i);
+            anchors.push_back(i);
+        }
+        while (!queue.empty()) {
+            const auto [negative,i]=queue.top();
+            queue.pop();
+            if (-negative>distance[i] || distance[i]>=reach) continue;
+            double total=0.,second=0.;
+            for (const auto& [j,w] : weights[i]) {
+                const auto length=std::hypot(rest[j][0]-rest[i][0],rest[j][1]-rest[i][1]);
+                const auto next=distance[i]+length;
+                if (!pinned[j] && next<distance[j] && next<reach) {
+                    distance[j]=next;
+                    queue.emplace(-next,j);
+                }
+                total+=w;
+                second+=w*length*length;
+            }
+            if (pinned[i] || total<=0.) continue;
+            // Screen the harmonic extension against the inherited surface.
+            // Its weight approaches zero with zero slope at the outer edge.
+            const auto gap=reach-distance[i];
+            auto& node=nodes.emplace_back(Node{i,1./(1.+second/total/(gap*gap)),boundary[i],{}});
+            for (const auto& [j,w] : weights[i]) node.neighbors.emplace_back(j,w/total);
+        }
+    }
+
+    bool apply(std::span<const XY> free,std::vector<XY>& posed,bool displacementOnly=false) const {
+        if (anchors.empty()) return false;
+        std::vector<XY> delta(posed.size()),bias(posed.size());
+        double gap=0.;
+        for (const auto i : anchors) {
+            for (unsigned d=0;d<2;++d) delta[i][d]=posed[i][d]-free[i][d];
+            gap=std::max(gap,std::hypot(delta[i][0],delta[i][1]));
+        }
+        if (gap<=tolerance) return false;
+        if (nodes.empty()) return displacementOnly;
+        // Interior vertices interpolate positions. At the open rim, extend
+        // displacements instead to preserve the artwork's outline.
+        for (const auto& node : nodes) if (!displacementOnly && !node.boundary) {
+            for (const auto& [j,w] : node.neighbors) for (unsigned d=0;d<2;++d)
+                bias[node.index][d]+=w*(free[j][d]-free[node.index][d]);
+        }
+        // Mean value weights are positive but not symmetric. Over-relaxation
+        // can diverge on thin folds. A unit Gauss-Seidel step retains the
+        // row's contraction and bounds a free rim by its anchor motions.
+        for (unsigned pass=0;pass<256;++pass) {
+            double largest=0.;
+            for (const auto& node : nodes) {
+                auto value=bias[node.index];
+                for (const auto& [j,w] : node.neighbors) for (unsigned d=0;d<2;++d)
+                    value[d]+=w*delta[j][d];
+                auto& current=delta[node.index];
+                for (unsigned d=0;d<2;++d) {
+                    const auto next=node.gain*value[d];
+                    largest=std::max(largest,std::abs(next-current[d]));
+                    current[d]=next;
+                }
+            }
+            if (largest<tolerance) break;
+        }
+        for (const auto& node : nodes) for (unsigned d=0;d<2;++d)
+            posed[node.index][d]=free[node.index][d]+delta[node.index][d];
+        return true;
+    }
+
+    void mark(std::vector<bool>& affected) const {
+        for (const auto i : anchors) affected[i]=true;
+        for (const auto& node : nodes) affected[node.index]=true;
+    }
+};
+
+struct WeldPose {
+    std::span<const XY> free,joined,contour;
+};
+
+struct WeldRange {
+    std::uint32_t driver{};
+    double initial{},selected{},limit{};
+    unsigned attempts{},before{},after{};
+};
+
+// Fit one radius per connected join across the entire parameter surface.
+// Changing the radius per frame would introduce a new discontinuity.
+struct WeldTransitions {
+    std::vector<WeldTransition> patches;
+    std::vector<WeldRange> ranges;
+    std::vector<std::size_t> rim;
+    WeldTransition extension;
+    double rimReach{};
+
+    bool apply(std::span<const XY> free,std::vector<XY>& posed) const {
+        bool changed=false;
+        std::vector<XY> targets;
+        for (const auto i : rim) {
+            targets.push_back(posed[i]);
+            posed[i]=free[i];
+        }
+        for (const auto& patch : patches) changed|=patch.apply(free,posed);
+        if (!rim.empty()) {
+            // Only the difference from the solved overlap needs to be
+            // continued along the outline. Retain the driver's exact pins.
+            const auto base=posed;
+            for (std::size_t k=0;k<rim.size();++k) posed[rim[k]]=targets[k];
+            changed|=extension.apply(base,posed,true);
+        }
+        return changed;
+    }
+
+    void fit(std::span<const XY> rest,std::span<const Face> faces,const std::vector<bool>& fixed,
+            const std::map<std::uint32_t,std::vector<bool>>& contacts,
+            std::span<const WeldPose> poses,unsigned nx,unsigned ny,const std::vector<bool>& outline={}) {
+        *this=WeldTransitions{};
+        const auto dist=[&](std::size_t i,std::size_t j) {
+            return std::hypot(rest[i][0]-rest[j][0],rest[i][1]-rest[j][1]);
+        };
+        // Use the actual overlap to measure the distance between shoulders.
+        // Extending the top outline must not narrow the transition at the axilla.
+        auto pinned=fixed;
+        for (std::size_t i=0;i<outline.size();++i) if (outline[i]) {
+            pinned[i]=false;
+            rim.push_back(i);
+            double closest=INFINITY;
+            for (const auto& [driver,seam] : contacts)
+                for (std::size_t j=0;j<rest.size();++j) if (seam[j]) closest=std::min(closest,dist(i,j));
+            if (std::isfinite(closest)) rimReach=std::max(rimReach,closest);
+        }
+        if (!rim.empty()) extension=WeldTransition(rest,faces,fixed,outline,rimReach);
+        for (const auto& [driver,seam] : contacts) {
+            XY lo{INFINITY,INFINITY},hi{-INFINITY,-INFINITY};
+            double separation=INFINITY,edge=0.;
+            for (std::size_t i=0;i<rest.size();++i) if (seam[i]) {
+                for (unsigned d=0;d<2;++d) {
+                    lo[d]=std::min(lo[d],rest[i][d]);
+                    hi[d]=std::max(hi[d],rest[i][d]);
+                }
+                for (const auto& [other,mask] : contacts) if (other!=driver)
+                    for (std::size_t j=0;j<rest.size();++j) if (mask[j])
+                        separation=std::min(separation,dist(i,j));
+            }
+            for (const auto& face : faces) for (unsigned t=0;t<3;++t) {
+                const auto i=face[t],j=face[(t+1)%3];
+                if (seam[i]!=seam[j]) edge=std::max(edge,dist(i,j));
+            }
+            if (edge<=0. || separation<=0.) continue;
+            // Two edge rings are needed for a transition. Stop at the
+            // midpoint to the opposite contact or one extra contact span.
+            const auto span=std::max(2.*edge,std::hypot(hi[0]-lo[0],hi[1]-lo[1]));
+            const auto limit=std::min(2.*span,.5*separation);
+            const auto start=std::min(span,limit);
+            const auto& outer=patches.emplace_back(rest,faces,pinned,seam,limit);
+            std::vector<bool> region(rest.size());
+            outer.mark(region);
+            std::vector<Face> local;
+            for (auto f : faces) {
+                const auto [i,j,k]=f;
+                if ((!region[i] && !region[j] && !region[k]) || (pinned[i] && pinned[j] && pinned[k])) continue;
+                const auto area=cross(rest[i],rest[j],rest[k]);
+                if (std::abs(area)<=1.e-6) continue;
+                if (area<0.) std::swap(f[1],f[2]);
+                local.push_back(f);
+            }
+            auto& result=ranges.emplace_back(WeldRange{driver,start,start,limit});
+            std::pair<unsigned,double> best{std::numeric_limits<unsigned>::max(),INFINITY};
+            // Add a mesh ring at a time, bounding the number of trials on
+            // dense contours. Keep a wider band only if it reduces folding.
+            const auto step=std::max(edge,(limit-start)/8.);
+            for (double reach=start;;reach=std::min(limit,reach+step)) {
+                WeldTransition candidate(rest,faces,pinned,seam,reach);
+                const auto score=measure(candidate,local,poses,nx,ny);
+                if (!result.attempts++) result.before=score.first;
+                if (score<best) {
+                    best=score;
+                    result.selected=reach;
+                    result.after=score.first;
+                    patches.back()=std::move(candidate);
+                }
+                if (!best.first || reach>=limit) break;
+            }
+        }
+    }
+
+private:
+    static double cross(XY a,XY b,XY c) {
+        return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+    }
+
+    // Compare exactly the same faces for each trial, before area repair.
+    // Include all authored keys, edge midpoints and cell centres.
+    static std::pair<unsigned,double> measure(const WeldTransition& patch,std::span<const Face> faces,
+            std::span<const WeldPose> poses,unsigned nx,unsigned ny) {
+        std::vector<std::vector<XY>> keys;
+        for (const auto& pose : poses) {
+            auto& q=keys.emplace_back(pose.joined.begin(),pose.joined.end());
+            if (!pose.free.empty()) patch.apply(pose.free,q);
+            for (std::size_t i=0;i<pose.contour.size();++i)
+                for (unsigned d=0;d<2;++d) q[i][d]+=pose.contour[i][d];
+        }
+        unsigned count=0;
+        double inverted=0.;
+        for (unsigned x=0;x+1<2*nx;++x) for (unsigned y=0;y+1<2*ny;++y) {
+            const auto a=(x/2)*ny+y/2,b=a+(x%2)*ny,c=a+y%2,d=b+y%2;
+            const auto point=[&](std::size_t i) {
+                XY p{};
+                for (unsigned axis=0;axis<2;++axis)
+                    p[axis]=.25*(keys[a][i][axis]+keys[b][i][axis]+keys[c][i][axis]+keys[d][i][axis]);
+                return p;
+            };
+            for (const auto& f : faces) {
+                const auto area=cross(point(f[0]),point(f[1]),point(f[2]));
+                if (area<=0.) {
+                    ++count;
+                    inverted-=area;
+                }
+            }
+        }
+        return {count,inverted};
+    }
+};
 
 // A fitted garment and its inset detail can both refer to the same artwork.
 // Keep the whole garment's rim intact. Adjacent pieces, equal masks and
@@ -255,7 +520,7 @@ inline void constrain(std::span<const XY> inherited,std::span<const Face> faces,
 template<class Inherited>
 inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> faces,
         const std::vector<bool>& pinned,unsigned nx,unsigned ny,unsigned neutral,
-        std::vector<std::vector<XY>>& keys,const Inherited& inherited) {
+        std::vector<std::vector<XY>>& keys,const Inherited& inherited,bool preserveTransition=false) {
     if (nx<2 || ny<2) return;
     const auto area=[](XY a,XY b,XY c) {
         return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
@@ -263,10 +528,15 @@ inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> 
     std::vector<bool> active(rest.size(),true),next(rest.size());
     std::vector<unsigned char> retries(rest.size());
     for (unsigned pass=0;;++pass) {
+        // A welded key already contains the driver's motion at the anchors.
+        // Restoring individual neighbours to the inherited grid tears that
+        // transition. Relax the connected faces together until they settle.
+        if (preserveTransition && pass>=512) break;
         std::fill(next.begin(),next.end(),false);
         bool changed=false;
         for (auto face : faces) {
             if (!active[face[0]] && !active[face[1]] && !active[face[2]]) continue;
+            if (pinned[face[0]] && pinned[face[1]] && pinned[face[2]]) continue;
             const auto original=area(rest[face[0]],rest[face[1]],rest[face[2]]);
             if (std::abs(original)<=1.e-6) continue;
             if (original<0.) std::swap(face[1],face[2]);
@@ -295,7 +565,7 @@ inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> 
                 // At strongly pinned joins a positive minimum can be
                 // infeasible. Back off only corrections introducing a new
                 // reversal, keeping the same gain at every key of a vertex.
-                if (pass>=24) {
+                if (!preserveTransition && pass>=24) {
                     if (deficit<minimum) return;
                     XY originalPose[3]{};
                     for (unsigned j=0;j<4;++j) if (weight[j]>0.)

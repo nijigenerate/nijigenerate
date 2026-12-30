@@ -4,6 +4,8 @@
 #include "detail/rig_bones.hpp"
 #include "geometry.hpp"
 #include <nijigenerate/project.hpp>
+#include <nijigenerate/commands/depth/detail/bone_fit.hpp>
+#include <nijigenerate/commands/depth/detail/bone_runtime.hpp>
 #include <nijigenerate/ext/nodes/exdepthbone_node.hpp>
 #include <nijigenerate/ext/nodes/exdepthmapped.hpp>
 #include <nijigenerate/core/typed_format.hpp>
@@ -112,9 +114,14 @@ Json verifyRig(Json state, Json program, Task task) {
                 auto origin = puppet->findNodeById(uuid(field(originIds, nativeString(field(definition, "id")).view())));
                 auto expectedParent=uuid(field(definition,"parent","node"));
                 if (const auto domain=definition.sourceIndexValue("parent").sourceObjectRef().if_contains("grid_domain")) {
+                    const auto support=uuid(field(definition,"parent","grid_part"));
                     expectedParent=0;
-                    for (auto target : field(state,"targets").sourceArrayValue())
-                        if (field(target,"domain_id")==*domain) {expectedParent=uuid(field(target,"grid"));break;}
+                    for (const auto& target:field(state,"targets").sourceArrayValue()) {
+                        if (field(target,"domain_id")!=*domain || uuid(field(target,"part"))!=support) continue;
+                        const auto parent=uuid(field(target,"grid"));
+                        enforceNative(!expectedParent || expectedParent==parent,"Ambiguous attachment grid",__LINE__);
+                        expectedParent=parent;
+                    }
                     enforceNative(expectedParent && root->findBindingIndex(expectedParent)>=0,
                         "Head attachment requires a bone-driven grid",__LINE__);
                 }
@@ -223,9 +230,44 @@ Json verifyRig(Json state, Json program, Task task) {
             const auto roll=rigParameter(state,puppet,"Face::Roll");
             const auto neck = rigBone(root,*boneTargets,"rig/bone/head_root");
             const auto head = rigBone(root,*boneTargets,"rig/bone/head_top");
+            // Check the saved neutral Node positions independently of the fit
+            // report. A matching local translation alone cannot detect a bad fit.
+            const auto depth = [&](const auto& bone) {
+                return commands::depth::bone::detail::depthBoneNodeRestPosition(root,bone).z;
+            };
+            const auto collar = std::min(depth(rigBone(root,*boneTargets,"rig/bone/shoulder.L")),
+                depth(rigBone(root,*boneTargets,"rig/bone/shoulder.R")));
+            enforceNative(depth(neck) < collar,
+                "The neck base must be behind both clavicle roots",__LINE__);
+            enforceNative(std::abs(depth(head) - depth(neck)) < .001f,
+                "The neutral cervical axis must have no pitch",__LINE__);
             enforceNative(bool(roll->getBinding(neck,"transform.r.z")),"Face roll must drive Neck",__LINE__);
             enforceNative(!roll->getBinding(head,"transform.r.z"),
                 "Head rotation is already carried by the material origin",__LINE__);
+            if (!task->targetScope()) {
+                namespace bone=commands::depth::bone::detail;
+                const auto origin=puppet->findNodeById(uuid(field(state,"material_origins","Head::Root")));
+                enforceNative(origin && origin->parentPtr(),"Missing head attachment",__LINE__);
+                const auto toRig=bone::targetToRootMatrix(root,origin->parentPtr());
+                for (const auto name : {"Body::Yaw-Pitch","Body::Roll","Face::Roll"}) {
+                    const auto control=rigParameter(state,puppet,name);
+                    const auto tx=std::dynamic_pointer_cast<ValueBinding>(control->getBinding(origin,"transform.t.x"));
+                    const auto ty=std::dynamic_pointer_cast<ValueBinding>(control->getBinding(origin,"transform.t.y"));
+                    enforceNative(tx && ty,"Missing head translation keys",__LINE__);
+                    for (unsigned x=0;x<control->axisPoints[0].size();++x)
+                        for (unsigned y=0;y<control->axisPoints[1].size();++y) {
+                            const Vec2u key{x,y};
+                            auto local=origin->localTransform.translation;
+                            local.x+=tx->getValue(key);
+                            local.y+=ty->getValue(key);
+                            const auto actual=bone::transformPoint(toRig,local);
+                            const auto pose=bone::buildDepthRigRuntime(root,control,{x,y});
+                            const auto expected=pose.at(head->getUUID())->worldHead;
+                            enforceNative(std::hypot(actual.x-expected.x,actual.y-expected.y)<.002,
+                                "Head model pivot differs from its projected bone joint",__LINE__);
+                        }
+                }
+            }
             for (auto driver : field(program, "native_drivers").sourceArrayValue()) {
                 auto parameter = rigParameter(state,puppet, nativeString(field(driver, "parameter")));
                 const auto bone = rigBone(root,*boneTargets,{},nativeString(field(driver,"bone")).view());

@@ -244,6 +244,44 @@ Json ngRigCompileProgram(Json observation, Json evidenceValue,
         if(role==lit("arm")||role==lit("hand")||role==lit("leg")||role==lit("foot")||role==lit("sleeve")) {
             std::size_t left=0;for(auto p:cloud)if(p[0]<center)++left;double fraction=static_cast<double>(left)/cloud.size();
             if(fraction>.15&&fraction<.85)side=lit("Both");
+            // A tilted limb can cross the face centreline. Resolve a tagged
+            // pair only when its distal paint supports opposite ankle chains.
+            const auto hint=stringGet(grouping,lit("side_hint"));
+            if (side==lit("Both") && (role==lit("leg") || role==lit("foot")) &&
+                    (hint==lit("L") || hint==lit("R"))) {
+                const auto landmarks=at(scaffold,lit("landmarks"));
+                const auto l=ngRigPoint(at(landmarks,lit("ankle.L")));
+                const auto r=ngRigPoint(at(landmarks,lit("ankle.R")));
+                const auto projection=[&](const auto& points) {
+                    double lo=points[0][1],hi=lo;
+                    for (const auto& p:points) {
+                        lo=std::min(lo,p[1]);
+                        hi=std::max(hi,p[1]);
+                    }
+                    compat::Slice<double> across;
+                    for (const auto& p:points) {
+                        if (role==lit("leg") && p[1]<lo+.75*(hi-lo)) continue;
+                        across.append((p[0]-(l[0]+r[0])*.5)*(l[0]-r[0])+
+                            (p[1]-(l[1]+r[1])*.5)*(l[1]-r[1]));
+                    }
+                    sortNumbers(across);
+                    return median(across,__LINE__);
+                };
+                const double direction=hint==lit("L") ? 1. : -1.;
+                const double band=.05*((l[0]-r[0])*(l[0]-r[0])+(l[1]-r[1])*(l[1]-r[1]));
+                if (direction*projection(cloud)>band) {
+                    const auto other=hint==lit("L") ? lit("R") : lit("L");
+                    for (const auto& [id,sibling]:activeMaterials) {
+                        if (str(at(sibling,lit("role")))!=role || stringGet(sibling,lit("side_hint"))!=other ||
+                                sibling.sourceObjectRef().if_contains("receiver")) continue;
+                        const auto points=ngRigPoints(at(sibling,lit("cloud")));
+                        if (!points.empty() && direction*projection(points)<-band) {
+                            side=hint;
+                            break;
+                        }
+                    }
+                }
+            }
         }
         auto sideOverride=stringGet(material,lit("side_override"),stringGet(grouping,lit("side_override")));if(!sideOverride.empty())side=sideOverride;
         const auto ownerSubject=str(at(grouping,lit("owner")));
@@ -369,8 +407,7 @@ Json ngRigCompileProgram(Json observation, Json evidenceValue,
     result=registered::ngRigRegisterProgram(result,observation);
     const auto registeredCarriers=sourceArray(at(result,lit("carriers")));
     const auto registeredScaffold=at(result,lit("scaffold"));
-    set(result,lit("hierarchy"),hierarchy::ngRigCompileHierarchy(observation,registeredCarriers,registeredScaffold,
-        contracts::ngRigGet(result,lit("neck_roll_top"),Json{})));
+    set(result,lit("hierarchy"),hierarchy::ngRigCompileHierarchy(observation,registeredCarriers,registeredScaffold));
     set(result,lit("content_sha256"),String(ngRigDigest(result)));return result;
 }
 }

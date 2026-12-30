@@ -98,7 +98,7 @@ template<class Map, class Key> auto aaRead(const Map& values, const Key& key,
 }
 } // namespace
 
-Value ngRigCompileHierarchy(Value observation, Array carriers, Value scaffold, Value neckTip) {
+Value ngRigCompileHierarchy(Value observation, Array carriers, Value scaffold) {
     IdMap<Value> nodes;
     const Id root = ngRigUnsigned(get(observation, "rootId"));
     nodes[root] = row({{literal("uuid"), get(observation, "rootId")},
@@ -220,6 +220,13 @@ Value ngRigCompileHierarchy(Value observation, Array carriers, Value scaffold, V
             }
             if (!face.empty()) candidates = std::move(face);
         }
+        // A large peripheral layer must not become the parent of the neck.
+        // Prefer paint supporting both landmarks. Area breaks ties within a tier.
+        const auto* landmarks=object(scaffold).if_contains("landmarks");
+        const bool trunk=text(definition,"owner").view()=="torso" &&
+            text(definition,"chart").view()=="body" && landmarks &&
+            landmarks->sourceObjectRef().if_contains("head_root") && landmarks->sourceObjectRef().if_contains("chest");
+        int bestSupport=-1;
         double best = -1;
         Id selected = 0;
         for (auto id : candidates) {
@@ -243,7 +250,28 @@ Value ngRigCompileHierarchy(Value observation, Array carriers, Value scaffold, V
             const auto top = component(1);
             const auto height = bottom - top;
             const double area = width * height;
-            if (area > best) { best = area; selected = id; }
+            int support=0;
+            if (trunk && material.sourceObjectRef().if_contains("cloud")) {
+                const auto head=ngRigPoint(get(*landmarks,"head_root"));
+                const auto chest=ngRigPoint(get(*landmarks,"chest"));
+                const auto distance=[](const Point2& p,const Point2& q) {
+                    const auto dx=p[0]-q[0],dy=p[1]-q[1];
+                    return dx*dx+dy*dy;
+                };
+                const auto radiusSquared=.01*distance(head,chest);
+                bool atHead=false,atChest=false;
+                for (const auto p:ngRigPoints(get(material,"cloud"))) {
+                    atHead |= distance(p,head)<=radiusSquared;
+                    atChest |= distance(p,chest)<=radiusSquared;
+                    if (atHead && atChest) break;
+                }
+                support=int(atHead)+int(atChest);
+            }
+            if (support>bestSupport || (support==bestSupport && area>best)) {
+                bestSupport=support;
+                best=area;
+                selected=id;
+            }
         }
         return selected;
     };
@@ -276,7 +304,6 @@ Value ngRigCompileHierarchy(Value observation, Array carriers, Value scaffold, V
         groups.append(row({{literal("id"), Value(id)}, {literal("parent"), parent},
             {literal("bone"), Value(bone)},
             {literal("origin"), Value([&]() -> Array {
-                if (id.view()=="Head::Root" && !neckTip.is_null()) return neckTip.as_array();
                 const auto entry = bones.find(bone);
                 if (entry == bones.end())
                     throw compat::ngStaticError<compat::RangeError>(
@@ -289,17 +316,9 @@ Value ngRigCompileHierarchy(Value observation, Array carriers, Value scaffold, V
             }())}}));
     };
     group(literal("Body::Root"), row({{literal("node"), Value(scopeId)}}), literal("Pelvis"));
-    // Resolve the material domain while the classified artwork is still
-    // available. Its actual GridDeformer is created later in the build.
-    auto neckDomain = body;
-    for (auto carrier : carriers) {
-        if (text(carrier,"owner").view()=="torso" && text(carrier,"role").view()=="neck") {
-            neckDomain=text(carrier,"domain_id");
-            break;
-        }
-    }
-    group(literal("Head::Root"), row({{literal("node"), Value(bodyOrigin)},
-        {literal("grid_domain"), Value(neckDomain)}}), literal("Head"));
+    // The head follows its joint. Parenting it to painted skin would add
+    // the motion of a different point on the front of the neck.
+    group(literal("Head::Root"), row({{literal("node"), Value(scopeId)}}), literal("Head"));
     const compat::Slice<String> families{literal("arm"), literal("leg")};
     for (const auto familyDescriptor : families)
         for (const auto sideDescriptor : compat::Slice<String>{literal("L"), literal("R")}) {
