@@ -255,7 +255,8 @@ Json ngRigCompileProgram(Json observation, Json evidenceValue,
         }
         const auto source=stringGet(material,lit("semantic_source"));
         if (source==lit("handheld_contact") || source==lit("chest_surface_attachment") ||
-                source==lit("garment_print_support") || source==lit("temple_hair_attachment")) {
+                source==lit("garment_print_support") || source==lit("garment_fastening_support") ||
+                source==lit("temple_hair_attachment")) {
             const auto support=activeMaterials.find(ngRigUnsigned(at(material,lit("support_part"))));
             if (support!=activeMaterials.end()) return support->second;
         }

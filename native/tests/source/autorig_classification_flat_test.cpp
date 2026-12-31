@@ -18,14 +18,14 @@ static void testShoulderContact() {
     namespace a = nijigenerate::autorig;
     const auto program=a::json::ngParseAutoRigJson(a::framework::Text(R"({
         "kind":"humanoid","carriers":[{"part":2,"side":"L"}]})"));
-    const auto test=[&](const char* paint, const char* cloud, bool expected) {
+    const auto test=[&](const char* paint, const char* cloud, bool expected, bool clothed=false) {
         const auto state=a::json::ngParseAutoRigJson(a::framework::Text(std::string(R"({
             "evidence":{"source_to_model":[[1,0,0],[0,1,0]],"landmarks":{
-                "neck_base":{"xy":[-40,-30]},"chest":{"xy":[-40,0]},
+                "neck_base":{"xy":[-40,-30]},"chest":{"xy":[-40,0]},"waist":{"xy":[-40,30]},
                 "shoulder.L":{"xy":[0,0]},"elbow.L":{"xy":[0,100]}}},
             "materials":[
-                {"uuid":1,"static":false,"role":"torso","bounds":[-60,-40,39,39],
-                 "texture_size":[100,80],"alpha_runs_32":)") + paint + R"(,
+                {"uuid":1,"static":false,"role":")") + (clothed ? "bodice" : "torso") + R"(",
+                 "bounds":[-60,-40,39,39],"texture_size":[100,80],"alpha_runs_32":)" + paint + R"(,
                  "source_root_mapping":{"vertices":[[-60,-40],[40,-40],[-60,40],[40,40]],
                  "uv":[[0,0],[1,0],[0,1],[1,1]],"triangles":[[0,1,2],[1,3,2]]}},
                 {"uuid":2,"static":false,"role":"arm","bounds":[-15,-15,14,104],
@@ -33,6 +33,10 @@ static void testShoulderContact() {
                  "source_root_mapping":{"vertices":[[-15,-15],[15,-15],[-15,105],[15,105]],
                  "uv":[[0,0],[1,0],[0,1],[1,1]],"triangles":[[0,1,2],[1,3,2]]}}]})"));
         const auto pairs=a::deterministic::observation::ngRigPrepareShoulders(state,program).sourceArrayValue();
+        if (clothed && !expected) {
+            if (!pairs.empty()) throw std::runtime_error("Disconnected garment used as torso");
+            return;
+        }
         if (pairs.size()!=1 || pairs[0].sourceIndexValue("matching").as_bool()!=expected)
             throw std::runtime_error("Incorrect painted shoulder contact");
         if (!expected) return;
@@ -46,6 +50,36 @@ static void testShoulderContact() {
     test("[0,8000]","[[0,-10],[0,10],[0,65]]",true);
     test("[0,500,7500,500]","[[0,-10],[0,10],[0,65]]",false);
     test("[0,8000]","[[0,-10],[0,10]]",false);
+    test("[0,8000]","[[0,-10],[0,10],[0,65]]",true,true);
+    test("[0,500,7500,500]","[[0,-10],[0,10],[0,65]]",false,true);
+}
+
+static void testMouthRoles() {
+    namespace a = nijigenerate::autorig;
+    // Wider lip ink and clipped teeth must never displace the aperture.
+    const auto state=a::json::ngParseAutoRigJson(a::framework::Text(R"({
+        "groups":[], "materials":[
+            {"uuid":1,"name":"Face","path":"/Face","active":true,"cloud":[[0,0],[100,100]]},
+            {"uuid":2,"name":"Sclera L","path":"/Left","active":true,
+             "pale_alpha_fraction":1,"cloud":[[65,45],[85,55]]},
+            {"uuid":3,"name":"Sclera R","path":"/Right","active":true,
+             "pale_alpha_fraction":1,"cloud":[[15,45],[35,55]]},
+            {"uuid":4,"name":"Mouth Inner","path":"/Opening","active":true,
+             "pale_alpha_fraction":0,"cloud":[[42,78],[58,90]]},
+            {"uuid":5,"name":"Lip Upper","path":"/Upper","active":true,
+             "pale_alpha_fraction":0,"cloud":[[39,77],[61,83]]},
+            {"uuid":6,"name":"Lip","path":"/Other","active":true,
+             "pale_alpha_fraction":0,"cloud":[[40,86],[60,91]]},
+            {"uuid":7,"name":"Upper Teeth","path":"/Teeth","active":true,"receiver":4,
+             "pale_alpha_fraction":1,"cloud":[[34,78],[66,87]]}
+        ]})"));
+    const auto result=a::deterministic::evidence::ngRigClassifyMaterials(state,
+        a::json::ngParseAutoRigJson(a::framework::Text("{}")));
+    const auto parts=result.sourceIndexValue("materials").sourceArrayValue();
+    for (const auto& [index,role] : std::initializer_list<std::pair<int,const char*>>{
+            {3,"mouth"},{4,"mouth_upper_lip"},{5,"mouth_lower_lip"},{6,"mouth_upper_teeth"}})
+        if (parts[index].sourceIndexValue("feature").as_string().view()!=role)
+            throw std::runtime_error("Mouth surface lost its role: "+std::string(role));
 }
 
 int main(int argc, char** argv) {
@@ -53,12 +87,15 @@ int main(int argc, char** argv) {
     try {
         if (argc == 1) {
             testShoulderContact();
+            testMouthRoles();
             for (const auto& [name, expected] : std::initializer_list<std::pair<const char*, const char*>>{
                     {"Breast::Left", "bodice"}, {"Bust Right", "bodice"}, {"胸", "bodice"},
                     {"Back Head", "hair_back"}, {"後頭部", "hair_back"},
                     {"FrontHair", "hair_front"}, {"BackHair", "hair_back"}, {"SideHair::L", "hair_side"},
                     {"前髪C", "hair_front"}, {"前髪L1", "hair_front"},
                     {"首・胴体", "torso"}, {"上着", "bodice"},
+                    {"後髪", "hair_back"}, {"パーカー襟L", "bodice"}, {"Jacket-Lapel", "bodice"},
+                    {"袖前面R", "sleeve"}, {"腕 L3", "arm"}, {"小指L", "hand"}, {"脚R-ベース", "leg"},
                     {"上半身 影2", "torso"}, {"肩紐R-前面2", "bodice"}, {"腕R", "arm"},
                     {"パーカー袖背面R", "sleeve"}, {"脚R-輪郭", "leg"}, {"ネック-チョーカー", "torso"},
                     {"Nose Shadow", "face_feature"}, {"Neck Shadow", "neck"},
@@ -75,7 +112,9 @@ int main(int argc, char** argv) {
             }
             for (const auto& [name,expected] : std::initializer_list<std::pair<const char*,const char*>>{
                     {"まぶた上 L","upper"}, {"まぶた下 R","lower"}, {"眉毛L","brow"},
-                    {"Eyebrows:: Right","brow"}, {"口-輪郭","mouth_outline"}}) {
+                    {"Eyebrows:: Right","brow"}, {"口-輪郭","mouth_outline"}, {"Lip","mouth_outline"},
+                    {"上唇肌","mouth_upper_lip"}, {"唇","mouth_outline"}, {"舌","mouth_tongue"},
+                    {"Lower Lip","mouth_lower_lip"}, {"下歯","mouth_lower_teeth"}}) {
                 if (a::deterministic::evidence::ngRigMaterialFeature(a::framework::Text(name)).view()!=expected)
                     throw std::runtime_error(std::string("Incorrect facial feature: ")+name);
             }

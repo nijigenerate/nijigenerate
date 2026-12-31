@@ -38,13 +38,14 @@ inline void recordRuleStage(Json& state, compat::RetainedStringSlice name, const
         Array materials,targets;
         for (const auto& m : get(state,"materials",Array{}).sourceArrayValue())
             materials.append(select(m,{"uuid","role","owner","active","static","feature","semantic_source",
-                "chart","side_hint","side_override","support_part","receiver"}));
+                "chart","side_hint","side_override","support_part","hair_root_cover","receiver"}));
         for (const auto& t : get(state,"targets",Array{}).sourceArrayValue())
             targets.append(select(t,{"part","grid","role","owner","side","chart","grid_dynamic","domain_id"}));
         assignNative(row,"materials",materials);
         assignNative(row,"targets",targets);
         if (const auto* fitted=state.sourceObjectRef().if_contains("fitted_body_depth"))
-            assignNative(row,"fit",select(*fitted,{"grids","unavailable","unavailable_contours"}));
+            assignNative(row,"fit",select(*fitted,{"grids","unavailable","unavailable_contours",
+                "side_hair_in_front_of_torso"}));
     }
     if (stage=="weld-shoulders") {
         Array seams;

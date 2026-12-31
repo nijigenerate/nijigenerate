@@ -250,6 +250,32 @@ void checkRadialResponseAndSymmetry() {
         checkProperRotation(previewMatrix(arc.euler(input[0], input[1])), "near-axis finite rotation");
     }
 }
+void checkFaceGrid() {
+    for (double yaw : {30.,45.}) {
+        const Arc arc(yaw*radians,20.*radians);
+        for (double u : {-1.,-.5,0.,.5,1.}) for (double v : {-1.,-.5,0.,.5,1.}) {
+            const auto angles=arc.gridAngles(u,v);
+            checkProperRotation(previewMatrix(angles),"face parameter grid");
+            if (u==0. || v==0. || std::abs(u)==1. || std::abs(v)==1.)
+                require(angles==arc.euler(u,v),"preserve cardinal and rim samples");
+        }
+        for (double sign : {-1.,1.}) {
+            double prior=yaw;
+            for (int i=0;i<=40;++i) {
+                const auto angles=arc.gridAngles(sign*.5,i/40.);
+                require(std::abs(angles[1])<=prior+tolerance,"yaw reverses across the diagonal");
+                prior=std::abs(angles[1]);
+            }
+            double previous=0.;
+            for (int i=0;i<=40;++i) {
+                const auto matrix=previewMatrix(arc.gridAngles(i/40.,sign*.5));
+                require(std::abs(matrix[2])+tolerance>=previous,"horizontal movement reverses");
+                previous=std::abs(matrix[2]);
+            }
+        }
+    }
+}
+
 void checkContourJoins() {
     using Point = std::array<double, 2>;
     nijigenerate::autorig::deterministic::head_surface::ContourCurve<Point> curve;
@@ -293,10 +319,11 @@ int main() {
         checkCardinals(30., 20.);
         const double maximumError = checkGoldens();
         checkRadialResponseAndSymmetry();
+        checkFaceGrid();
         checkContourJoins();
         std::cout << "PASS: default AutoRig yaw +/-45 degrees; head-look arc; "
             "20 independent JS matrix goldens, 45/20 and 30/20 cardinals, "
-            "radial response, quadrant symmetry, finite near-axis rotations, continuous contour joins.\n"
+            "radial response, quadrant symmetry, monotone face grid, finite near-axis rotations, continuous contour joins.\n"
             << std::setprecision(17) << "Maximum golden matrix error: " << maximumError << '\n';
         return 0;
     } catch (const std::exception& error) {

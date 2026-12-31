@@ -1,6 +1,7 @@
 #include "controls_displacement.hpp"
+#include "controls_mouth_limits.hpp"
 #include <cmath>
-#include <span>
+#include <algorithm>
 
 namespace nijigenerate::autorig::deterministic::controls_detail {
 
@@ -24,20 +25,13 @@ contracts::Point2 eyebrowDisplacement(contracts::Point2 point, double x, double 
 }
 
 contracts::Point2 mouthDisplacement(contracts::Point2 point, double x, double expression,
-    core::settings::SettingsJsonValue material, bool rigid, Frame& mouthFrame, double height) {
-    double basis = point[1];
-    if (rigid && x >= 0) {
-        compat::Slice<double> heights;
-        const auto cloud = contracts::ngRigPoints(material.sourceIndexValue("cloud"));
-        for (const auto vertex : cloud) heights.append(mouthFrame.local(vertex)[1]);
-        basis = percentile(std::span<const double>(heights.data(), heights.size()), .5);
-    }
-    const double factor = x < 0 ? 1 + x * .985 : 1 + x * mouthFrame.width * .20 / height;
-    double t = point[0] / (mouthFrame.width / 2);
-    // Original clamp has fixed ordered bounds and preserves an unordered input.
-    if (t < -1.) t = -1.;
-    else if (t > 1.) t = 1.;
-    return {0., (factor - 1) * basis + expression * mouthFrame.width * .035 * (1 - t * t)};
+    const Frame& mouthFrame, double height) {
+    // A single painted mouth or an unsplit rim must still produce a
+    // visible stroke at closure, even on small source textures.
+    const double band=std::min(height,std::max(1.5,.045*mouthFrame.width));
+    const double change=x<0. ? x*(height-band) : x*mouthFrame.width*2.*mouthOpeningTravel;
+    const double t=std::clamp(2.*point[0]/mouthFrame.width,-1.,1.);
+    return {0.,change*point[1]/height + expression*mouthFrame.width*mouthExpressionTravel*(1.-t*t)};
 }
 
 } // namespace nijigenerate::autorig::deterministic::controls_detail

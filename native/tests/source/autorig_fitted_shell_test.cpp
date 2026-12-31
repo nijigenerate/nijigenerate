@@ -177,6 +177,20 @@ static bool checkSideSupport() {
     auto rim=outline::project(sections,path,1.,1.,rest,rest);
     if (rim.offset({10.,0.},sheet)!=XY{4.,0.} || rim.offset({10.,0.},other)!=XY{} ||
         rim.offset({0.,0.},sheet)!=XY{} || rim.offset({10.,5.},sheet)!=XY{}) return false;
+    // A wide exposed strip must move the rim to the new silhouette. The
+    // unexpanded band would have clipped the displacement at four units.
+    auto wide=path;
+    wide[4][0]=19.;
+    const auto spread=outline::project(sections,wide,1.,1.,rest,rest);
+    if (spread.offset({10.,0.},sheet)!=XY{9.,0.} || spread.offset({0.,0.},sheet)[0]<=0. ||
+        spread.offset({-10.,0.},sheet)!=XY{} || spread.offset({10.,0.},other)!=XY{}) return false;
+    // Rest-space sampling survives reordered vertices and extends the front
+    // through a newly inserted point without sampling the lining.
+    const std::array<double,6> chart{5.,0.,6.,-5.,0.,2.};
+    const std::array<XY,3> points{{{-5.,0.},{0.,0.},{5.,0.}}};
+    const auto mounted=outline::frontSamples(points,chart);
+    if (mounted.size()!=points.size() || mounted[0][2]!=2. || mounted[2][2]!=6. ||
+        std::abs(mounted[1][2]-4.)>1.e-8 || !outline::frontSamples(points,{}).empty()) return false;
     auto inherited=rest;
     inherited[0][0]+=3.;
     const auto partial=outline::project(sections,path,1.,1.,rest,inherited);
@@ -400,7 +414,202 @@ static bool checkOuterWeldRim() {
     return true;
 }
 
+static bool checkFittedTrunkContact() {
+    // A pinned shoulder, a transition vertex and a free chest vertex.
+    // The fitted target replaces only its share of the inherited motion.
+    const std::vector<XY> base{{10.,4.},{8.,4.},{6.,4.}};
+    const std::vector<XY> offsets{{0.,0.},{-1.,2.},{-2.,4.}};
+    const std::vector<double> weights{0.,.5,1.};
+    auto points=std::vector<XY>{{10.,4.},{12.,8.},{13.,9.}};
+    WeldPose{{},base,offsets,weights}.applyContour(points);
+    if (points!=std::vector<XY>{{10.,4.},{9.,8.},{4.,8.}}) return false;
+    // A side-only correction must still add to the solved position.
+    WeldPose{{},base,offsets}.applyContour(points);
+    return points==std::vector<XY>{{10.,4.},{8.,10.},{2.,12.}};
+}
+
+static bool checkShoulderSupport() {
+    // The two pins bound a welded shoulder. Continue towards the neck, but
+    // neither down the trunk nor onto a disconnected island at neck height.
+    const std::vector<XY> rest{{0.,0.},{0.,1.},{1.,0.},{1.,1.},{.5,-1.},
+        {0.,2.},{1.,2.},{2.,0.},{3.,0.},{2.,1.}};
+    const std::vector<Face> faces{{0,1,2},{1,3,2},{0,2,4},{1,5,3},{3,5,6},{7,8,9}};
+    std::vector<bool> seam(rest.size());
+    seam[0]=seam[1]=true;
+    const std::map<std::uint32_t,std::vector<bool>> contacts{{1,seam}};
+    const auto fixed=shoulderSupport(rest,faces,contacts,{0.,-1.},{0.,1.},3.);
+    if (fixed!=std::vector<bool>{true,true,true,true,true,false,false,false,false,false}) return false;
+    auto rotated=rest;
+    for (auto& p : rotated) p={4.-p[1],3.+p[0]};
+    if (shoulderSupport(rotated,faces,contacts,{5.,3.},{-1.,0.},3.)!=fixed) return false;
+    if (shoulderSupport(rest,faces,{},XY{},{0.,1.},3.)!=std::vector<bool>(rest.size())) return false;
+    std::vector<std::vector<XY>> keys(4,rest);
+    keys[3][2][0]+=.15;
+    auto goal=keys;
+    for (auto& p : goal[3]) p[0]+=.1;
+    const auto before=keys;
+    fitFreeFront(rest,faces,fixed,2,2,0,keys,goal);
+    for (unsigned i=0;i<rest.size();++i)
+        if (keys[3][i]!=(fixed[i] ? before[3][i] : goal[3][i])) return false;
+    return true;
+}
+
+static bool checkShoulderPriority() {
+    // Both end poses have positive area, but a straight move to the fitted
+    // target would take the third point through the rotating shoulder edge.
+    const std::vector<XY> rest{{0.,0.},{1.,0.},{0.,1.},{5.,0.},{6.,0.},{5.,1.}};
+    const std::vector<Face> faces{{0,1,2},{3,5,4}};
+    const std::vector<bool> pinned{true,true,false,false,false,false};
+    std::vector<std::vector<XY>> keys(4,rest);
+    keys[3][1]={.5,1.};
+    keys[3][2]={-2.,0.};
+    const auto welded=keys;
+    auto goal=keys;
+    goal[3][0]={5.,5.};
+    goal[3][1]={4.,3.};
+    goal[3][2]={-2.,-3.};
+    goal[3][5]={5.2,2.};
+    fitFreeFront(rest,faces,pinned,2,2,0,keys,goal);
+    if (keys[0]!=rest || keys[3][5]!=goal[3][5] || keys[3][2][1]>=0.) return false;
+    for (unsigned k=0;k<4;++k)
+        for (unsigned i=0;i<2;++i) if (keys[k][i]!=welded[k][i]) return false;
+    for (unsigned j=0;j<=128;++j) {
+        const auto t=double(j)/128.;
+        const auto x=std::lerp(rest[2][0],keys[3][2][0],t);
+        const auto y=std::lerp(rest[2][1],keys[3][2][1],t);
+        if ((1.-.5*t)*y-t*x<=0.) return false;
+    }
+    return true;
+}
+
+static bool checkFrontSectionSolve() {
+    // The last strip is not connected to the front. It must not inflate
+    // the target even when it turns toward the viewer.
+    using nijigenerate::autorig::fit3d::XYZ;
+    const std::vector<XYZ> rest{{0.,0.,1.},{0.,95.,1.},{10.,0.,1.},{10.,95.,1.},
+        {10.,0.,-1.},{10.,95.,-1.},{10.,0.,-2.},{10.,95.,-2.},{9.,0.,-3.}};
+    const FrontSections section(rest,{{0,1,2},{1,3,2},{2,3,4},{3,5,4},{6,7,8}});
+    const std::vector<XY> posed{{0.,0.},{0.,95.},{10.,0.},{10.,95.},
+        {12.,0.},{12.,95.},{12.,0.},{12.,95.},{40.,0.}};
+    const auto flat=section.profile(),turned=section.profile(posed);
+    if (flat.bounds[0].high!=10. || turned.bounds[0].high!=12.) return false;
+    std::vector<XY> drawing;
+    for (int y=0;y<96;++y) {
+        drawing.push_back({0.,double(y)});
+        drawing.push_back({10.,double(y)});
+    }
+    const std::vector<XY> original{{10.,20.},{10.,50.},{0.,50.}};
+    const std::vector<Face> faces{{0,1,2}};
+    const std::vector<bool> locked{true,false,false};
+    auto mesh=original;
+    fitOutlineRows(flat,flat,drawing,drawing,faces,locked,mesh);
+    if (mesh!=original) return false;
+    fitOutlineRows(flat,turned,drawing,drawing,faces,locked,mesh);
+    if (mesh[0]!=original[0] || mesh[1]!=XY{12.,50.} || mesh[2]!=original[2]) return false;
+    // A shoulder held by the grid must retain the same share of support
+    // through the outline solve. Welded vertices always remain fixed.
+    for (const double free : {0.,.5,1.}) {
+        auto supported=original;
+        const std::array<double,3> freedom{1.,free,1.};
+        fitOutlineRows(flat,turned,drawing,drawing,faces,locked,supported,{},freedom);
+        if (supported[0]!=original[0] || supported[1]!=XY{10.+2.*free,50.} ||
+                supported[2]!=original[2]) return false;
+    }
+    // The first solve may have lost part of its travel to edge limits.
+    // Continue from the measured ink, without adding the full travel twice.
+    auto partial=drawing;
+    for (auto& p : partial) if (p[0]>0.) p[0]=11.;
+    mesh[1][0]=11.;
+    fitOutlineRows(flat,turned,drawing,partial,faces,locked,mesh,original);
+    if (mesh[0]!=original[0] || mesh[1]!=XY{12.,50.} || mesh[2]!=original[2]) return false;
+    auto front=original;
+    front[1][0]=11.;
+    mesh[1][0]=11.;
+    fitOutlineRows(flat,turned,drawing,partial,faces,locked,mesh,front);
+    if (mesh!=front) return false;
+    // Reflect about a line away from the rig origin. The same exposed strip
+    // now opens on the left and the face order reverses.
+    auto left=posed;
+    for (auto& p : left) p[0]=10.-p[0];
+    auto leftRest=rest;
+    for (auto& p : leftRest) p[0]=10.-p[0];
+    const FrontSections reflected(leftRest,{{0,2,1},{1,2,3},{2,4,3},{3,4,5},{6,8,7}});
+    for (auto& p : partial) p[0]=10.-p[0];
+    for (auto& p : mesh) p[0]=10.-p[0];
+    auto reflectedFront=original;
+    for (auto& p : reflectedFront) p[0]=10.-p[0];
+    fitOutlineRows(flat,reflected.profile(left),drawing,partial,faces,locked,mesh,reflectedFront);
+    if (mesh[0]!=reflectedFront[0] || mesh[1]!=XY{-2.,50.} || mesh[2]!=reflectedFront[2]) return false;
+    mesh=original;
+    // The solver must also retract a rim already carried too far by the grid.
+    auto over=drawing;
+    for (auto& p : over) if (p[0]>0.) p[0]=13.;
+    mesh[1][0]=13.;
+    fitOutlineRows(flat,turned,drawing,over,faces,locked,mesh);
+    return mesh[0]==original[0] && mesh[1]==XY{12.,50.};
+}
+
+static bool checkWeldedFrontCompression() {
+    // A narrow triangle below the shoulder still has positive area.
+    // Its free corner must be able to move across the blocked direction.
+    const std::vector<Face> faces{{0,1,2},{2,1,3},{2,3,4},{4,3,5}};
+    const std::vector<bool> held{true,true,false,false,true,true};
+    if (weldedFace(faces[0],held) || weldedFace(faces[1],held) ||
+        !weldedFace({0,1,5},held)) return false;
+    std::vector<XY> reference;
+    for (double sign : {1.,-1.}) {
+        const std::vector<XY> rest{{0.,0.},{sign,0.},{0.,1.},{sign,1.},{0.,2.},{sign,2.}};
+        auto pose=rest;
+        pose[2][1]=.03;
+        pose[3][1]=.04;
+        auto goal=pose;
+        goal[2][1]=-.45;
+        goal[3][1]=-.35;
+        goal[1][0]+=sign;
+        relaxWeldFront(rest,faces,held,goal,pose);
+        for (unsigned i=0;i<rest.size();++i) {
+            if (held[i] && pose[i]!=rest[i]) return false;
+            if (!reference.empty() && (std::abs(pose[i][0]+reference[i][0])>1.e-8 ||
+                std::abs(pose[i][1]-reference[i][1])>1.e-8)) return false;
+        }
+        for (const auto& f : faces) {
+            const auto a=pose[f[0]],b=pose[f[1]],c=pose[f[2]];
+            if (!(sign*((b[0]-a[0])*(c[1]-a[1])-(c[0]-a[0])*(b[1]-a[1]))>.1)) return false;
+        }
+        reference=pose;
+        const auto before=pose;
+        relaxWeldFront(rest,faces,held,before,pose);
+        if (pose!=before) return false;
+    }
+    return true;
+}
+
+static bool checkStoredRimPrecision() {
+    // A long, nearly horizontal edge can pass a relative area test in
+    // double precision and collapse when the residual is stored in floats.
+    const std::vector<XY> rest{{0.,256.},{1.,256.},{.9,256.0002}};
+    const std::vector<Face> faces{{0,1,2}};
+    const std::vector<bool> held{true,true,false};
+    std::vector<std::vector<XY>> keys(4,rest);
+    keys[3]={{0.,256.},{10.,256.},{9.,256.000001}};
+    const auto before=keys;
+    if (float(keys[3][2][1])!=float(keys[3][0][1])) return false;
+    protectInterpolation(rest,faces,held,2,2,0,keys,
+        [&](unsigned k,std::size_t i) { return before[k][i]; },true);
+    for (unsigned k=0;k<keys.size();++k) {
+        if (keys[k][0]!=before[k][0] || keys[k][1]!=before[k][1]) return false;
+        if (float(keys[k][2][1])<=float(keys[k][0][1])) return false;
+    }
+    return keys[0]==rest;
+}
+
 int main() {
+    if (!checkStoredRimPrecision()) return 25;
+    if (!checkWeldedFrontCompression()) return 24;
+    if (!checkShoulderSupport()) return 23;
+    if (!checkFrontSectionSolve()) return 22;
+    if (!checkShoulderPriority()) return 21;
+    if (!checkFittedTrunkContact()) return 20;
     if (!checkOuterWeldRim()) return 19;
     if (!checkIndependentWeldRanges()) return 18;
     if (!checkWeldedInterpolation()) return 17;
@@ -427,7 +636,58 @@ int main() {
         border.insert(border.end(),{{0.,t},{end,t},{t,0.},{t,end}});
     }
     const Profile sheet(border);
+    // Sub-row motion must not step from one nearest station to the next.
+    auto ramp=sheet;
+    ramp.rows[0][20]={4.,94.};
+    ramp.rows[0][21]={8.,90.};
+    const auto between=ramp.slice(20.25);
+    if (between.low!=5. || between.high!=93.) return 15;
+    ramp.rows[0][21]={};
+    if (ramp.slice(20.75).valid()) return 16;
+    // A sawtooth residual along one edge of a panel should be damped
+    // without smoothing the artwork itself or changing a welded endpoint.
+    std::vector<XY> strip;
+    std::vector<Face> stripFaces;
+    for (std::size_t i=0;i<96;++i) {
+        strip.push_back({i%2 ? .2 : -.2,double(i)});
+        strip.push_back({1.,double(i)});
+        const auto k=i*2;
+        if (i) stripFaces.insert(stripFaces.end(),{{k-2,k-1,k},{k-1,k+1,k}});
+    }
+    auto wavy=strip;
+    std::vector<bool> weld(strip.size());
+    weld[0]=true;
+    for (std::size_t i=1;i<strip.size();++i) wavy[i][0]+=i/2%2 ? .25 : -.25;
+    smoothFit(strip,stripFaces,weld,wavy);
+    if (wavy.front()!=strip.front()) return 17;
+    for (std::size_t i=20;i<160;++i)
+        if (std::abs(wavy[i][0]-strip[i][0])>.1 || wavy[i][1]!=strip[i][1]) return 18;
+    auto translated=strip;
+    for (auto& p : translated) p[0]+=4.;
+    wavy=translated;
+    smoothFit(strip,stripFaces,std::vector<bool>(strip.size()),wavy);
+    for (std::size_t i=0;i<strip.size();++i)
+        if (std::abs(wavy[i][0]-translated[i][0])>1.e-10) return 19;
     if (!sheet.matchesRim(sheet) || sheet.matchesRim(Profile{})) return 10;
+    // Left and right panel ownership can swap below a crossover. Never
+    // continue either side onto the apron or release a shoulder pin.
+    const std::vector<XY> back{{0.,10.},{72.,10.},{18.,80.},{95.,80.},{0.,105.}};
+    const std::vector<XY> top{{23.,10.},{95.,10.},{0.,80.},{66.,80.},{95.,105.}};
+    const std::vector<XY> trim{{40.,10.},{53.,10.},{40.,80.},{53.,80.}};
+    PanelRim rim;
+    rim.include(sheet,back);
+    rim.include(sheet,top);
+    rim.include(sheet,trim);
+    std::vector<bool> held(back.size());
+    rim.pinInterior(sheet,back,back,held);
+    if (held!=std::vector<bool>{false,true,true,false,true}) return 12;
+    held.assign(top.size(),false);
+    held[1]=true;
+    rim.pinInterior(sheet,top,top,held);
+    if (held!=std::vector<bool>{true,true,false,true,true}) return 13;
+    held.assign(trim.size(),false);
+    rim.pinInterior(sheet,trim,trim,held);
+    if (held!=std::vector<bool>(trim.size(),true)) return 14;
     for (auto& p : border) p[1]+=2.;
     if (sheet.matchesRim(Profile(border))) return 11;
     // Two panels share one waist. Their interior cut is not a silhouette.
@@ -458,6 +718,38 @@ int main() {
     const std::vector<XY> triangle{{0.,0.},{1.,0.},{0.,1.}};
     const std::vector<Face> faces{{0,1,2}};
     const std::vector<bool> pinned{true,false,false};
+    // A cover extends beyond the host. Its free margin should follow the
+    // contact even if the inherited panel has already compressed that edge.
+    {
+        const std::vector<XY> sheet{{0.,0.},{1.,0.},{0.,1.},{5.,5.},{6.,5.},{5.,6.}};
+        const std::vector<Face> panels{{0,1,2},{3,4,5}};
+        const std::vector<bool> contacts{true,false,true,false,false,false};
+        const WeldTransition patch(sheet,panels,contacts,contacts,10.);
+        const auto weights=patch.influence(sheet.size());
+        auto free=sheet;
+        free[1][0]=.35;
+        free[3][1]+=1.;
+        auto moved=free;
+        moved[0][0]=moved[2][0]=.3;
+        if (!patch.follow(sheet,free,weights,moved)) return 23;
+        if (moved[1][0]<1.25 || moved[1][0]>1.31 || moved[0][0]!=.3 || moved[2][0]!=.3) return 24;
+        for (unsigned i=3;i<6;++i) if (weights[i]!=0. || moved[i]!=free[i]) return 25;
+        // Rigid translation must not be added twice at the rim.
+        free=sheet;
+        for (auto& p : free) p[0]+=2.;
+        moved=free;
+        moved[0][0]=moved[2][0]=3.;
+        if (!patch.follow(sheet,free,weights,moved) || std::abs(moved[1][0]-3.-weights[1])>1.e-5)
+            return 26;
+    }
+    // All three edge lengths pass the displacement test on this sliver.
+    // The cross-edge shear still has to be limited without moving the seam.
+    const std::vector<XY> sliver{{0.,0.},{20.,0.},{10.,.1}};
+    auto sheared=sliver;
+    sheared[2][0]+=3.;
+    constrain(sliver,faces,{true,true,false},sheared);
+    if (sheared[0]!=sliver[0] || sheared[1]!=sliver[1] ||
+        std::abs(sheared[2][0]-sliver[2][0])>.050001) return 22;
     std::vector<std::vector<XY>> keys(4,triangle);
     keys[1]=keys[3]={{0.,0.},{-2.,0.},{0.,-.5}};
     protectInterpolation(triangle,faces,pinned,2,2,0,keys,
@@ -493,5 +785,16 @@ int main() {
         const auto at=[&](unsigned v,unsigned d) { return std::lerp(keys[0][v][d],keys[2][v][d],i/128.); };
         if (at(1,0)*at(2,1)<=at(1,1)*at(2,0)) return 11;
     }
+    // A folded turned key must not transfer its correction to a frontal
+    // pitch key, even if they are corners of the same parameter cell.
+    keys.assign(4,triangle);
+    keys[1][1][0]=1.05;
+    const auto frontal=keys[1];
+    keys[2]=keys[3]={{0.,0.},{-.7,0.},{0.,-.5}};
+    protectInterpolation(triangle,faces,pinned,2,2,0,keys,
+        [&](unsigned,std::size_t v) { return triangle[v]; },true,true);
+    if (keys[0]!=triangle || keys[1]!=frontal) return 20;
+    for (unsigned k=2;k<4;++k)
+        if (keys[k][1][0]*keys[k][2][1]<=keys[k][1][1]*keys[k][2][0]) return 21;
     std::cout<<"Body outline checks passed\n";
 }

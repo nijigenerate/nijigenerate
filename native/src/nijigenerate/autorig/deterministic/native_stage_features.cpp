@@ -1,6 +1,9 @@
 #include "detail/native_stage.hpp"
 #include "native_stage.hpp"
 #include "detail/evidence.hpp"
+#include "controls_mouth_limits.hpp"
+#include "registered.hpp"
+#include <nijigenerate/core/math/source_matrix_inverse.hpp>
 #include <nijigenerate/project.hpp>
 #include <nijigenerate/commands/node/node_commands.hpp>
 #include <nodes/projectable.hpp>
@@ -9,8 +12,51 @@
 
 namespace nijigenerate::autorig::deterministic::native_detail {
 using namespace evidence::detail;
+namespace {
+// The aperture and any one-piece outline scale about the observed midline.
+// Allow for asymmetric artwork as well as the translation of separate lips.
+Point2 mouthTravel(const Json& state, bool hasFace) {
+    Point2 tangent{1.,0.};
+    if (hasFace) {
+        const auto landmarks = registered::ngRigFacialLandmarks(state);
+        const auto a = landmarks.find("mouth_r"), b = landmarks.find("mouth_l");
+        if (a != landmarks.end() && b != landmarks.end()) {
+            const double dx = b->second[0]-a->second[0], dy = b->second[1]-a->second[1];
+            const double length = std::hypot(dx,dy);
+            if (length > 0.) tangent = {dx/length,dy/length};
+        }
+    }
+    compat::Slice<Point2> aperture, outline;
+    for (const auto material : state.sourceIndexValue("materials").sourceArrayValue()) {
+        if (material.sourceIndexValue("static").as_bool()) continue;
+        const auto role = stringGet(material,"feature");
+        if (role == "mouth" || role == "mouth_outline")
+            (role == "mouth" ? aperture : outline).append(ngRigPoints(indexNative(material,"cloud")));
+    }
+    if (aperture.empty()) aperture = outline;
+    if (aperture.empty()) return {};
+    const Point2 normal{-tangent[1],tangent[0]};
+    const auto along = [](Point2 p, Point2 axis) { return p[0]*axis[0]+p[1]*axis[1]; };
+    compat::Slice<double> xs, ys;
+    for (const auto p : aperture) {
+        xs.append(along(p,tangent));
+        ys.append(along(p,normal));
+    }
+    const double width = quantile(xs,.99)-quantile(xs,.01);
+    if (width <= 0.) return {};
+    const double mid = quantile(ys,.5), low = quantile(ys,0.), high = quantile(ys,1.);
+    const double height = std::max(high-low,.01*width);
+    double reach = std::max(high-mid,mid-low);
+    for (const auto p : outline) reach = std::max(reach,std::abs(along(p,normal)-mid));
+    const double travel = width * (controls_detail::mouthOpeningTravel * std::max(1.,2.*reach/height)
+        + controls_detail::mouthExpressionTravel);
+    return {normal[0]*travel,normal[1]*travel};
+}
+}
 Json prepareFeatureComposites(Json state, Json program, Task task) {
     framework::Table<compat::Slice<std::uint32_t>> groups;
+    NativeIntegerMap<std::uint32_t, bool> mouthParts;
+    bool hasFace = false;
     NativeIntegerMap<std::uint64_t, framework::Text> sides;
     for (auto carrier : program.sourceIndexValue("carriers").sourceArrayValue()) {
         const auto key = ngRigUnsigned(carrier.sourceIndexValue("part"));
@@ -20,9 +66,11 @@ Json prepareFeatureComposites(Json state, Json program, Task task) {
     for (auto material : state.sourceIndexValue("materials").sourceArrayValue()) {
         if (material.sourceIndexValue("static").as_bool()) continue;
         const auto feature=ngRigString(material,stringLiteralEvidence("feature"),stringLiteralEvidence(""));
-        if (feature.view().starts_with("mouth"))
+        hasFace |= stringGet(material,"role") == "face";
+        if (feature.view().starts_with("mouth")) {
+            mouthParts[uuid(material.sourceIndexValue("uuid"))] = true;
             groups[compat::RetainedString::fromStaticLiteral("Mouth")].append(uuid(material.sourceIndexValue("uuid")));
-        else if (feature.view()=="sclera"||feature.view()=="iris"||feature.view()=="upper"||feature.view()=="lower"||
+        } else if (feature.view()=="sclera"||feature.view()=="iris"||feature.view()=="upper"||feature.view()=="lower"||
             feature.view()=="corner"||feature.view()=="fold")
             groups[nativeText({"Eye::",readNativeMap(sides,ngRigUnsigned(
                 material.sourceIndexValue("uuid")),748).view()})].append(uuid(material.sourceIndexValue("uuid")));
@@ -68,6 +116,8 @@ Json prepareFeatureComposites(Json state, Json program, Task task) {
                 continue;
             }
         }
+        const bool mouth = !ids.empty() && mouthParts.contains(ids[0]);
+        const auto travel = mouth ? mouthTravel(state,hasFace) : Point2{};
         compat::Slice<std::uint32_t> targets;
         task->runOnMainThread([&] {
             auto puppet = project::incActivePuppet();
@@ -126,6 +176,19 @@ Json prepareFeatureComposites(Json state, Json program, Task task) {
                     hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y);
                 }
                 enforceNative(hi.x > lo.x && hi.y > lo.y, "Feature composite extent is degenerate", 809);
+                if (mouth && composite->autoResizedMesh) {
+                    // Fix the projection grid only after allowing for the full
+                    // opening and expression envelope in its own local axes.
+                    const auto direction = core::math::source_matrix::inverse(composite->transform().matrix())
+                        * composite->puppetRef()->root->transform().matrix();
+                    const auto margin = [&](int axis) {
+                        return static_cast<float>(std::ceil(std::abs(
+                            direction[axis][0]*travel[0]+direction[axis][1]*travel[1])));
+                    };
+                    const auto x = margin(0), y = margin(1);
+                    lo.x -= x; hi.x += x;
+                    lo.y -= y; hi.y += y;
+                }
                 nicxlive::core::nodes::MeshData mesh;
                 mesh.origin = source.origin;
                 mesh.gridAxes.resize(2);

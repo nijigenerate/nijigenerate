@@ -27,7 +27,7 @@ std::string detail::nameTokens(compat::RetainedStringSlice name) {
         {"眉毛","eyebrow"},{"目尻","eye_corner"},{"二重","lid_fold"},{"白目","sclera"},
         {"瞳","iris"},{"上唇肌","upper_lip_skin"},{"下唇肌","lower_lip_skin"},
         {"上唇","upper_lip"},{"下唇","lower_lip"},{"上歯","upper_teeth"},
-        {"下歯","lower_teeth"},{"口内","mouth"},{"舌","tongue"},{"鼻","nose"},
+        {"下歯","lower_teeth"},{"口内","mouth"},{"唇","_lip"},{"舌","tongue"},{"鼻","nose"},
         {"上着","bodice"},{"上半身","torso"},{"肩紐","bodice_strap_"},{"パーカー袖背面","sleeve_back_"},
         {"パーカー本体","bodice_"},{"ネック-チョーカー","torso_neck_band"},{"ネック-アクセサリ","torso_pendant"},
         {"顔面","face"},{"胴体","torso"},{"胸","breast"},{"首","neck"},
@@ -122,12 +122,15 @@ compat::RetainedStringSlice ngRigMaterialFeature(compat::RetainedStringSlice nam
     for (auto parent : ancestors)
         if (matches(nameTokens(parent), "^mouth(?:_composite)?$")) mouth = true;
     if (mouth) {
+        if (test("outline")) return featureLiteral("mouth_outline");
+        if (test("(^|_)lip(_|$)")) {
+            if (test("upper|top")) return featureLiteral("mouth_upper_lip");
+            if (test("lower|bottom")) return featureLiteral("mouth_lower_lip");
+            return featureLiteral("mouth_outline");
+        }
         if (test("tongue")) return featureLiteral("mouth_tongue");
         if (test("teeth")) return test("upper") ? featureLiteral("mouth_upper_teeth") :
             featureLiteral("mouth_lower_teeth");
-        if (test("outline")) return featureLiteral("mouth_outline");
-        if (test("lip")) return test("upper") ? featureLiteral("mouth_upper_lip") :
-            featureLiteral("mouth_lower_lip");
         return featureLiteral("mouth");
     }
     if (test("(^|_)(eyebrows?|brows?)(_|$)")) return featureLiteral("brow");

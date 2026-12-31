@@ -114,6 +114,58 @@ void registerSides(std::vector<Layer>& parts,const Joints& joints) {
         for (auto& part : parts) if (part.side && part.region==region) part.side=part.side=='L'?'R':'L';
 }
 
+RestView faceView(std::span<const Layer> parts,const Mask& face) {
+    const auto [x,y,r,b]=face.box;
+    const auto width=double(r-x),height=double(b-y);
+    RestView result{{(x+r)*.5,(y+b)*.5}};
+    std::array<std::array<std::vector<XY>,2>,3> pairs;
+    std::vector<XY> midline;
+    for (const auto& part : parts) {
+        const auto& layer=*part.source;
+        if (!layer.active || layer.mask.get()==&face || shadow(part.label)) continue;
+        if (!layer.category.empty() && layer.category!="face" && layer.region!="head") continue;
+        const auto label=part.label;
+        const auto kind=oneOf(label,{"eye white","eyewhite","白目"})?0:
+            oneOf(label,{"eyebrow","brow","眉","眉毛"})?1:
+            oneOf(label,{"eyelash","eyelid","まつげ","まつ毛"})?2:-1;
+        const auto nose=oneOf(label,{"nose","鼻"});
+        if (kind<0 && !nose) continue;
+        const auto p=alphaCenter(*layer.mask);
+        if (!face.contains(p)) continue;
+        if (nose) midline.push_back(p);
+        else if (p[1]>y+height*.2 && p[1]<y+height*.85)
+            pairs[kind][p[0]>result.center[0]].push_back(p);
+    }
+    std::vector<double> angles;
+    std::vector<XY> centers;
+    for (const auto& pair : pairs) {
+        if (pair[0].size()!=1 || pair[1].size()!=1) continue;
+        const auto a=pair[0].front(),c=pair[1].front();
+        if (c[0]-a[0]<width*.2) continue;
+        angles.push_back(std::atan2(c[1]-a[1],c[0]-a[0]));
+        centers.push_back({(a[0]+c[0])*.5,(a[1]+c[1])*.5});
+    }
+    if (angles.empty()) return result;
+    const auto roll=median(std::move(angles));
+    if (std::abs(roll)>.05) result.roll=roll;
+    // De-roll the landmarks before measuring the horizontal displacement.
+    // A tilted pair of eyes alone is not evidence of a turned head.
+    const auto offset=[&](XY p) {
+        return ((p[0]-result.center[0])*std::cos(result.roll)+
+            (p[1]-result.center[1])*std::sin(result.roll))/width;
+    };
+    std::vector<double> distances;
+    for (const auto p : centers) distances.push_back(offset(p));
+    const auto eyes=median(std::move(distances));
+    if (midline.size()==1) {
+        const auto nose=offset(midline.front());
+        const auto movement=(nose+eyes)*.5;
+        if (nose*eyes>=0. && std::abs(movement)>.035)
+            result.yaw=std::atan(2.*movement)*ease((std::abs(movement)-.035)/.05);
+    }
+    return result;
+}
+
 bool skinPixel(const std::uint8_t* pixel,XYZ color) {
     return std::hypot(double(pixel[0])-color[0],double(pixel[1])-color[1],double(pixel[2])-color[2])
         <=std::hypot(color[0],color[1],color[2])/5. &&
@@ -374,6 +426,7 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
         if (tier && rank>torsoRank) { torsoLayer=&layer; torsoRank=rank; }
     }
     if (!result.face) throw std::invalid_argument("Cannot identify the INX face layer");
+    result.faceView=faceView(parts,*result.face);
     if (!torsoLayer) throw std::invalid_argument("Cannot identify the INX torso layer");
     result.torso=torsoLayer->mask;
     const auto color=referenceSkin(*result.face);
@@ -401,6 +454,9 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
             !hasWord(label,"tie") && !hasWord(label,"cord") &&
             !hasWord(label,"sleeve") && !hasWord(label,"cuff");
         const bool breast=oneOf(label,{"breast","breasts","boob","chest","胸"});
+        const auto localized=breast || role.starts_with("chest_volume") || label=="bodice";
+        if (layer.active && !shade && !back && (localized || (entry.region=="torso" && role=="body")))
+            result.chestContours.push_back({mask,localized});
         if (breast) {
             primary.push_back(mask);
             chestParts.push_back(mask);
@@ -426,13 +482,19 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
         if (label=="topwear front") explicitFront.push_back(mask);
         const auto scalp=oneOf(label,{"back head","back of head","head back","occiput","hair scalp","scalp","後頭部"});
         if (scalp && layer.active) result.scalp=mask;
-        const bool topwear=(role=="topwear_front" && !back) || oneOf(label,{"topwear back","cloths torso",
-            "clothes torso","cloths shoulder","vest","torso string","torso ribbon"});
+        const bool topwear=(role=="topwear_front" && !back) || oneOf(label,{"topwear back","vest"});
+        const auto leftShoulder=j.at("UpperArm.L")[0],rightShoulder=j.at("UpperArm.R")[0];
+        if (role=="neckline" && !back && !shade && x<=std::min(leftShoulder,rightShoulder) &&
+                r>=std::max(leftShoulder,rightShoulder) &&
+                std::find(chestTrim.begin(),chestTrim.end(),mask)==chestTrim.end())
+            chestTrim.push_back(mask);
         if (topwear && !shade && !breast && !hoodShell && !jacketPanel && !jacketTie && !label.starts_with("dress skirt") &&
             !label.starts_with("ribbon") && label.find("highlight")==std::string::npos &&
             label.find("pattern")==std::string::npos && !label.starts_with("hood") && !label.starts_with("collar"))
         {
             shirt.push_back(mask);
+            if (!back && layer.active && role=="topwear_front" && !localized)
+                result.chestContours.push_back({mask,false});
             if (label=="topwear back") result.integratedApron.push_back(mask);
         }
         if (oneOf(label,{"skirt","スカート","bottomwear front"}) || (label.starts_with("dress skirt") && !back)) {
@@ -560,6 +622,59 @@ FittingRoles resolveRoles(const Template&,const NeutralModel& model) {
         else if (role.starts_with("attachment:pelvis")) panels["Waist accessories"].push_back(mask);
     }
     result.neckTrim=mergeMasks(neckBands);
+    // A close-fitting bodice can be drawn without a separate corset layer.
+    // Require a continuous covering on both flanks between bust and waist,
+    // and a waist seam or fastenings supported by the fabric.
+    if (corset.empty() && torsoLayer->category=="body" && skin(*result.torso,color)) {
+        const auto shoulderY=(j.at("UpperArm.L")[1]+j.at("UpperArm.R")[1])*.5;
+        const auto waistY=j.at("Spine")[1];
+        const auto length=waistY-chest[1];
+        for (const auto& panel : shirt) {
+            const auto [x,y,r,b]=panel->box;
+            if (length<=0. || y<=shoulderY || y>=chest[1]+.25*length ||
+                    b<waistY-.25*length || b>pelvisY || x>=chest[0] || r<=chest[0]) continue;
+            unsigned covered=0,continuous=0;
+            for (int row=1;row<=9;++row) {
+                const auto station=chest[1]+length*row/10.;
+                const auto& body=*result.torso;
+                int lo=body.box[0],hi=body.box[2]-1;
+                while (lo<hi && !body.contains({double(lo),station})) ++lo;
+                while (lo<hi && !body.contains({double(hi),station})) --hi;
+                if (hi<=lo) { continuous=0; continue; }
+                int painted=0;
+                bool flanks=true;
+                for (int i=0;i<20;++i) {
+                    const auto hit=panel->contains({lo+(hi-lo)*(i+.5)/20.,station});
+                    painted+=hit;
+                    if (i==0 || i==19) flanks&=hit;
+                }
+                continuous=flanks && painted>=19 ? continuous+1 : 0;
+                covered=std::max(covered,continuous);
+            }
+            if (covered<7) continue;
+            bool attached=false;
+            for (const auto& item : parts) {
+                const auto& detail=*item.source->mask;
+                const auto [l,t,h,d]=detail.box;
+                if (!item.source->active || t>=b || d<=y || l>=r || h<=x) continue;
+                const bool belt=item.source->category=="topwear_waist" && d>=waistY-.25*length && t<=waistY;
+                const bool fastening=item.source->category=="topwear_front" && l>x && h<r && t>=y && d<=b &&
+                    (hasWord(item.label,"string") || hasWord(item.label,"lacing") || hasWord(item.label,"lace"));
+                if (!belt && !fastening) continue;
+                for (int v=std::max(t,y);v<std::min(d,b) && !attached;++v)
+                    for (int u=std::max(l,x);u<std::min(h,r);++u) {
+                        const XY p{double(u),double(v)};
+                        if (detail.contains(p) && panel->contains(p)) { attached=true; break; }
+                    }
+                if (attached) break;
+            }
+            if (attached) corset.push_back(panel);
+        }
+        if (corset.size()==1) {
+            result.fittedBodice=true;
+            std::erase(shirt,corset.front());
+        } else corset.clear();
+    }
     result.corset=mergeMasks(corset);
     auto torso=result.torso;
     if (torsoLayer->category!="topwear_front" && skin(*torso,color)) result.trunk.torso=torso;

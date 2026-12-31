@@ -176,7 +176,10 @@ struct RearHairEnvelope {
         }
         const double area=std::sqrt(std::max(0.,xx*yy-xy*xy));
         const double trace=std::sqrt(xx+yy+2.*area);
-        compat::Slice<float> values;
+        std::vector<Point2> scalp;
+        std::vector<double> station;
+        scalp.reserve(baked.size());
+        station.reserve(baked.size());
         for (auto y : ys) for (auto x : xs) {
             const Point2 world{f[0]*x+f[1]*y+f[2],f[3]*x+f[4]*y+f[5]};
             const auto p=axes.local(world);
@@ -199,12 +202,49 @@ struct RearHairEnvelope {
                 std::max(0.,1.-lateral*lateral);
             const auto delta=axes.model({dx+(normal[0]-origin[0])*relief,
                 dy+(normal[1]-origin[1])*relief,0.});
-            const auto original=baked[values.size()/2];
-            // Carry the attachment through the nape. Below it, transport
-            // free lengths into their own baked motion over one scalp radius.
-            const double w=head_surface::ease((p[1]-nape)/radii[1]);
-            values.append(static_cast<float>(std::lerp((f[4]*delta[0]-f[1]*delta[1])/det,original[0],w)));
-            values.append(static_cast<float>(std::lerp((f[0]*delta[1]-f[3]*delta[0])/det,original[1],w)));
+            scalp.push_back({(f[4]*delta[0]-f[1]*delta[1])/det,(f[0]*delta[1]-f[3]*delta[0])/det});
+            station.push_back((p[1]-nape)/radii[1]);
+        }
+        enforceNative(scalp.size()==baked.size(),"Rear hair bake does not match the grid",__LINE__);
+
+        // A strand inherits its attachment's position, then the relative motion
+        // of the free length. Blending absolute positions would turn any yaw
+        // foreshortening of a lateral strand into a kink at the nape.
+        const auto downX=axes.normal[0]*f[0]+axes.normal[1]*f[3];
+        const auto downY=axes.normal[0]*f[1]+axes.normal[1]*f[4];
+        const bool alongX=std::abs(downX)>std::abs(downY);
+        const bool reverse=(alongX ? downX : downY)<0.;
+        const auto length=alongX ? xs.size() : ys.size();
+        const auto lines=alongX ? ys.size() : xs.size();
+        // Integrate the existing smooth transition over each grid edge.
+        // This also handles a single coarse edge spanning the entire nape.
+        const auto integral=[](double t) {
+            if (t<=0.) return 0.;
+            if (t>=1.) return t-.5;
+            return t*t*t*t*(2.5+t*(t-3.));
+        };
+        auto offsets=scalp;
+        for (std::size_t line=0;line<lines;++line) {
+            std::size_t prev=0;
+            for (std::size_t k=0;k<length;++k) {
+                const auto step=reverse ? length-1-k : k;
+                const auto i=alongX ? line*xs.size()+step : step*xs.size()+line;
+                if (station[i]>0.) {
+                    const double b=station[i],a=k ? station[prev] : b;
+                    const auto w=b>a ? (integral(b)-integral(a))/(b-a) : head_surface::ease(b);
+                    for (unsigned d=0;d<2;++d) {
+                        const auto free=k ? offsets[prev][d]+(baked[i][d]-baked[prev][d]) : baked[i][d];
+                        const auto attached=k ? offsets[prev][d]+(scalp[i][d]-scalp[prev][d]) : scalp[i][d];
+                        offsets[i][d]=std::lerp(attached,free,w);
+                    }
+                }
+                prev=i;
+            }
+        }
+        compat::Slice<float> values;
+        for (const auto& offset : offsets) {
+            values.append(static_cast<float>(offset[0]));
+            values.append(static_cast<float>(offset[1]));
         }
         return values;
     }
@@ -637,6 +677,6 @@ Json bakeAngles(Json state, Json program, Task task) {
     state.sourceIndexAssignSlot(compat::RetainedString::fromStaticLiteral("native_leg_roll_keys")) = legRollKeys;
     state.sourceIndexAssignSlot(compat::RetainedString::fromStaticLiteral("native_head_keys")) = headKeys;
     state.sourceIndexAssignSlot(compat::RetainedString::fromStaticLiteral("depth_angle_program_sha256")) = core::settings::SettingsString(ngRigDigest(Json(headKeys)));
-    return applyFittedBodyContours(stabilizeFittedBodyGrids(std::move(state),task),task);
+    return applyFittedBodyContours(stabilizeFittedBodyGrids(std::move(state),task),program,task);
 }
 }

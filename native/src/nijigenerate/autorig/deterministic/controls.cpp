@@ -1,6 +1,7 @@
 #include "controls.hpp"
 #include "controls_dependencies.hpp"
 #include "controls_displacement.hpp"
+#include "controls_mouth_limits.hpp"
 #include "controls_profile.hpp"
 #include "controls_blink.hpp"
 #include "geometry.hpp"
@@ -153,6 +154,7 @@ Json ngRigCompileControls(Json state, std::shared_ptr<framework::AutoRigTaskCont
     }
     Array mechanisms, masks;
     bool splitMouth=false;
+    std::uint64_t apertureId=0;
     const auto mechanism = [&](std::string name, Slice<double> xs, Slice<double> ys,
         Slice<std::string> features, std::string side, Frame frame, auto displacement) {
         Array operations;
@@ -190,7 +192,7 @@ Json ngRigCompileControls(Json state, std::shared_ptr<framework::AutoRigTaskCont
                 }
                 const bool collapsedAperture = (name.ends_with("::Blink") && kind == "sclera" && vx == 1.) ||
                     (splitMouth && name=="Mouth::Open" && vx==-1. &&
-                     contracts::ngRigString(material,literal("feature"),literal("")).view()=="mouth");
+                     contracts::ngRigUnsigned(read(target,"part"))==apertureId);
                 if (!collapsedAperture) {
                     try {
                         // The vertical constraint is anatomical, not the Part's Y axis.
@@ -299,6 +301,12 @@ Json ngRigCompileControls(Json state, std::shared_ptr<framework::AutoRigTaskCont
         };
         if (hasReference) raiseInnerCorner(eye.local(reference)[0] < 0);
         bool upperContainsLower = false;
+        struct LidReturn {
+            double inner = std::numeric_limits<double>::infinity();
+            double tip = -std::numeric_limits<double>::infinity();
+            std::size_t inwardSamples = 0;
+        };
+        std::array<LidReturn, 2> returns{};
         std::uint64_t upperOwner = 0;
         double bestContact = std::numeric_limits<double>::infinity();
         for (const auto target : targets) if (read(target, "side").as_string().view() == side &&
@@ -325,7 +333,22 @@ Json ngRigCompileControls(Json state, std::shared_ptr<framework::AutoRigTaskCont
                 const auto p = eye.local(original);
                 const double middle = (sample(aperture, aperture.upper, p[0]) + sample(aperture, aperture.lower, p[0])) / 2;
                 if (p[1] <= middle) above.append(original);
-                else if (std::abs(p[0]) <= eye.width / 2) { below.append(original); low = std::min(low, p[0]); high = std::max(high, p[0]); }
+                else {
+                    const double x = std::abs(p[0]);
+                    if (x <= eye.width / 2) {
+                        below.append(original);
+                        low = std::min(low, p[0]);
+                        high = std::max(high, p[0]);
+                    }
+                    // A return wraps around the white and comes back inside
+                    // the canthus below its chord. Outward lash tips do not.
+                    if (p[1] > 0. && x >= eye.width * .25 && x <= eye.width * .75) {
+                        auto& edge = returns[p[0] > 0];
+                        edge.inner = std::min(edge.inner, x);
+                        edge.tip = std::max(edge.tip, p[1]);
+                        if (x <= eye.width / 2) ++edge.inwardSamples;
+                    }
+                }
             }
             // Shaded overlays can contain more pixels than the actual lid.
             // Their disconnected islands must not define every lash's motion.
@@ -341,16 +364,29 @@ Json ngRigCompileControls(Json state, std::shared_ptr<framework::AutoRigTaskCont
                 raiseInnerCorner(read(topology, "inner_left").as_bool());
         }
         if (!lowerSupport.empty()) lowerContact = controls_detail::contactProfile(lowerSupport, eye, false);
+        // Only the main upper rim can own these returns. Limit the closing
+        // band to their painted extent and taper it into the unchanged lash.
+        auto rimLimit = (upperContainsLower ? lowerContact : upperContact).duplicate();
+        bool hasReturn = false;
+        for (std::size_t i = 0; i < aperture.axis.size(); ++i) {
+            const auto x = aperture.axis[i];
+            const auto& edge = returns[x > 0];
+            if (edge.inwardSamples < 3) continue;
+            const double t = clamp(1. + (std::abs(x) - edge.inner) / (eye.width / 8), 0., 1.);
+            if (t == 0. || edge.tip <= rimLimit[i]) continue;
+            rimLimit[i] += t * t * (3. - 2. * t) * (edge.tip - rimLimit[i]);
+            hasReturn = true;
+        }
         Slice<double> heights;
         for (std::size_t i = 0; i < aperture.axis.size(); ++i) heights.append(aperture.lower[i] - aperture.upper[i]);
         const double height = percentile(heights, .5);
         const auto blinkName = "Eye::" + side + "::Blink";
         mechanism(blinkName, {0., .25, .5, .75, 1.}, {-1., 0., 1.}, {"sclera", "upper", "lower", "corner", "fold"}, side, eye,
             [&](std::string_view kind, Point2 p, double blink, double expression, Json material) {
-                const bool joinedRims = kind == "upper" && upperContainsLower &&
+                const bool joinedRims = kind == "upper" && (upperContainsLower || hasReturn) &&
                     contracts::ngRigUnsigned(read(material, "uuid")) == upperOwner;
                 return controls_detail::blinkDisplacement(joinedRims ? "corner" : kind, p, blink, expression, eye, aperture,
-                    flatClose, smileClose, expressionOffset, upperContact, lowerContact);
+                    flatClose, smileClose, expressionOffset, upperContact, joinedRims ? rimLimit : lowerContact);
             });
         if (!mechanisms.empty() && read(mechanisms[mechanisms.size() - 1], "name").as_string().view() == blinkName)
             mechanisms[mechanisms.size() - 1].as_object()["contact_curves"] = record({
@@ -371,8 +407,35 @@ Json ngRigCompileControls(Json state, std::shared_ptr<framework::AutoRigTaskCont
     }
     auto mouth = supports("mouth", "");
     if (!mouth.empty()) {
+        std::vector<std::uint64_t> cavities,interior;
+        for (const auto& target : targets) {
+            const auto id=contracts::ngRigUnsigned(read(target,"part"));
+            const auto material=readControlMap(materialById,id,__LINE__);
+            const auto role=contracts::ngRigString(material,literal("feature"),literal(""));
+            if (role.view()=="mouth") cavities.push_back(id);
+            if (role.view()=="mouth_tongue" || role.view().ends_with("_teeth")) interior.push_back(id);
+        }
+        // Imported clipping is evidence for the aperture even when its rim
+        // has the same semantic role. Never choose between unrelated mouths.
+        if (cavities.size()==1) apertureId=cavities.front();
+        else for (auto id : interior) {
+            const auto material=readControlMap(materialById,id,__LINE__);
+            const auto* receiver=material.sourceObjectRef().if_contains("receiver");
+            if (!receiver) continue;
+            const auto parent=contracts::ngRigUnsigned(*receiver);
+            if (std::find(cavities.begin(),cavities.end(),parent)==cavities.end()) continue;
+            if (apertureId && apertureId!=parent) { apertureId=0; break; }
+            apertureId=parent;
+        }
+        if (apertureId) for (auto id : interior) {
+            const auto material=readControlMap(materialById,id,__LINE__);
+            const auto* receiver=material.sourceObjectRef().if_contains("receiver");
+            if (!receiver || contracts::ngRigUnsigned(*receiver)==apertureId)
+                masks.append(record({{"part",Json(id)},{"source",Json(apertureId)}}));
+        }
         Slice<Point2> base;
         for (const auto target : targets) {
+            if (apertureId && contracts::ngRigUnsigned(read(target,"part"))!=apertureId) continue;
             auto material = readControlMap(materialById, contracts::ngRigUnsigned(read(target, "part")), 401);
             if (contracts::ngRigString(material, literal("feature"), literal("")).view() == "mouth")
                 base.append(contracts::ngRigPoints(read(material, "cloud")));
@@ -399,42 +462,60 @@ Json ngRigCompileControls(Json state, std::shared_ptr<framework::AutoRigTaskCont
         mouthFrame.origin = Point2{(low + high) / 2 * mouthFrame.tangent[0] + middle * mouthFrame.normal[0],
             (low + high) / 2 * mouthFrame.tangent[1] + middle * mouthFrame.normal[1]};
         const double height = std::max(percentile(y, 1) - percentile(y, 0), mouthFrame.width * .01);
-        // Transfer the two painted lip strokes onto one contact curve. Their
-        // thickness is part of the drawing; only the aperture closes to zero.
+        // Measure the edges facing the aperture. Skin backings and highlights
+        // can extend far beyond the stroke on the opposite edge.
         Slice<Point2> upperInk,lowerInk;
-        std::vector<std::uint64_t> cavities,interior;
         for (const auto& target : targets) {
             const auto id=contracts::ngRigUnsigned(read(target,"part"));
             const auto material=readControlMap(materialById,id,__LINE__);
             const auto role=contracts::ngRigString(material,literal("feature"),literal(""));
-            if (role.view()=="mouth") cavities.push_back(id);
-            if (role.view()=="mouth_lower_lip") lowerInk.append(contracts::ngRigPoints(read(material,"cloud")));
-            if (role.view()=="mouth_upper_lip") upperInk.append(contracts::ngRigPoints(read(material,"cloud")));
-            if (role.view()=="mouth_tongue" || role.view().ends_with("_teeth")) interior.push_back(id);
+            if (role.view()!="mouth_lower_lip" && role.view()!="mouth_upper_lip") continue;
+            auto points=contracts::ngRigPoints(read(material,"cloud"));
+            if (const auto* strong=material.sourceObjectRef().if_contains("draw_order_cloud")) {
+                const auto solid=contracts::ngRigPoints(*strong);
+                const auto span=[&](const auto& cloud) {
+                    double lo=INFINITY,hi=-INFINITY;
+                    for (const auto p : cloud) {
+                        const auto u=mouthFrame.local(p)[0];
+                        lo=std::min(lo,u); hi=std::max(hi,u);
+                    }
+                    return hi-lo;
+                };
+                if (solid.size()>=32 && span(solid)>=.75*span(points)) points=solid;
+            }
+            (role.view()=="mouth_lower_lip" ? lowerInk : upperInk).append(points);
         }
         controls_detail::Profile upperLip,lowerLip;
-        splitMouth=cavities.size()==1 && !upperInk.empty() && !lowerInk.empty() && mouthFrame.width>0.;
+        splitMouth=apertureId && !upperInk.empty() && !lowerInk.empty() && mouthFrame.width>0.;
+        const auto lipEdges=[&](double at) {
+            const auto top=sample(upperLip,upperLip.lower,at), bottom=sample(lowerLip,lowerLip.upper,at);
+            // Use the centre of thin ink, but only the inner stroke on a
+            // solid lip. The outer skin is carried by the same displacement.
+            const double halfStroke=.015*mouthFrame.width;
+            return std::pair{top-std::min(halfStroke,.5*(top-sample(upperLip,upperLip.upper,at))),
+                bottom+std::min(halfStroke,.5*(sample(lowerLip,lowerLip.lower,at)-bottom))};
+        };
         Point2 closureEnds{};
         if (splitMouth) {
             upperLip=controls_detail::profile(upperInk,mouthFrame);
             lowerLip=controls_detail::profile(lowerInk,mouthFrame);
             for (std::size_t side=0;side<2;++side) {
                 const double x=(static_cast<double>(side)-.5)*mouthFrame.width;
-                closureEnds[side]=(sample(upperLip,upperLip.upper,x)+sample(upperLip,upperLip.lower,x)+
-                    sample(lowerLip,lowerLip.upper,x)+sample(lowerLip,lowerLip.lower,x))*.25;
+                const auto [top,bottom]=lipEdges(x);
+                closureEnds[side]=std::midpoint(top,bottom);
             }
-            for (const auto id : interior) masks.append(record({{"part",Json(id)},{"source",Json(cavities.front())}}));
         }
         mechanism("Mouth::Open", {-1., -.5, 0., .5, 1.}, {-1., 0., 1.}, {"mouth"}, "", mouthFrame,
             [&](std::string_view, Point2 p, double x, double expression, Json material) {
+                const auto role=contracts::ngRigString(material,literal("feature"),literal(""));
+                const auto id=contracts::ngRigUnsigned(read(material,"uuid"));
+                const bool rigid=role.view()=="mouth_tongue" || role.view().ends_with("_teeth");
+                const double u=std::clamp(2.*p[0]/mouthFrame.width,-1.,1.);
+                const double bend=expression*mouthFrame.width*controls_detail::mouthExpressionTravel*(1.-u*u);
                 if (splitMouth && x<0.) {
-                    const auto role=contracts::ngRigString(material,literal("feature"),literal(""));
-                    const double u=std::clamp(2.*p[0]/mouthFrame.width,-1.,1.);
-                    const double top=std::midpoint(sample(upperLip,upperLip.upper,p[0]),sample(upperLip,upperLip.lower,p[0]));
-                    const double bottom=std::midpoint(sample(lowerLip,lowerLip.upper,p[0]),sample(lowerLip,lowerLip.lower,p[0]));
+                    const auto [top,bottom]=lipEdges(p[0]);
                     const double contact=std::midpoint(top,bottom);
-                    const double bend=expression*mouthFrame.width*.035*(1.-u*u);
-                    if (role.view()=="mouth") {
+                    if (id==apertureId) {
                         // The clipping aperture vanishes onto its corner chord.
                         // A curved zero-area mesh flips triangles during interpolation.
                         // The visible lips carry the measured curved contact line.
@@ -444,12 +525,20 @@ Json ngRigCompileControls(Json state, std::shared_ptr<framework::AutoRigTaskCont
                     }
                     if (role.view()=="mouth_lower_lip") return Point2{0.,-x*(contact-bottom)+bend};
                     if (role.view()=="mouth_upper_lip") return Point2{0.,-x*(contact-top)+bend};
-                    if (role.view()=="mouth_tongue" || role.view().ends_with("_teeth")) return Point2{0.,0.};
                 }
-                const compat::RetainedString name(lower(read(material, "name")));
-                const bool rigid = physics::detail::physicsRegexSearch(compat::RetainedStringSlice(name),
-                    compat::RetainedString::fromStaticLiteral("(tongue|teeth)"));
-                return controls_detail::mouthDisplacement(p, x, expression, material, rigid, mouthFrame, height);
+                if (splitMouth && x>0. && (role.view()=="mouth_upper_lip" || role.view()=="mouth_lower_lip")) {
+                    // Translate the two strokes apart. Scaling about the
+                    // aperture centre barely opens a lip pair painted shut.
+                    const double travel=controls_detail::mouthOpeningTravel*x*mouthFrame.width*(1.-u*u);
+                    return Point2{0.,bend+(role.view()=="mouth_upper_lip" ? -travel : travel)};
+                }
+                if (rigid && apertureId) {
+                    // Tooth and tongue paint retain their thickness. Only
+                    // the aperture clips them when the lips come together.
+                    const double travel=controls_detail::mouthOpeningTravel*std::max(x,0.)*mouthFrame.width;
+                    return Point2{0.,role.view()=="mouth_upper_teeth" ? -travel : travel};
+                }
+                return controls_detail::mouthDisplacement(p,x,expression,mouthFrame,height);
             });
         if (!mechanisms.empty() && read(mechanisms[mechanisms.size() - 1], "name").as_string().view() == "Mouth::Open")
             mechanisms[mechanisms.size() - 1].as_object()["source_frame"] = record({

@@ -32,7 +32,25 @@ struct NeutralModel {
     Frame frame;
 };
 
+// Canvas +Y is down. The artwork has already fixed the projection (x,y).
+// For a section yawed about its local vertical, solve x = u*cos + z*sin
+// for the unprojected lateral coordinate u before rotating the depth.
+struct RestView {
+    XY center{};
+    double roll{},yaw{};
+    double depth(XYZ p) const {
+        if (yaw==0.) return p[2];
+        const auto x=(p[0]-center[0])*std::cos(roll)+(p[1]-center[1])*std::sin(roll);
+        return (p[2]-x*std::sin(yaw))/std::cos(yaw);
+    }
+};
+
+struct RestViews {
+    RestView body,face;
+};
+
 NeutralModel readNeutralModel(std::span<const std::uint8_t> inx,const SourceArtwork* artwork,
     const RigSources* sources=nullptr);
 FittedBody fitRigSnapshot(std::span<const std::uint8_t> inx,const RigSources& sources);
+FittedBody fitRigSnapshot(std::span<const std::uint8_t> inx,const RigSources& sources,RestViews& views);
 }

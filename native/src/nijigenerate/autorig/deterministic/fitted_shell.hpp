@@ -123,6 +123,36 @@ public:
         return true;
     }
 
+    // A unit displacement measures how much of each free vertex's motion
+    // can be supplied by the connected contact patch.
+    std::vector<double> influence(std::size_t count) const {
+        std::vector<XY> unit(count);
+        for (const auto i : anchors) unit[i][0]=1.;
+        apply(std::vector<XY>(count),unit,true);
+        std::vector<double> result(count);
+        for (const auto i : anchors) result[i]=1.;
+        for (const auto& node : nodes)
+            result[node.index]=std::clamp(unit[node.index][0],0.,1.);
+        return result;
+    }
+
+    // Near the contact, carry the host's motion relative to rest across
+    // the free margin. Transferring only the residual leaves the panel's
+    // own foreshortening there and pulls its edge inside the host.
+    bool follow(std::span<const XY> rest,std::span<const XY> free,std::span<const double> weight,
+            std::vector<XY>& posed) const {
+        if (anchors.empty()) return false;
+        auto carried=posed;
+        if (!apply(rest,carried,true)) carried.assign(rest.begin(),rest.end());
+        for (const auto& node : nodes) {
+            const auto i=node.index;
+            if (weight[i]<=0.) continue;
+            for (unsigned d=0;d<2;++d)
+                posed[i][d]=carried[i][d]+(1.-weight[i])*(free[i][d]-rest[i][d]);
+        }
+        return true;
+    }
+
     void mark(std::vector<bool>& affected) const {
         for (const auto i : anchors) affected[i]=true;
         for (const auto& node : nodes) affected[node.index]=true;
@@ -345,6 +375,18 @@ struct Profile {
         return std::clamp((x-b.low)/std::max(b.width(),1.e-8),0.,1.)*(count-1);
     }
 
+    // A contour passes continuously between stations. Do not interpolate
+    // across an empty section (a cut in the drawing or a missing front).
+    Span slice(double y,bool frontOnly=false) const {
+        const auto& line=frontOnly ? front[0] : rows[0];
+        const auto t=station(0,y);
+        const auto j=int(t);
+        const auto& a=line[j];
+        const auto& b=line[std::min(j+1,count-1)];
+        if (!a.valid() || !b.valid()) return line[int(t+.5)];
+        return {std::lerp(a.low,b.low,t-j),std::lerp(a.high,b.high,t-j)};
+    }
+
     // A second measurement is meaningful only for a fully sampled rim
     // matching the neutral sheet to within one profile interval on each axis.
     // A loose drawing's offset is intentional and must not be fitted away.
@@ -495,14 +537,36 @@ public:
     }
 };
 
-// Keep the displacement continuous across thin triangles and fade it to
-// zero at welds. Bound differences, not absolute motion, so a translation
-// of an entire sheet remains exact.
+// Bound the gradient of the displacement, not its absolute value. On
+// a sliver all three edges can remain short while the correction across
+// its altitude creates arbitrarily large shear. Use the longest edge and
+// the perpendicular to it as a local orthogonal basis.
 inline void constrain(std::span<const XY> inherited,std::span<const Face> faces,
         const std::vector<bool>& pinned,std::vector<XY>& mesh) {
     struct Edge { std::size_t a,b; double limit; };
+    struct Height { Face face; double t,limit,inverse; };
     std::vector<Edge> edges;
+    std::vector<Height> heights;
     edges.reserve(faces.size()*3);
+    heights.reserve(faces.size());
+    for (auto f : faces) {
+        if (pinned[f[0]] && pinned[f[1]] && pinned[f[2]]) continue;
+        const auto length=[&](unsigned a,unsigned b) {
+            const auto u=inherited[f[a]],v=inherited[f[b]];
+            return std::hypot(u[0]-v[0],u[1]-v[1]);
+        };
+        if (length(0,2)>length(0,1)) std::swap(f[1],f[2]);
+        if (length(1,2)>length(0,1)) std::swap(f[0],f[2]);
+        const auto l=length(0,1);
+        if (l<=1.e-8) continue;
+        const auto a=inherited[f[0]],b=inherited[f[1]],c=inherited[f[2]];
+        const auto x=(b[0]-a[0])/l,y=(b[1]-a[1])/l;
+        const auto t=((c[0]-a[0])*x+(c[1]-a[1])*y)/l;
+        const auto h=std::abs((c[0]-a[0])*y-(c[1]-a[1])*x);
+        const auto weight=(pinned[f[0]] ? 0. : (1.-t)*(1.-t))+
+            (pinned[f[1]] ? 0. : t*t)+(pinned[f[2]] ? 0. : 1.);
+        if (weight>1.e-10) heights.push_back({f,t,.5*h,1./weight});
+    }
     for (const auto& f : faces) for (unsigned k=0;k<3;++k) {
         const auto a=f[k],b=f[(k+1)%3];
         if (pinned[a] && pinned[b]) continue;
@@ -521,8 +585,68 @@ inline void constrain(std::span<const XY> inherited,std::span<const Face> faces,
             if (!pinned[b]) { mesh[b][0]+=gain*x; mesh[b][1]+=gain*y; }
             changed=true;
         }
+        for (const auto& [f,t,limit,inverse] : heights) {
+            const auto [a,b,c]=f;
+            XY error;
+            for (unsigned d=0;d<2;++d) {
+                const auto delta=[&](auto i) { return mesh[i][d]-inherited[i][d]; };
+                error[d]=delta(c)-std::lerp(delta(a),delta(b),t);
+            }
+            const auto norm=std::hypot(error[0],error[1]);
+            if (norm<=limit+1.e-6) continue;
+            const auto gain=(1.-limit/norm)*inverse;
+            for (unsigned d=0;d<2;++d) {
+                const auto correction=gain*error[d];
+                if (!pinned[a]) mesh[a][d]+=(1.-t)*correction;
+                if (!pinned[b]) mesh[b][d]+=t*correction;
+                if (!pinned[c]) mesh[c][d]-=correction;
+            }
+            changed=true;
+        }
         if (!changed) break;
     }
+}
+
+// Fit a continuous displacement field on the same connected sheet. Penalize
+// differences between nearby corrections, not between vertex positions:
+// a constant translation and all of the original folds then survive intact.
+// Use the profile sampling interval as the unit of length. Long edges across
+// a sparse interior should not pull opposite sides towards each other.
+inline void smoothFit(std::span<const XY> base,std::span<const Face> faces,
+        const std::vector<bool>& fixed,std::vector<XY>& mesh) {
+    Span extent[2];
+    for (const auto p : base) for (unsigned d=0;d<2;++d) extent[d].include(p[d]);
+    const auto radius=2.*std::max(extent[0].width(),extent[1].width())/(Profile::count-1);
+    if (radius<=1.e-8) return;
+    struct Edge { std::size_t i,j; double weight; };
+    std::vector<Edge> edges;
+    std::vector<double> mass(base.size(),1.);
+    for (const auto& face : faces) for (unsigned k=0;k<3;++k) {
+        const auto i=face[k],j=face[(k+1)%3];
+        const auto dx=base[i][0]-base[j][0],dy=base[i][1]-base[j][1];
+        const auto u=(dx*dx+dy*dy)/(radius*radius);
+        if (u>=1. || (fixed[i] && fixed[j])) continue;
+        const auto w=(1.-u)*(1.-u);
+        edges.push_back({i,j,w});
+        mass[i]+=w;
+        mass[j]+=w;
+    }
+    if (edges.empty()) return;
+    std::vector<XY> desired(mesh.size());
+    for (std::size_t i=0;i<mesh.size();++i) if (!fixed[i])
+        for (unsigned d=0;d<2;++d) desired[i][d]=mesh[i][d]-base[i][d];
+    auto delta=desired,next=desired;
+    for (unsigned pass=0;pass<16;++pass) {
+        next=desired;
+        for (const auto& [i,j,w] : edges) for (unsigned d=0;d<2;++d) {
+            if (!fixed[i]) next[i][d]+=w*delta[j][d];
+            if (!fixed[j]) next[j][d]+=w*delta[i][d];
+        }
+        for (std::size_t i=0;i<next.size();++i) for (auto& x : next[i]) x/=mass[i];
+        next.swap(delta);
+    }
+    for (std::size_t i=0;i<mesh.size();++i) if (!fixed[i])
+        for (unsigned d=0;d<2;++d) mesh[i][d]=base[i][d]+delta[i][d];
 }
 
 // Build support only from the painted front and its continuous exposed
@@ -591,6 +715,47 @@ public:
     }
 };
 
+// An illustration may use the same layers above and below the waist, or
+// draw details inside a larger panel. Resolve the two edges independently
+// at rest so a turn cannot transfer the rim to a different layer.
+struct PanelRim {
+    std::array<Span,Profile::count> rows;
+
+    void include(const Profile& panel,std::span<const XY> ink) {
+        for (const auto p : ink) {
+            if (p[1]<panel.bounds[1].low || p[1]>panel.bounds[1].high) continue;
+            rows[int(panel.station(0,p[1])+.5)].include(p[0]);
+        }
+    }
+
+    void pinInterior(const Profile& panel,std::span<const XY> ink,std::span<const XY> rest,
+            std::vector<bool>& fixed) const {
+        PanelRim layer;
+        layer.include(panel,ink);
+        const auto step=panel.bounds[1].width()/(Profile::count-1);
+        for (std::size_t i=0;i<rest.size();++i) {
+            const auto p=rest[i];
+            const auto j=int(panel.station(0,p[1])+.5);
+            const auto& whole=rows[j];
+            const auto& part=layer.rows[j];
+            if (p[1]<panel.bounds[1].low || p[1]>panel.bounds[1].high ||
+                    !whole.valid() || !part.valid()) {
+                fixed[i]=true;
+                continue;
+            }
+            const unsigned side=p[0]>.5*(whole.low+whole.high);
+            const auto& surface=panel.rows[0][j];
+            // The visible artwork is a subset of the fitted mask. A clip
+            // or a hidden panel may leave a trim as the outermost sample
+            // without that trim actually reaching the fitted contour.
+            if (std::abs(part.edge(side)-whole.edge(side))>step ||
+                !surface.valid() || std::abs(part.edge(side)-surface.edge(side))>
+                    std::hypot(panel.bounds[0].width(),panel.bounds[1].width())*2./(Profile::count-1))
+                fixed[i]=true;
+        }
+    }
+};
+
 // Sample both profiles at the drawing's stations. The trunk can extend
 // below the painted Part, so normalizing by the whole template would pair
 // the bottom of the artwork with the hip instead of the waist.
@@ -601,11 +766,10 @@ inline Profile atDrawingRows(const Profile& volume,const Profile& art) {
     for (int i=0;i<Profile::count;++i) {
         const auto y=art.bounds[1].low+art.bounds[1].width()*i/(Profile::count-1);
         if (y<volume.bounds[1].low || y>volume.bounds[1].high) continue;
-        const auto j=int(volume.station(0,y)+.5);
-        const auto row=volume.rows[0][j];
+        const auto row=volume.slice(y);
         if (!row.valid()) continue;
         result.rows[0][i]=row;
-        result.front[0][i]=volume.front[0][j];
+        result.front[0][i]=volume.slice(y,true);
         result.bounds[0].include(row.low);
         result.bounds[0].include(row.high);
     }
@@ -614,7 +778,8 @@ inline Profile atDrawingRows(const Profile& volume,const Profile& art) {
 
 inline void fitOutlineRows(const Profile& rest,const Profile& posed,std::span<const XY> drawing,
         std::span<const XY> inherited,std::span<const Face> faces,const std::vector<bool>& pinned,
-        std::vector<XY>& mesh,std::span<const XY> front={}) {
+        std::vector<XY>& mesh,std::span<const XY> front={},std::span<const double> freedom={},
+        bool panel=false) {
     if (drawing.empty() || drawing.size()!=inherited.size()) return;
     const Profile paint(drawing),current(inherited,{},drawing);
     const auto base=atDrawingRows(rest,paint),target=atDrawingRows(posed,current);
@@ -624,10 +789,17 @@ inline void fitOutlineRows(const Profile& rest,const Profile& posed,std::span<co
     for (std::size_t i=0;i<mesh.size();++i) if (!pinned[i]) {
         const auto p=mesh[i];
         if (p[1]<current.bounds[1].low || p[1]>current.bounds[1].high) continue;
-        const auto row=int(current.station(0,p[1])+.5);
-        const auto& span=current.rows[0][row];
-        if (!span.valid() || !target.rows[0][row].valid()) continue;
+        const auto span=current.slice(p[1]),rim=target.slice(p[1]);
+        if (!span.valid() || !rim.valid()) continue;
         auto dx=correction.delta(p)[0];
+        if (panel) {
+            // At a cut or a change of layer the extrema of consecutive
+            // rows need not belong to the same piece. Bound the proposed
+            // motion by the remaining interval on this side at this height.
+            const unsigned side=p[0]>.5*(span.low+span.high);
+            const auto gap=rim.edge(side)-span.edge(side);
+            dx=std::clamp(dx,std::min(0.,gap),std::max(0.,gap));
+        }
         if (!front.empty()) {
             // A second measurement can only continue a side that already
             // extends beyond the projected front. Never pull it back through
@@ -635,12 +807,14 @@ inline void fitOutlineRows(const Profile& rest,const Profile& posed,std::span<co
             const auto outward=p[0]-.5*(span.low+span.high);
             if (dx*outward<=0. || (p[0]-front[i][0])*outward<=0.) continue;
             const unsigned side=outward>0.;
-            const auto gap=target.rows[0][row].edge(side)-span.edge(side);
+            const auto gap=rim.edge(side)-span.edge(side);
             if (gap*outward<=0.) continue;
             dx=std::copysign(std::min(std::abs(gap),std::abs(dx)),dx);
         }
-        mesh[i][0]+=dx;
+        // Retain the same joint support as the fitted front when matching the rim.
+        mesh[i][0]+=freedom.empty() ? dx : dx*freedom[i];
     }
+    smoothFit(before,faces,pinned,mesh);
     constrain(before,faces,pinned,mesh);
 }
 
@@ -822,8 +996,10 @@ inline bool weldedFace(const Face& face,const std::vector<bool>& seam) {
 template<class Inherited>
 inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> faces,
         const std::vector<bool>& pinned,unsigned nx,unsigned ny,unsigned neutral,
-        std::vector<std::vector<XY>>& keys,const Inherited& inherited,bool preserveTransition=false) {
+        std::vector<std::vector<XY>>& keys,const Inherited& inherited,bool preserveTransition=false,
+        bool holdFrontal=false) {
     if (nx<2 || ny<2) return;
+    const auto held=[&](unsigned k) { return holdFrontal ? k/ny==neutral/ny : k==neutral; };
     const auto area=[](XY a,XY b,XY c) {
         return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
     };
@@ -860,8 +1036,12 @@ inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> 
                     for (unsigned i=0;i<3;++i) for (unsigned d=0;d<2;++d)
                         p[i][d]+=weight[j]*keys[index[j]][face[i]][d];
                 double movable=1.;
-                for (unsigned j=0;j<4;++j) if (index[j]==neutral) movable-=weight[j];
-                const auto minimum=std::max(.025*std::abs(original),roundoff*movable);
+                for (unsigned j=0;j<4;++j) if (held(index[j])) movable-=weight[j];
+                if (movable<1.e-10) return;
+                // The fixed pitch-only key may already be thinner than
+                // the requested margin. Fade it with the available motion.
+                const auto minimum=std::max(.025*std::abs(original)*(holdFrontal ? movable : 1.),
+                    roundoff*movable);
                 const auto deficit=minimum-area(p[0],p[1],p[2]);
                 if (deficit<=minimum*1.e-3) return;
                 // At strongly pinned joins a positive minimum can be
@@ -876,7 +1056,7 @@ inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> 
                     if (area(originalPose[0],originalPose[1],originalPose[2])<=0.) return;
                     for (auto i : face) if (!pinned[i] && retries[i]<3 && !next[i]) {
                         const auto gain=++retries[i]==3 ? 0. : .5;
-                        for (unsigned j=0;j<keys.size();++j) if (j!=neutral)
+                        for (unsigned j=0;j<keys.size();++j) if (!held(j))
                             for (unsigned d=0;d<2;++d)
                                 keys[j][i][d]=std::lerp(inherited(j,i)[d],keys[j][i][d],gain);
                         next[i]=true;
@@ -891,11 +1071,15 @@ inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> 
                     grad[i]={a[1]-b[1],b[0]-a[0]};
                     scale+=grad[i][0]*grad[i][0]+grad[i][1]*grad[i][1];
                 }
-                for (unsigned j=0;j<4;++j) if (index[j]!=neutral) total+=weight[j]*weight[j];
+                for (unsigned j=0;j<4;++j) if (!held(index[j])) total+=weight[j]*weight[j];
                 if (scale*total<1.e-12) return;
-                for (unsigned j=0;j<4;++j) if (index[j]!=neutral && weight[j]>0.)
+                // With little leverage near a held key, move at most one
+                // opposite edge length before revisiting neighbouring faces.
+                const auto gain=deficit/(scale*total);
+                const auto step=holdFrontal ? std::min(gain,1.) : gain;
+                for (unsigned j=0;j<4;++j) if (!held(index[j]) && weight[j]>0.)
                     for (unsigned i=0;i<3;++i) for (unsigned d=0;d<2;++d)
-                        keys[index[j]][face[i]][d]+=grad[i][d]*(deficit*weight[j]/(scale*total));
+                        keys[index[j]][face[i]][d]+=grad[i][d]*(step*weight[j]);
                 for (auto i : face) next[i]=true;
                 changed=true;
             };

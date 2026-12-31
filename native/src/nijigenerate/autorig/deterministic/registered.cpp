@@ -1319,18 +1319,20 @@ Json ngRigRegisterProgram(Json program, Json observation) {
     };
     std::map<std::string,std::vector<SideHairLayer>> sideLayers;
     Json neckMaterial, faceMaterial;
-    std::size_t faceArea=0;
+    std::size_t faceArea=0,neckArea=0;
     for (const auto& material : at(observation,"materials").sourceArrayValue()) {
-        if (at(material,"static").as_bool() || at(material,"role").as_string().view()!="neck") continue;
-        if (neckMaterial.is_null() || ngRigUnsigned(at(material,"source_order"))<
-            ngRigUnsigned(at(neckMaterial,"source_order"))) neckMaterial=material;
-    }
-    for (const auto& material : at(observation,"materials").sourceArrayValue()) {
-        if (at(material,"static").as_bool() || at(material,"role").as_string().view()!="face") continue;
+        if (at(material,"static").as_bool()) continue;
+        const auto role=at(material,"role").as_string().view();
+        if (role!="face" && role!="neck") continue;
+        // A band, pendant or shadow can inherit the neck role from its
+        // support. Only the supporting skin can locate the skull joint.
+        if (role=="neck" && (material.sourceObjectRef().if_contains("support_part") ||
+                material.sourceObjectRef().if_contains("receiver"))) continue;
         const auto runs=at(material,"alpha_runs_32").sourceArrayValue();
         std::size_t area=0;
         for (std::size_t i=1;i<runs.size();i+=2) area+=ngRigUnsigned(runs[i]);
-        if (area>faceArea) { faceArea=area; faceMaterial=material; }
+        if (role=="face" && area>faceArea) { faceArea=area; faceMaterial=material; }
+        if (role=="neck" && area>neckArea) { neckArea=area; neckMaterial=material; }
     }
     const auto face=byRole.find("face");
     const auto& headLandmarks = aa(landmarks, "head", 402);
@@ -1388,15 +1390,18 @@ Json ngRigRegisterProgram(Json program, Json observation) {
                 if (std::abs(p[1]-chin)<.06*w) {lo=std::min(lo,p[0]);hi=std::max(hi,p[0]);}
             }
             if (hi>lo) { neckCenter=std::midpoint(lo,hi); neckWidth=(hi-lo)*.5; }
-            leftJaw[1]=rightJaw[1]=neckTop+.04*w;
-            neckJunctionY=leftJaw[1];
+            // The painted neck can extend behind the entire head, or end
+            // below the chin. In either case use the fitted nape instead.
+            const double junction=neckTop+.04*w;
+            const bool meetsJaw=junction>=std::midpoint(top,chin) && junction<chin && hi>lo;
+            if (meetsJaw) leftJaw[1]=rightJaw[1]=neckJunctionY=junction;
             const Point2 neckTopPoint{neckCenter,neckJunctionY};
             const double neckHeight=dot(sub(neck,neckTopPoint),down);
             const double radius=std::min(neckWidth,.30*width);
             const head_surface::Frame neckFrame{{down[1],-down[0]},down};
             auto rows=head_surface::outlineRows(neckOutline,neckFrame,
                 ngRigNumber(at(neckContour,"pixel_step")));
-            if (neckHeight>.1*radius && radius>0. && !rows.empty()) {
+            if (meetsJaw && neckHeight>.1*radius && radius>0. && !rows.empty()) {
                 const double pixel=ngRigNumber(at(neckContour,"pixel_step"));
                 double upperLeft=inf, upperRight=-inf;
                 for (const auto p : neckOutline) if (std::abs(p[1]-neckJunctionY)<=pixel) {

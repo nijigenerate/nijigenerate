@@ -218,6 +218,28 @@ std::pair<Surface,Surface> fitHead(const Template& stock,const M40TemplateFit& f
         if (!providedUV) head.uv.push_back({std::clamp(u,0.,1.),std::clamp(v,0.,1.)});
         p={left+u*width,top+v*height,(p[2]-.23)*width*.88+model.joints.at("Head")[2]*.20};
     }
+    // Rotate the template in the eye frame, then register the projected
+    // outline back to the painted bounds. An adjusted head has its own UVs.
+    if (!adjustedHead && art.faceView.roll!=0.) {
+        const auto c=std::cos(art.faceView.roll),s=std::sin(art.faceView.roll);
+        XY low{inf,inf},high{-inf,-inf};
+        for (auto& p : head.points) {
+            const auto x=p[0]-art.faceView.center[0],y=p[1]-art.faceView.center[1];
+            p[0]=c*x-s*y;
+            p[1]=s*x+c*y;
+        }
+        for (const auto& f : head.faces[0]) for (auto i : f) for (int k=0;k<2;++k) {
+            low[k]=std::min(low[k],head.points[i][k]);
+            high[k]=std::max(high[k],head.points[i][k]);
+        }
+        for (std::size_t i=0;i<head.points.size();++i) {
+            auto& p=head.points[i];
+            const auto u=(p[0]-low[0])/(high[0]-low[0]),v=(p[1]-low[1])/(high[1]-low[1]);
+            p[0]=left+width*u;
+            p[1]=top+height*v;
+            head.uv[i]={std::clamp(u,0.,1.),std::clamp(v,0.,1.)};
+        }
+    }
     Surface chart;
     chart.name="Standard fitted head";
     chart.zone="head";
@@ -884,8 +906,30 @@ void blendNormals(Surfaces& parts,const Template& stock,const TrunkRegistration&
     }
 }
 
+void placeInRestView(Surface& surface,const RestView& view) {
+    surface.details["rest_yaw_rad"]=view.yaw;
+    surface.details["rest_roll_rad"]=view.roll;
+    if (view.yaw==0.) return;
+    for (auto& p : surface.points) p[2]=view.depth(p);
+    // Supplied seam normals are already in the right/up/forward frame.
+    for (auto& n : surface.normals) {
+        const auto k=std::sin(view.yaw)*n[2];
+        n[0]+=k*std::cos(view.roll);
+        n[1]-=k*std::sin(view.roll);
+        n[2]*=std::cos(view.yaw);
+        const auto norm=std::max(1.e-20,std::hypot(n[0],n[1],n[2]));
+        for (auto& v : n) v/=norm;
+    }
+    for (auto key : {"chest_relief_peak_px","chest_nipple_estimate_px","head_section_center"}) {
+        if (auto* point=surface.details.if_contains(key)) {
+            auto& a=point->as_array();
+            a[2]=view.depth({a[0].to_number<double>(),a[1].to_number<double>(),a[2].to_number<double>()});
+        }
+    }
+}
+
 FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garments& garments,
-    const FaceMesh* adjustedHead) {
+    const FaceMesh* adjustedHead,RestViews* views=nullptr) {
     core::processing::ngCheckpoint();
     const auto art=resolveRoles(stock,model);
     const auto& j=model.joints;
@@ -893,8 +937,10 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
     M40TemplateFit fitter(stock);
     const auto color=dominantColor(art.face->image);
     FittedBody result{model.frame,{}};
+    RestView bodyView;
     const auto emit=[&](Surface surface) {
         core::processing::ngCheckpoint();
+        placeInRestView(surface,surface.zone=="head"?art.faceView:bodyView);
         result.meshes.push_back(fittedMesh(std::move(surface),model.frame));
     };
     Surfaces parts;
@@ -949,8 +995,7 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
     chestGuide.zone="chest";
     chestGuide.mask=art.chest;
     chestGuide.solidRgb.reset();
-    auto bust=fitChest(stock,fitter,trunk,parts.at("Torso"),chestGuide,art.chest,art.chestAnatomy,
-        art.bust,art.highlights,art.face,j.at("Chest")[0],art.chestPrimary);
+    auto bust=fitChest(stock,fitter,trunk,parts.at("Torso"),chestGuide,art,j,bodyView);
     for (std::size_t i=0;i<bust.size();++i) {
         bust[i].details["model_side"]=i ? "R" : "L";
         parts.emplace(bust[i].name,std::move(bust[i]));
@@ -1050,8 +1095,12 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
         const auto armEnd=std::min(j.at("Forearm.L")[1],j.at("Forearm.R")[1]);
         const auto joinEnd=std::min(j.at("Chest")[1],armEnd-transition);
         const auto start=neckY-transition,end=std::min(armEnd,joinEnd+2.*transition);
-        const std::array targets{&parts.at("Neck"),&parts.at("Torso"),&parts.at("Breasts.L"),
-            &parts.at("Breasts.R"),&parts.at("Upper Arm.L"),&parts.at("Upper Arm.R")};
+        // The shoulder outline only observes torso and arm layers. Independent
+        // anatomical bases already have their own silhouettes and landmarks.
+        std::vector<Surface*> targets{&parts.at("Neck"),&parts.at("Torso")};
+        if (parts.at("Breasts.L").details.at("chest_fit").as_string()=="template")
+            targets.insert(targets.end(),{&parts.at("Breasts.L"),&parts.at("Breasts.R")});
+        targets.insert(targets.end(),{&parts.at("Upper Arm.L"),&parts.at("Upper Arm.R")});
         auto shoulderSurface=joinedSurface(targets);
         fitArtworkOutline(shoulderSurface,std::array{art.trunk.torso.get(),art.arms[0].get(),art.arms[1].get()},
             start,end,[=](double y){return ease((y-start)/transition)*ease((end-y)/(end-joinEnd));});
@@ -1237,6 +1286,10 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
             return out;
         },124.,contourAlpha));
         supports.back().details["attachment"]="closed corset around the constrained torso";
+        if (art.fittedBodice) {
+            supports.back().details["conforms_to_trunk"]=true;
+            supports.back().details["wraps_trunk"]=true;
+        }
         supports.back().details["clearance_px"]=spacing;
     }
     const auto isJacketShell=[](std::string_view name) {
@@ -1402,6 +1455,7 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
         if (atHead) emit(std::move(part));
         else panels.push_back(std::move(part));
     }
+    placeInRestView(head,art.faceView);
     result.meshes.insert(result.meshes.begin(),fittedMesh(std::move(head),model.frame));
     const std::string rgb="#"+[] (RGB c) {
         constexpr std::string_view hex="0123456789abcdef";
@@ -1436,14 +1490,21 @@ FittedBody fitNeutral(const Template& stock,const NeutralModel& model,const Garm
     layerGarments(panels,supports,order);
     for (auto& volume : supports) emit(std::move(volume));
     for (auto& volume : panels) emit(std::move(volume));
+    for (auto& [slot,p] : result.bodyJoints) p[2]=bodyView.depth(p);
+    if (views) *views={bodyView,art.faceView};
     return result;
 }
 }
 }
 
 FittedBody detail::fitRigSnapshot(std::span<const std::uint8_t> inx,const RigSources& sources) {
+    RestViews views;
+    return fitRigSnapshot(inx,sources,views);
+}
+
+FittedBody detail::fitRigSnapshot(std::span<const std::uint8_t> inx,const RigSources& sources,RestViews& views) {
     return fitNeutral(ngM40BodySurfaceTemplate(),readNeutralModel(inx,nullptr,&sources),
-        readGarments(ngM40GarmentLibrary()),nullptr);
+        readGarments(ngM40GarmentLibrary()),nullptr,&views);
 }
 
 FittedBody ngFitBody3d(const Template& model,std::span<const std::uint8_t> inx,std::string_view garmentJson,

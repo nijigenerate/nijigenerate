@@ -52,7 +52,7 @@ Json applyCheekCorrections(Json,Json,Task);
 Json validateDepthInputs(Json,Json,Task);
 Json applyFittedBodyDepth(Json,Json,Task,framework::AutoRigTargetAssociations&);
 Json stabilizeFittedBodyGrids(Json,Task);
-Json applyFittedBodyContours(Json,Task);
+Json applyFittedBodyContours(Json,const Json&,Task);
 Json bakeAngles(Json,Json,Task);
 Json verifyRig(Json,Json,Task);
 Json applyPhysics(Json,Json,Task);

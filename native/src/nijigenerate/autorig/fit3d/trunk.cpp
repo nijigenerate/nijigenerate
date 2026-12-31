@@ -50,12 +50,25 @@ TrunkRegistration::TrunkRegistration(const Template& stock,const Joints& j,const
     const auto kneeStock=midpoint(stock.parts.at("Lower Leg.L").pivot,stock.parts.at("Lower Leg.R").pivot)[1];
     const auto ankleStock=midpoint(stock.parts.at("Foot.L").pivot,stock.parts.at("Foot.R").pivot)[1];
     const auto chestStart=yRange(stock.parts.at("Breasts.L"))[1];
-    const auto shoulder=midpoint(j.at("UpperArm.L"),j.at("UpperArm.R"));
+    auto shoulder=midpoint(j.at("UpperArm.L"),j.at("UpperArm.R"));
     const auto thighBone=midpoint(j.at("Thigh.L"),j.at("Thigh.R"));
     const auto knee=midpoint(knees_[0].point,knees_[1].point)[1];
     const auto ankle=midpoint(j.at("Foot.L"),j.at("Foot.R"))[1];
     const auto pelvisX=j.at("Pelvis")[0];
     const auto spine=j.at("Spine");
+    // In a turned pose one projected upper arm can lie well beyond the
+    // rib cage. The neck-to-spine line is independent of that arm.
+    const auto cervical=j.at("Neck");
+    auto shoulderSpan=std::abs(j.at("UpperArm.L")[0]-j.at("UpperArm.R")[0]);
+    if (cervical[1]<shoulder[1] && shoulder[1]<spine[1]) {
+        const auto axis=mix(cervical[0],spine[0],(shoulder[1]-cervical[1])/(spine[1]-cervical[1]));
+        const auto offset=std::abs(shoulder[0]-axis);
+        if (offset>shoulderSpan/6. && offset<shoulderSpan*.5) {
+            const auto nearSide=shoulderSpan*.5-offset,farSide=shoulderSpan*.5+offset;
+            shoulderSpan=2.*std::sqrt(nearSide*farSide);
+            shoulder[0]=axis;
+        }
+    }
 
     const StockSlice torsoMesh(torso),hipMesh(lowerHip),leftLegMesh(leftThigh),rightLegMesh(rightThigh);
     const auto torsoProfile=M40Slices(std::array{torsoMesh.view()});
@@ -232,7 +245,7 @@ TrunkRegistration::TrunkRegistration(const Template& stock,const Joints& j,const
         }
     }
 
-    scale_=std::abs(j.at("UpperArm.L")[0]-j.at("UpperArm.R")[0])/(leftArm.pivot[0]-rightArm.pivot[0]);
+    scale_=shoulderSpan/(leftArm.pivot[0]-rightArm.pivot[0]);
     shoulderScale_=scale_;
     if (art.shoulders[0][0] && art.shoulders[1][0]) {
         const auto cap=shoulderStock-std::max(yRange(leftArm)[0],yRange(rightArm)[0]);
@@ -397,7 +410,10 @@ void TrunkRegistration::limitTrunkWidth(const M40Slices& section,const Joints& j
             const auto [l,r]=paintedCenterExtents(*mask,{center,double(y)});
             dense.push_back({l,r});
             const auto w=r-l;
-            const auto supported=l+margin<center && r-margin>center && w>=.96*interpolate(y,heights,radius);
+            // The contraction uses the narrower side. Require the same bilateral
+            // coverage here so an off-axis fragment cannot pinch the whole trunk.
+            const auto supported=std::min(center-l,r-center)>margin &&
+                2.*std::min(center-l,r-center)>=.96*interpolate(y,heights,radius);
             asymmetry.push_back(supported?(l+r-2.*center)/w:inf);
             if (supported && rib<=y && y<=top) {
                 widths.push_back(w);
@@ -421,7 +437,8 @@ void TrunkRegistration::limitTrunkWidth(const M40Slices& section,const Joints& j
                 r=std::min(r,dense[y-firstY][1]);
             }
             sides[i]={l,r};
-            supported[i]=l+margin<x[i] && r-margin>x[i] && r-l>=.96*radius[i];
+            const auto half=std::min(x[i]-l,r-x[i]);
+            supported[i]=half>margin && 2.*half>=.96*radius[i];
         }
         boost::json::array intervals;
         for (std::size_t start=0;start<count;) {
