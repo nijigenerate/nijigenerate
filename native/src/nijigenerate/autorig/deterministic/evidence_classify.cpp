@@ -6,6 +6,15 @@
 namespace nijigenerate::autorig::deterministic::evidence {
 using namespace detail;
 namespace {
+bool inFront(const Json& a,const Json& b) {
+    const auto x=ngRigNumbers(getEvidence(a,"draw_order_zsort_path",JsonArray{}));
+    const auto y=ngRigNumbers(getEvidence(b,"draw_order_zsort_path",JsonArray{}));
+    const auto n=std::min(x.size(),y.size());
+    if (!n) return false;
+    const auto diff=std::mismatch(x.begin(),x.begin()+n,y.begin());
+    return diff.first!=x.begin()+n && *diff.first<*diff.second;
+}
+
 // Resolve long opposing leg surfaces before proximity can attach them to
 // the clothing that meets their upper edge.
 void classifyLegGeometry(JsonArray& materials, Json overrides, const std::array<double,4>& face) {
@@ -561,6 +570,25 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
             }
         }
     }
+    // Freeze broad, cross-trunk panels before classifying their trim. A
+    // newly attached piece must never become a host for its neighbours.
+    struct PanelEdge { std::size_t index; double bottom; };
+    std::vector<PanelEdge> edges;
+    if (!torsoSupport.empty()) {
+        const auto body=supportBounds(torsoSupport);
+        const double bw=body[2]-body[0],bh=body[3]-body[1];
+        for (std::size_t i=0;i<materials.size();++i) {
+            const auto& panel=materials[i];
+            if (atEvidence(panel,"static").as_bool() || atEvidence(panel,"role").as_string().view()!="bodice" ||
+                    panel.sourceObjectRef().if_contains("receiver") || panel.sourceObjectRef().if_contains("neckline"))
+                continue;
+            const auto box=supportBounds(ngRigPoints(atEvidence(panel,"cloud")));
+            if (box[0]<=body[0]+.15*bw && box[2]>=body[2]-.15*bw &&
+                    box[3]>body[1]+.2*bh && box[3]<body[1]+.65*bh)
+                edges.push_back({i,box[3]});
+        }
+    }
+    std::vector<bool> chestStrap(materials.size());
     for(std::size_t i=0;i<materials.size();++i) {
         auto& m=materials[i];if(explicitRole[i]||atEvidence(m,"static").as_bool())continue;
         const auto role=atEvidence(m,"role").as_string().view();
@@ -652,6 +680,46 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
         }
         const std::array<double,4> chestBox{body[0]-.12*bw,body[1]-.08*bh,
             body[2]+.12*bw,body[1]+.65*bh};
+        // A generic body folder supplies only a fallback. Keep named parts,
+        // clipping receivers and explicit assignments out of these tests.
+        const bool inherited=role=="chest_accessory" && semanticRole(atEvidence(m,"name").as_string(),{}).empty();
+        if ((role.empty() || inherited) && !m.sourceObjectRef().if_contains("receiver") &&
+                !faceSupport.empty() && b[1]>supportBounds(faceSupport)[3] && b[3]<body[3]) {
+            // A piece hanging from the lower edge can overlap an arm over
+            // its entire length. Check the buried seam, not its free end.
+            std::size_t host=materials.size();
+            double coverage=.9;
+            for (const auto& edge : edges) {
+                const auto& panel=materials[edge.index];
+                if (b[1]>=edge.bottom || edge.bottom>=b[1]+.5*height || !inFront(panel,m)) continue;
+                compat::Slice<Point2> seam;
+                for (auto p : cloud) if (p[1]<=b[1]+.1*height) seam.append(p);
+                if (seam.size()<3) continue;
+                const auto area=observation::ngRigAlphaCoverage(panel,seam,
+                    compat::RetainedString::fromStaticLiteral("alpha_runs_32"));
+                if (area>coverage) { host=edge.index; coverage=area; }
+            }
+            if (host!=materials.size()) {
+                setEvidence(m,"role",literalEvidence("bodice"));
+                setEvidence(m,"semantic_source",literalEvidence("garment_edge_attachment"));
+                setEvidence(m,"support_part",atEvidence(materials[host],"uuid"));
+                setEvidence(m,"anatomical_support_fraction",coverage);
+                continue;
+            }
+            // A diagonal strap can have a broad box with little actual paint.
+            // Route it to whole-surface coverage before classifying a lobe.
+            if (height>.16*bh && width<height && fractionInside(cloud,chestBox)>.94) {
+                const auto size=ngRigNumbers(getEvidence(m,"texture_size",JsonArray{}));
+                const auto runs=getEvidence(m,"alpha_runs_32",JsonArray{}).sourceArrayValue();
+                double area=0.;
+                for (std::size_t j=1;j<runs.size();j+=2) area+=ngRigNumber(runs[j]);
+                if (width<.5*height || (size.size()==2 && area>0 && area<.2*size[0]*size[1])) {
+                    chestStrap[i]=true;
+                    if (inherited) setEvidence(m,"role",literalEvidence(""));
+                    continue;
+                }
+            }
+        }
         // An upper-trunk lobe must have area and remain within the chest region.
         // Small ornaments, thin cords and laterally extending arms are excluded.
         if((role.empty()||role=="bodice")&&fractionInside(cloud,chestBox)>.94&&
@@ -752,14 +820,6 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
     if (!faceSupport.empty()) {
         const auto face=supportBounds(faceSupport);
         const double fw=face[2]-face[0],fh=face[3]-face[1],middle=std::midpoint(face[0],face[2]);
-        const auto inFront=[](const Json& a,const Json& b) {
-            const auto x=ngRigNumbers(getEvidence(a,"draw_order_zsort_path",JsonArray{}));
-            const auto y=ngRigNumbers(getEvidence(b,"draw_order_zsort_path",JsonArray{}));
-            const auto n=std::min(x.size(),y.size());
-            if (!n) return false;
-            const auto diff=std::mismatch(x.begin(),x.begin()+n,y.begin());
-            return diff.first!=x.begin()+n && *diff.first<*diff.second;
-        };
         for (std::size_t i=0;i<materials.size();++i) {
             auto& cap=materials[i];
             if (explicitRole[i] || atEvidence(cap,"static").as_bool() ||
@@ -1035,9 +1095,13 @@ Json ngRigClassifyMaterials(Json observation,Json options,std::shared_ptr<framew
                 if (!atEvidence(item,"role").as_string().empty()) continue;
             }
         }
+        // A cord rooted on a separate accessory keeps that attachment and
+        // its own hanging sections even when the garment fills its silhouette.
+        const auto supportRole=atEvidence(materials[support],"role").as_string().view();
+        const bool accessoryContact=supportRole=="chest_accessory" && best<=contact;
         if (!familyLength && !faceSupport.empty() && !cloud.empty() && !explicitRole[i] &&
                 !evidenceObject(item).if_contains("receiver") &&
-                atEvidence(materials[support],"role").as_string().view().starts_with("hair_")) {
+                ((chestStrap[i] && !accessoryContact) || supportRole.starts_with("hair_"))) {
             const auto face=supportBounds(faceSupport);
             const double fw=face[2]-face[0],fh=face[3]-face[1];
             const double span=std::min(box[2],face[2])-std::max(box[0],face[0]);

@@ -545,6 +545,7 @@ RetainedStringSlice ngRigReviewEvidenceLabel(RetainedStringSlice value, RigRevie
         labelEntry("bilateral_temple_cover", "Hair covering the roots at both temples"),
         labelEntry("temple_hair_attachment", "Ornament supported by hair at the temple"),
         labelEntry("chest_surface_attachment", "Attachment supported by the chest surface"),
+        labelEntry("garment_edge_attachment", "Trim attached along a garment edge"),
         labelEntry("rear_torso_attachment", "Medial root attached behind the trunk"),
         labelEntry("garment_print_support", "Print on a garment panel"),
         labelEntry("covered_chest_surface", "Fabric following the covered chest surface"),

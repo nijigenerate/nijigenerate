@@ -153,6 +153,25 @@ public:
         return true;
     }
 
+    // A hanging trim follows its attachment as a whole. Continue the
+    // nonuniform part of the seam motion over the free fabric, leaving its
+    // own grid responsible for the drape. Do not move disconnected pieces.
+    bool carryEdge(std::span<const XY> free,const std::vector<bool>& held,
+            std::vector<XY>& posed) const {
+        if (anchors.empty()) return false;
+        XY shift{};
+        for (auto i : anchors) for (unsigned d=0;d<2;++d)
+            shift[d]+=(posed[i][d]-free[i][d])/anchors.size();
+        auto base=std::vector<XY>(free.begin(),free.end());
+        for (std::size_t i=0;i<base.size();++i) if (!held[i])
+            for (unsigned d=0;d<2;++d) base[i][d]+=shift[d];
+        auto result=base;
+        for (auto i : anchors) result[i]=posed[i];
+        apply(base,result,true);
+        posed.swap(result);
+        return true;
+    }
+
     void mark(std::vector<bool>& affected) const {
         for (const auto i : anchors) affected[i]=true;
         for (const auto& node : nodes) affected[node.index]=true;
@@ -649,6 +668,99 @@ inline void smoothFit(std::span<const XY> base,std::span<const Face> faces,
         for (unsigned d=0;d<2;++d) mesh[i][d]=base[i][d]+delta[i][d];
 }
 
+// Estimate the local affine motion of a continuous sheet. Weight by local
+// spacing (square root of incident area) to balance dense outline samples
+// against the larger interior faces. Never cross a cut or a fixed seam.
+inline void fairSurfaceKeys(std::span<const XY> rest,std::span<const Face> faces,
+        const std::vector<bool>& fixed,unsigned nx,unsigned ny,unsigned neutral,
+        std::vector<std::vector<XY>>& keys,bool cover=false) {
+    if (nx<2 || ny<2 || rest.empty()) return;
+    const auto movable=[&](unsigned k) { return cover ? k!=neutral : k/ny!=neutral/ny; };
+    const auto n=rest.size();
+    std::vector<std::vector<std::size_t>> adjacent(n);
+    std::vector<double> mass(n);
+    double area=0.;
+    for (const auto& f : faces) {
+        const auto a=rest[f[0]],b=rest[f[1]],c=rest[f[2]];
+        const auto m=.5*std::abs((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]));
+        area+=m;
+        for (auto i : f) {
+            mass[i]+=m;
+            for (auto j : f) if (j!=i) adjacent[i].push_back(j);
+        }
+    }
+    // Use a fraction of the sheet size, independent of the PSD resolution.
+    // A continuous cover spans several supports. Keep its local patch
+    // smaller to preserve the saddle between the two projected surfaces.
+    const auto radius=(cover ? .2 : .4)*std::sqrt(area);
+    if (radius<=1.e-6) return;
+    struct Neighbor { std::size_t index; double w,x,y; };
+    std::vector<Neighbor> patch;
+    std::vector<std::size_t> seen(n,n);
+    auto smooth=keys;
+    std::vector<std::vector<XY>> local(keys.size(),std::vector<XY>(n));
+    for (std::size_t i=0;i<n;++i) if (!fixed[i]) {
+        patch.clear();
+        const auto include=[&](std::size_t j) {
+            if (seen[j]==i) return;
+            seen[j]=i;
+            const auto x=(rest[j][0]-rest[i][0])/radius,y=(rest[j][1]-rest[i][1])/radius;
+            const auto r=1.-x*x-y*y;
+            if (r>0.) patch.push_back({j,std::sqrt(mass[j])*r*r,x,y});
+        };
+        include(i);
+        double sum=0.,sx=0.,sy=0.,xx=0.,xy=0.,yy=0.;
+        for (std::size_t h=0;h<patch.size();++h) {
+            const auto [j,w,x,y]=patch[h];
+            if (!fixed[j]) for (auto v : adjacent[j]) include(v);
+            sum+=w; sx+=w*x; sy+=w*y;
+            xx+=w*x*x; xy+=w*x*y; yy+=w*y*y;
+        }
+        // First row of the inverse normal matrix for the tangent plane.
+        const auto a=xx*yy-xy*xy,b=sy*xy-sx*yy,c=sx*xy-sy*xx;
+        const auto det=a*sum+b*sx+c*sy;
+        if (det<=1.e-9*sum*sum*sum) continue;
+        for (auto& [j,w,x,y] : patch) w*=(a+b*x+c*y)/det;
+        for (unsigned k=0;k<keys.size();++k) if (movable(k)) {
+            auto p=keys[k][i];
+            for (const auto& q : patch) for (unsigned d=0;d<2;++d)
+                p[d]+=q.w*(keys[k][q.index][d]-keys[k][i][d]);
+            smooth[k][i]=p;
+            for (unsigned d=0;d<2;++d) local[k][i][d]=keys[k][i][d]-p[d];
+        }
+    }
+    // Only regularize the non-affine residual. Translation, rotation and
+    // uniform stretches in each key survive even on a curved motion path.
+    // Minimize data error + a tangent-plane penalty + adjacent key differences.
+    // Hold the frontal grid on a base. A cover follows its supports in
+    // pitch as well as yaw, so only its neutral pose is fixed.
+    auto residual=local,next=local;
+    constexpr double planeWeight=8.,neighborWeight=2.;
+    for (unsigned pass=0;pass<8;++pass) {
+        for (unsigned x=0;x<nx;++x) for (unsigned y=0;y<ny;++y) {
+            const auto k=x*ny+y;
+            if (!movable(k)) continue;
+            for (std::size_t i=0;i<n;++i) if (!fixed[i]) {
+                auto rhs=local[k][i];
+                double weight=1.+planeWeight;
+                const auto include=[&](unsigned j) {
+                    for (unsigned d=0;d<2;++d) rhs[d]+=neighborWeight*residual[j][i][d];
+                    weight+=neighborWeight;
+                };
+                if (x) include(k-ny);
+                if (x+1<nx) include(k+ny);
+                if (y) include(k-1);
+                if (y+1<ny) include(k+1);
+                for (unsigned d=0;d<2;++d) next[k][i][d]=rhs[d]/weight;
+            }
+        }
+        residual.swap(next);
+    }
+    for (unsigned k=0;k<keys.size();++k) if (movable(k))
+        for (std::size_t i=0;i<n;++i) if (!fixed[i]) for (unsigned d=0;d<2;++d)
+            keys[k][i][d]=smooth[k][i][d]+residual[k][i][d];
+}
+
 // Build support only from the painted front and its continuous exposed
 // sides. A back-facing triangle, fold, open boundary or cap ends the strip.
 // Never include unreferenced back vertices in the profile's bounds.
@@ -997,9 +1109,12 @@ template<class Inherited>
 inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> faces,
         const std::vector<bool>& pinned,unsigned nx,unsigned ny,unsigned neutral,
         std::vector<std::vector<XY>>& keys,const Inherited& inherited,bool preserveTransition=false,
-        bool holdFrontal=false) {
+        bool holdFrontal=false,bool holdTurns=false) {
     if (nx<2 || ny<2) return;
-    const auto held=[&](unsigned k) { return holdFrontal ? k/ny==neutral/ny : k==neutral; };
+    const auto held=[&](unsigned k) {
+        if (holdTurns && (k/ny==0 || k/ny+1==nx)) return true;
+        return holdFrontal ? k/ny==neutral/ny : k==neutral;
+    };
     const auto area=[](XY a,XY b,XY c) {
         return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
     };
@@ -1040,10 +1155,16 @@ inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> 
                 if (movable<1.e-10) return;
                 // The fixed pitch-only key may already be thinner than
                 // the requested margin. Fade it with the available motion.
-                const auto minimum=std::max(.025*std::abs(original)*(holdFrontal ? movable : 1.),
+                auto minimum=std::max(.025*std::abs(original)*(holdFrontal ? movable : 1.),
                     roundoff*movable);
+                // Do not stretch a free key to undo an inversion that
+                // already exists at a locked corner of the parameter cell.
+                if (holdTurns) for (unsigned j=0;j<4;++j) if (held(index[j])) {
+                    const auto& corner=keys[index[j]];
+                    minimum+=weight[j]*std::min(0.,area(corner[face[0]],corner[face[1]],corner[face[2]]));
+                }
                 const auto deficit=minimum-area(p[0],p[1],p[2]);
-                if (deficit<=minimum*1.e-3) return;
+                if (deficit<=std::abs(minimum)*1.e-3) return;
                 // At strongly pinned joins a positive minimum can be
                 // infeasible. Back off only corrections introducing a new
                 // reversal, keeping the same gain at every key of a vertex.
@@ -1110,6 +1231,169 @@ inline void protectInterpolation(std::span<const XY> rest,std::span<const Face> 
         if (!changed) break;
         active.swap(next);
     }
+}
+
+// Only a physical weld stops motion on a connected cover. The extent
+// of the support's displacement field is not an attachment boundary.
+inline std::vector<bool> motionPins(std::span<const Face> faces,const std::vector<bool>& welded,
+        const std::vector<bool>& contact) {
+    std::vector<std::vector<std::size_t>> edges(welded.size());
+    for (const auto& f : faces) for (auto i : f) for (auto j : f)
+        if (i!=j && !welded[i] && !welded[j]) edges[i].push_back(j);
+    std::vector<bool> held(welded.size(),true);
+    std::vector<std::size_t> queue;
+    for (std::size_t i=0;i<contact.size();++i) if (contact[i] && !welded[i]) {
+        held[i]=false;
+        queue.push_back(i);
+    }
+    for (std::size_t k=0;k<queue.size();++k)
+        for (auto j : edges[queue[k]]) if (held[j]) {
+            held[j]=false;
+            queue.push_back(j);
+        }
+    return held;
+}
+
+// The derivative of each material triangle is affine in the key values.
+// Bound its maximum stretch and the minimum eigenvalue of its symmetric
+// part. Both bounds survive bilinear interpolation, including between keys
+// where thin triangles can turn inside out even at four valid corners.
+inline void limitContactStrain(std::span<const XY> rest,std::span<const Face> faces,
+        const std::vector<bool>& pinned,std::vector<XY>& points) {
+    std::vector<bool> active(rest.size(),true),next(rest.size());
+    for (unsigned pass=0;pass<512;++pass) {
+        std::fill(next.begin(),next.end(),false);
+        bool changed=false;
+        for (std::size_t t=0;t<faces.size();++t) {
+            const auto f=faces[pass%2 ? faces.size()-1-t : t];
+            const auto [i,j,k]=f;
+            if (!active[i] && !active[j] && !active[k]) continue;
+            const auto u=rest[j][0]-rest[i][0],v=rest[k][0]-rest[i][0];
+            const auto w=rest[j][1]-rest[i][1],z=rest[k][1]-rest[i][1];
+            const auto det=u*z-v*w;
+            if (std::abs(det)<1.e-6) continue;
+            const auto x=points[j][0]-points[i][0],y=points[k][0]-points[i][0];
+            const auto h=points[j][1]-points[i][1],l=points[k][1]-points[i][1];
+            const auto a=(x*z-y*w)/det,b=(y*u-x*v)/det,c=(h*z-l*w)/det,d=(l*u-h*v)/det;
+            const auto minimum=.5*(a+d-std::hypot(a-d,b+c));
+            const auto xx=a*a+c*c,xy=a*b+c*d,yy=b*b+d*d;
+            const auto maximum=std::sqrt(.5*(xx+yy+std::hypot(xx-yy,2.*xy)));
+            constexpr double floor=.1,ceiling=1.85;
+            if (minimum>=floor-.001 && maximum<=ceiling+.001) continue;
+            const bool stretch=maximum-ceiling>floor-minimum;
+            const auto angle=.5*(stretch ? std::atan2(2.*xy,xx-yy) : std::atan2(-b-c,d-a));
+            const auto s=std::cos(angle),r=std::sin(angle);
+            const XY dir=stretch ? XY{(a*s+b*r)/maximum,(c*s+d*r)/maximum} : XY{s,r};
+            const double p=(z*s-v*r)/det,q=(u*r-w*s)/det;
+            const double weight[]{-p-q,p,q};
+            double denom=0.;
+            for (unsigned m=0;m<3;++m) if (!pinned[f[m]]) denom+=weight[m]*weight[m];
+            if (denom*det*det<1.e-12) continue;
+            // Near a fixed edge the remaining vertex may have almost no
+            // leverage in this direction. Bound a single move by the
+            // local size of the triangle before updating the gradient.
+            const auto travel=std::sqrt((u*u+v*v+w*w+z*z)/denom);
+            const auto step=std::clamp((stretch ? ceiling-maximum : floor-minimum)/denom,-travel,travel);
+            for (unsigned m=0;m<3;++m) if (!pinned[f[m]]) {
+                for (unsigned axis=0;axis<2;++axis) points[f[m]][axis]+=step*weight[m]*dir[axis];
+                next[f[m]]=true;
+            }
+            changed=true;
+        }
+        if (!changed) break;
+        active.swap(next);
+    }
+}
+
+// Yaw changes the visible rim, but the same material point has only one
+// pitch displacement. Fit one vertical residual per pitch in least squares
+// over all yaw samples. Keep actual vertical motion of the projected
+// material (or its supporting triangles), including on a tilted rig.
+inline void sharePitchResidual(const std::vector<bool>& fixed,unsigned nx,unsigned ny,unsigned neutral,
+        std::vector<std::vector<XY>>& keys,std::span<const std::vector<XY>> reference) {
+    if (nx<2 || ny<2 || keys.size()!=nx*ny || reference.size()!=keys.size() || neutral>=keys.size()) return;
+    for (unsigned k=0;k<keys.size();++k)
+        if (keys[k].size()!=fixed.size() || reference[k].size()!=fixed.size()) return;
+    for (unsigned y=0;y<ny;++y) {
+        for (std::size_t i=0;i<fixed.size();++i) if (!fixed[i]) {
+            double residual=0.;
+            if (y==neutral%ny) {
+                // The drawing constrains this row at the rest key only.
+                residual=keys[neutral][i][1]-reference[neutral][i][1];
+            } else {
+                for (auto k=y;k<keys.size();k+=ny)
+                    residual+=keys[k][i][1]-reference[k][i][1];
+                residual/=nx;
+            }
+            for (auto k=y;k<keys.size();k+=ny) if (k!=neutral)
+                keys[k][i][1]=reference[k][i][1]+residual;
+        }
+    }
+}
+
+// Couple the residual over the projected material trajectory. Curvature
+// of the trajectory itself (rotation or a moving contact) is intentional.
+inline void fairPoseKeys(std::span<const XY> rest,std::span<const Face> faces,
+        const std::vector<bool>& fixed,unsigned nx,unsigned ny,unsigned neutral,
+        std::vector<std::vector<XY>>& keys,std::span<const std::vector<XY>> reference,bool cover=false,
+        bool sharedPitch=false) {
+    if (nx<3 || !ny || keys.size()!=nx*ny || reference.size()!=keys.size()) return;
+    if (cover) {
+        // A cover samples several support triangles. Filter the local
+        // difference from the fitted tangent plane, preserving its broad
+        // motion and the physical seams. Validate the end poses before
+        // using them as boundary values for the angular solve.
+        auto surface=keys;
+        fairSurfaceKeys(rest,faces,fixed,nx,ny,neutral,surface);
+        for (unsigned k=0;k<keys.size();++k) if (k/ny!=neutral/ny)
+            smoothFit(surface[k],faces,fixed,keys[k]);
+        protectInterpolation(rest,faces,fixed,nx,ny,neutral,keys,
+            [&](unsigned k,std::size_t i){return surface[k][i];},true,true);
+    }
+    if (sharedPitch) sharePitchResidual(fixed,nx,ny,neutral,keys,reference);
+    const auto original=keys;
+    // Keep the solved frontal contacts and the full-turn silhouettes.
+    constexpr double dataWeight=.5;
+    for (unsigned pass=0;pass<32;++pass) {
+        double largest=0.;
+        for (unsigned j=0;j<nx*ny;++j) {
+            const auto k=pass%2 ? nx*ny-1-j : j;
+            const auto x=k/ny,y=k%ny;
+            if (!x || x+1==nx || x==neutral/ny) continue;
+            for (std::size_t i=0;i<rest.size();++i) if (!fixed[i]) {
+                XY rhs{original[k][i][0]*dataWeight,original[k][i][1]*dataWeight};
+                double diagonal=dataWeight;
+                const auto stencil=[&](unsigned a,unsigned b,double wa,double wb,double weight) {
+                    diagonal+=weight;
+                    for (unsigned d=0;d<2;++d)
+                        rhs[d]+=weight*(reference[k][i][d]+wa*(keys[a][i][d]-reference[a][i][d])+
+                            wb*(keys[b][i][d]-reference[b][i][d]));
+                };
+                const auto bend=[&](unsigned pos,unsigned size,unsigned stride,double weight) {
+                    if (pos>=2) stencil(k-stride,k-2*stride,2.,-1.,weight);
+                    if (pos>0 && pos+1<size) stencil(k-stride,k+stride,.5,.5,4.*weight);
+                    if (pos+2<size) stencil(k+stride,k+2*stride,2.,-1.,weight);
+                };
+                bend(x,nx,ny,1.);
+                bend(y,ny,1,.25);
+                for (unsigned d=0;d<2;++d) {
+                    // A pitch-only residual has no independent yaw degrees
+                    // of freedom. The pitch stencil would otherwise change
+                    // its height only at the unlocked intermediate keys.
+                    if (d==1 && sharedPitch) continue;
+                    auto& value=keys[k][i][d];
+                    const auto next=rhs[d]/diagonal;
+                    largest=std::max(largest,std::abs(next-value));
+                    value=next;
+                }
+            }
+        }
+        if (largest<1.e-6) break;
+    }
+    // Only the host has a solved full-turn silhouette. Its cover can
+    // still fold between two extreme pitch keys at a fixed full yaw.
+    protectInterpolation(rest,faces,fixed,nx,ny,neutral,keys,
+        [&](unsigned k,std::size_t i){return original[k][i];},true,true,!cover);
 }
 
 } // namespace nijigenerate::autorig::deterministic::native_detail::shell
